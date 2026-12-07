@@ -1,0 +1,293 @@
+# AGENTS.md
+
+Instructions for an agent working in this repository. Read this before writing code, not after a
+gate fails.
+
+## What this repository is
+
+`freya` is a pluggable persona-agent desktop application built on `purr-kit`. The selected stack is
+Tauri 2, a trusted TypeScript workspace, sandboxed TypeScript / JavaScript UI plugins, a
+UI-independent Rust runtime and Luau agent and tool plugins.
+
+This is currently a design-stage repository. `README.md`, `README_CN.md` and `docs/architecture.md`
+describe the target tree; most source directories do not exist yet. Check what exists before naming
+a path. Do not create a module merely to make a proposed import resolve, and do not describe a
+planned path as implemented.
+
+The central design rule is a thin plugin kernel with no privileged agent core. Providers, tool
+registries, sandboxes, session logging and agent loops are replaceable plugins. Personas are data,
+not generated Rust.
+
+## Commands
+
+Current repository-wide commands:
+
+```bash
+pnpm install    # once per clone, or when the frontend lockfile changes
+make fmt        # write formatting: rustfmt when a Cargo workspace exists, then Prettier
+make fmt-check  # check formatting without modifying files
+```
+
+When a root Cargo workspace exists, the Rust checks are also required:
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Run the checks for every package touched by a change once those packages and their scripts exist. Do
+not claim that a build, test or lint ran when its manifest or entry point does not exist.
+`make fmt-check` is the current formatting gate, not a substitute for tests or a future full CI
+gate.
+
+`cargo build` succeeding is not sufficient evidence: lints and behaviour tests carry rules that a
+build does not check.
+
+## Definition of done
+
+1. Formatting and every existing gate relevant to the change pass, with no warnings.
+2. Every new public Rust item has a doc comment. Public UI and runtime contracts have TypeScript
+   types, a schema where applicable, and documented semantics.
+3. Every new behaviour has a test that asserts the rule it exists to preserve. A test that only
+   proves compilation is not enough.
+4. Security invariants have negative tests: a missing capability, spoofed plugin identity, invalid
+   message, unavailable sandbox or revoked registration must actually be rejected or removed.
+5. A change to architecture, module ownership, plugin contracts or repository layout updates
+   `docs/architecture.md` and `docs/CN/architecture.md` together. Update both READMEs when their
+   overview or commands change.
+6. A new dependency is documented with the reason it exists and the boundary it belongs to.
+
+Green is a floor, not the definition. A change that reaches it by deleting a test, weakening a
+security check or relaxing a lint is not done.
+
+## Architecture boundaries
+
+Dependencies point from adapters towards application and kernel services:
+
+```text
+Tauri desktop adapter -> freya-runtime -> freya-kernel
+Luau and built-in hosts -> freya-kernel + purr-kit
+TypeScript workspace -> versioned DTOs and the UI plugin SDK
+```
+
+The exact Cargo graph must preserve these rules:
+
+- **`freya-kernel` owns only the plugin mechanism.** Context, service registration, lifecycle, typed
+  events and reversible effects live here. It contains no agent loop, Tauri type, WebView concept,
+  mlua type or purr-kit policy.
+- **`freya-runtime` is UI-independent.** It owns session actors, application use cases, DTOs,
+  persona loading and UI broker authorization. It must not import Tauri or DOM types. Serialization
+  belongs at an adapter boundary, not inside kernel services.
+- **The Tauri adapter is the desktop composition root.** Windows, menus, tray, notifications,
+  updates and IPC live there. Agent semantics do not move into command handlers.
+- **The TypeScript workspace is a projection and interaction layer.** It does not execute the agent
+  loop and is not the source of truth for sessions, tools or plugin authorization.
+- **`freya-lua-host` owns mlua integration.** Lua states, `LuaTool`, the capability bridge and the
+  Luau loader do not leak into the kernel or frontend.
+- **`freya-plugins` contains replaceable built-ins.** A provider, loop or session log is not made
+  privileged merely because Freya ships it.
+- **purr-kit remains the lower-level kit.** Do not patch its semantics into Freya's kernel or use
+  Freya to turn it into an application runtime.
+
+Each session is owned by a Rust actor and receives commands through a channel. Tauri state holds a
+lightweight `RuntimeHandle`, not the plugin `Context` or a globally locked agent. Do not hold a
+large mutex across `.await`, create one async runtime per session or plugin, or execute model, tool
+or Lua work on the UI thread.
+
+## Plugin invariants
+
+**Service requirements determine load order.** A plugin with missing requirements stays `PENDING`;
+do not replace dependency resolution with a hardcoded boot sequence.
+
+**The lifecycle is explicit.** `PENDING -> LOADING -> ACTIVE -> UNLOADING -> DISPOSED`, with
+`FAILED` for load errors. One plugin's failure must not take down unrelated plugins.
+
+**Every registration is reversible.** `Plugin::load` returns an `Effect` whose drop removes every
+registration made by that plugin: tool sources, typed events, prompt sections, commands, UI views,
+broker grants and subscriptions. Do not add a registration path that requires a separate manual
+cleanup list.
+
+**Tool unloading is source-based.** Remove the plugin's purr-kit `tool::Source` and refresh the
+listing; do not invent per-name deletion or leave stale tools behind.
+
+**There is one logical plugin registry.** The frontend extension host projects the Rust registry; it
+is not a second plugin manager. UI contribution activation, failure, unload and reload must mirror
+the backend lifecycle.
+
+**UI and Luau plugins do not call each other directly.** They communicate through versioned runtime
+APIs. A third-party plugin does not combine TypeScript and Luau entry points by default.
+
+**A failed or uninstalled UI contribution may leave a layout placeholder.** Preserve workspace
+layout without preserving stale execution authority.
+
+## IPC and session invariants
+
+Use each Tauri mechanism for its intended load:
+
+- **Commands** are request/response operations.
+- **Channels** carry ordered, sustained model and tool streams.
+- **Events** carry low-rate, multi-consumer notifications. They are not the token streaming
+  transport.
+
+IPC contracts are versioned, serializable DTOs. Carry `session_id`, `run_id` and sequence numbers
+where ordering, cancellation or reconnection matters. Never expose a `Context`, plugin pointer, Lua
+state, Rust capability object or privileged command surface to JavaScript.
+
+The append-only session log stores semantic events: complete messages, tool calls, tool results and
+run status changes. Individual token deltas are transient stream data, not log entries. The frontend
+rebuilds its projection from the log and then applies ordered live deltas. Scroll position,
+selection, focus and panel layout remain UI state.
+
+Prompt sections and backend hooks are contributed as effects. Do not hardcode dates, environment
+notes or plugin-specific behaviour into the default loop.
+
+## Security invariants
+
+The boundaries compose; none can be used as an excuse to skip another:
+
+1. **UI plugin isolation**: untrusted UI code runs in a separate JavaScript realm, in a sandboxed
+   iframe without same-origin access or in a separate restricted WebView. Never fall back to
+   same-realm execution with the trusted workspace.
+2. **Local UI assets**: plugin scripts, dependencies and documents are bundled locally. Remote
+   scripts and remote UI documents are disabled by default. Use restrictive CSP and Tauri's
+   isolation pattern for the trusted shell.
+3. **No direct UI plugin IPC**: UI plugins receive no Node.js or direct Tauri API. They use a
+   dedicated message port owned by the trusted broker.
+4. **Broker authentication and validation**: bind each port to an unforgeable plugin-instance
+   identity, check the sender window, validate every payload against a versioned schema and pin the
+   expected peer during initialization. A serialized `"null"` origin is not a plugin identity.
+5. **Tauri ACL is window-level, not plugin authorization.** Runtime and broker checks enforce the
+   logical plugin identity, UI host API grant, event scope and tool-call permission on every
+   request.
+6. **Luau isolation**: one independent Lua state per plugin, owned by its task and reached through a
+   channel. No shared Lua globals; instruction and memory limits are mandatory.
+7. **purr-kit capabilities**: a tool receives exactly the capabilities it declared and the host
+   granted. UI-originated calls pass through the same `LuaTool` adapter and checks.
+
+An undeclared capability is absent. Do not widen a grant because a broader object is already
+available. Capability instances come from host or persona configuration, never from a script.
+
+**No silent downgrade.** If a backend cannot enforce the requested WebView, Lua, filesystem, network
+or process boundary, fail when constructing or invoking it. Never run unconfined code and label it
+confined.
+
+## Rust rules
+
+### Data and API shapes
+
+- **Absence is not zero.** Optional measurements and counters stay `Option`; a missing measurement
+  and a measured zero are different facts.
+- **A wrapper is named for the semantics it adds, not the trait it implements.** Names should tell
+  callers what behaviour or field they receive rather than which mechanism provides it.
+- Keep related vocabulary types together when they change for one reason. Move a type only when its
+  ownership boundary changes, not to make a directory look smaller.
+
+### Errors
+
+- A failure the caller must handle is a `Result::Err` with enough structured context to locate and
+  respond to it. Do not collapse every failure into an unclassified string.
+- A failure a model must read belongs in purr-kit's tool-result representation, with recovery
+  information a model can use. Do not confuse this with a host or plugin lifecycle error.
+- A plugin load error becomes `FAILED` and remains isolated where the lifecycle promises isolation.
+- Preserve source errors across adapter boundaries. IPC errors need stable, serializable codes or
+  kinds in addition to human-readable messages.
+
+### Dependencies
+
+A dependency is a decision, not a convenience. Before adding one, identify why the current standard
+library or existing dependency cannot do the job, which layer should own it, what default features
+are needed and what it adds to the desktop supply chain. Disable unnecessary default features.
+
+Keep provider-, scripting-, OS- and transport-specific dependencies behind the adapter or feature
+that needs them. Do not let a dependency on Tauri, mlua or a vendor SDK leak into the kernel.
+TypeScript runtime dependencies require the same scrutiny as Rust crates, especially in the trusted
+workspace and isolation application.
+
+### The compiler decides what the toolchain has
+
+Do not design around an uncertain API, feature flag, macro form or lint name. Settle it with a small
+reproduction on the pinned toolchain before implementation. When an MSRV is introduced, test the
+claim with that compiler rather than inferring stability from current documentation.
+
+Do not raise `rust-version`, the edition or the pinned toolchain merely for convenience.
+
+### Files and modules
+
+- **`mod.rs` is the front door, not the building.** Keep module docs, `mod` declarations and
+  intentional re-exports there. A directory's principal type may live there with its essential
+  implementation; additional concepts and their implementations earn named files.
+- **The unit is a concept, not a line count.** Split when a second responsibility arrives, not when
+  a file reaches an arbitrary length. Do not split one type across files merely to widen its fields
+  to `pub(super)`.
+- **Name modules and wrappers after what they provide.** No `utils`, `helpers`, `common` or `misc`.
+  A private helper stays beside the concept it serves until multiple siblings need it.
+- **Do not make data async where it does not need to be.** Async belongs at I/O, plugin, streaming
+  and execution seams.
+- Unit tests live beside the code in `#[cfg(test)] mod tests`, or in `tests.rs` for a directory
+  module. Cross-module and architecture invariants belong in integration tests. Do not widen
+  visibility only to make a test compile.
+
+### Tests
+
+- Name the rule, not only the function: `unloading_a_plugin_revokes_its_tool_and_ui_grants`, not
+  `test_unload`.
+- Prefer asserting failure and cleanup paths, not only happy paths.
+- A test that reads files or scans modules must also assert that it found something, so it cannot
+  pass by reading nothing.
+- Plugin tests cover dependency wait, load failure, unload, reload and partial registration cleanup.
+- Security tests cover missing capabilities, oversized or invalid messages, spoofed source or plugin
+  IDs, revoked ports and unavailable sandbox enforcement.
+- Session tests cover stream ordering, cancellation, reconnect and log recovery without requiring
+  token deltas in the log.
+
+### Docs and comments
+
+- Comments explain why, especially capability, lifecycle and concurrency decisions. Use sentence
+  case, no emoji and no banner rules. Let rustfmt and Prettier own layout.
+- Every public contract and module boundary must agree with the architecture documents in both
+  languages. Documentation that describes a nonexistent tree as implemented is worse than an
+  explicit plan.
+- Every Markdown file is formatted by Prettier, including this one. Do not hand-align Markdown
+  tables.
+- Use tree-shaped ASCII diagrams instead of padded box drawings. CJK width makes manually aligned
+  borders unreliable, so do not hand-align diagram columns in either language.
+
+## Ask first
+
+- A new Rust, JavaScript or native dependency, or a substantial new frontend framework.
+- A change to a public plugin contract, DTO, manifest schema, capability name or event vocabulary.
+- A new plugin form, UI contribution point or direct bridge between script runtimes.
+- Allowing remote UI content, direct UI-plugin IPC, Node.js access or same-realm third-party code.
+- Combining TypeScript and Luau entry points in one third-party plugin.
+- Raising `rust-version`, changing the edition or changing the pinned toolchain.
+- Editing the gate itself: `Makefile`, formatter configuration, Cargo lint configuration or CI.
+- Adding a new top-level directory or changing the architectural layer that owns a module.
+
+## Never
+
+- **Never make a gate pass by weakening it.** No deleting or ignoring tests, relaxing lints,
+  weakening schemas or using `--no-verify`. Report unrelated failures rather than hiding them.
+- No `#[allow(...)]`. Use a narrowly scoped `#[expect(lint, reason = "...")]` when an exception is
+  genuinely required, including in tests.
+- No `unwrap()` or `expect()` outside `#[cfg(test)]`. If a value truly cannot fail, construct it
+  without a fallible call.
+- Do not add `unsafe` to Freya-owned code. Stop and discuss an apparent need rather than hiding an
+  unsafe adapter in a plugin or desktop boundary.
+- If a lint reports dead code, delete the code; do not annotate it.
+- Do not put agent semantics in the kernel, Tauri commands or the TypeScript workspace.
+- Do not expose privileged Rust objects, direct Tauri IPC or Node.js to UI plugins.
+- Do not bypass runtime authorization by calling a Luau tool directly from JavaScript.
+- Do not grant a capability that was not declared and approved, and do not silently substitute a
+  weaker sandbox.
+- Do not create a second frontend plugin manager or an unregisterable UI contribution.
+- Do not log every token delta or make the frontend projection the session source of truth.
+- Do not commit `.env`, keys, credentials, generated output or local plugin data. `.gitignore` is a
+  whitelist: a new file is invisible until a rule names it, so add the rule rather than using
+  `git add -f`.
+- Do not force-push. Changes arrive by pull request.
+
+## Commits
+
+Use `feat:` / `fix:` / `docs:` / `chore:`, followed by a lowercase sentence with no trailing period,
+for example: `docs: define the desktop plugin boundaries`. Keep one milestone or coherent contract
+change per pull request.

@@ -1,0 +1,38 @@
+# Whitelist mode: ignore everything at the repository root by default.
+/*
+
+# Project files.
+!/.gitignore
+!/.prettierignore
+!/.prettierrc.json
+!/AGENTS.md
+!/LICENSE
+!/Makefile
+!/README.md
+!/README_CN.md
+!/Cargo.toml
+!/Cargo.lock
+!/package.json
+!/pnpm-lock.yaml
+!/pnpm-workspace.yaml
+!/tsconfig.base.json
+
+# Project directories.
+!/apps/
+!/crates/
+!/docs/
+!/packages/
+!/personas/
+!/plugins/
+!/skills/
+
+# Never track generated, local, or sensitive files.
+**/target/
+**/node_modules/
+**/dist/
+**/dist-isolation/
+**/*.tsbuildinfo
+**/*.rs.bk
+**/.env
+**/*.local
+**/.DS_Store

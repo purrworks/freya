@@ -1,0 +1,11 @@
+{
+  "name": "freya",
+  "private": true,
+  "scripts": {
+    "fmt": "prettier --write .",
+    "fmt:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "prettier": "^3.10.2"
+  }
+}
