@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/freya-kernel",
+  "crates/freya-lua-host",
+  "crates/freya-plugins",
+  "crates/freya-runtime",
+]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"
