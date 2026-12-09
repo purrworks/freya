@@ -35,6 +35,9 @@ pub enum KernelErrorCode {
     /// A plugin attempted to resolve a service that its descriptor did not
     /// declare as a required or optional injection.
     UndeclaredService,
+    /// A plugin attempted to publish a service that its descriptor did not
+    /// declare in its `provides` list.
+    ProvideNotDeclared,
     /// A required service was not available when a plugin tried to mount.
     DependencyUnavailable,
     /// A plugin with the same [`PluginId`] is already mounted or loading.
@@ -47,6 +50,13 @@ pub enum KernelErrorCode {
     InvalidStateTransition,
     /// One or more asynchronous effect cleanups failed during drain.
     EffectDrainFailed,
+    /// A cancellable reload or unload drain stopped because its cancellation
+    /// token was signalled while registrations still had active leases.
+    ///
+    /// The kernel owns no timer, so this reports the caller's cancellation
+    /// rather than a kernel deadline. The error carries the still-active
+    /// lease count.
+    DrainCancelled,
     /// A drain was not driven by this caller because another driver already
     /// owns the cleanup.
     DrainSkipped,
@@ -66,11 +76,13 @@ impl KernelErrorCode {
             Self::ScopeClosed => "SCOPE_CLOSED",
             Self::ScopeNotFound => "SCOPE_NOT_FOUND",
             Self::UndeclaredService => "UNDECLARED_SERVICE",
+            Self::ProvideNotDeclared => "PROVIDE_NOT_DECLARED",
             Self::DependencyUnavailable => "DEPENDENCY_UNAVAILABLE",
             Self::DuplicatePlugin => "DUPLICATE_PLUGIN",
             Self::PluginLoadFailed => "PLUGIN_LOAD_FAILED",
             Self::InvalidStateTransition => "INVALID_STATE_TRANSITION",
             Self::EffectDrainFailed => "EFFECT_DRAIN_FAILED",
+            Self::DrainCancelled => "DRAIN_CANCELLED",
             Self::DrainSkipped => "DRAIN_SKIPPED",
             Self::InternalStateError => "INTERNAL_STATE_ERROR",
         }
@@ -142,6 +154,15 @@ pub enum KernelError {
         /// The missing scope ID.
         scope: ScopeId,
     },
+    /// A plugin tried to publish a service outside its declared provides.
+    ProvideNotDeclared {
+        /// The plugin whose context rejected the publication.
+        plugin: PluginId,
+        /// The stable service name that was published.
+        service: &'static str,
+        /// The shared provider scope that would have received the service.
+        scope: ScopeId,
+    },
     /// A plugin tried to resolve a service outside its declared injections.
     UndeclaredService {
         /// The plugin whose context rejected the resolution.
@@ -198,6 +219,22 @@ pub enum KernelError {
         /// failure, so this list may contain more than one entry.
         failures: Vec<KernelError>,
     },
+    /// A cancellable drain stopped before every cleanup ran.
+    ///
+    /// The group is already revoked and its pending effects are owned by the
+    /// kernel or caller until a later drain finishes them. `active_leases`
+    /// reports how many leases still protected the group when the attempt
+    /// stopped.
+    DrainCancelled {
+        /// The plugin that owned the effect group.
+        plugin: PluginId,
+        /// The activation that owned the effect group.
+        owner: OwnerId,
+        /// The generation that owned the effect group.
+        generation: Generation,
+        /// The number of leases still active when the attempt stopped.
+        active_leases: usize,
+    },
     /// A drain was skipped because another caller was already draining the
     /// same effect group.
     DrainSkipped {
@@ -226,11 +263,13 @@ impl KernelError {
             Self::ScopeClosed { .. } => KernelErrorCode::ScopeClosed,
             Self::ScopeNotFound { .. } => KernelErrorCode::ScopeNotFound,
             Self::UndeclaredService { .. } => KernelErrorCode::UndeclaredService,
+            Self::ProvideNotDeclared { .. } => KernelErrorCode::ProvideNotDeclared,
             Self::DependencyUnavailable { .. } => KernelErrorCode::DependencyUnavailable,
             Self::DuplicatePlugin { .. } => KernelErrorCode::DuplicatePlugin,
             Self::PluginLoadFailed { .. } => KernelErrorCode::PluginLoadFailed,
             Self::InvalidStateTransition { .. } => KernelErrorCode::InvalidStateTransition,
             Self::EffectDrainFailed { .. } => KernelErrorCode::EffectDrainFailed,
+            Self::DrainCancelled { .. } => KernelErrorCode::DrainCancelled,
             Self::DrainSkipped { .. } => KernelErrorCode::DrainSkipped,
             Self::InternalState { .. } => KernelErrorCode::InternalStateError,
         }
@@ -284,6 +323,18 @@ impl KernelError {
 
     pub(crate) const fn scope_not_found(scope: ScopeId) -> Self {
         Self::ScopeNotFound { scope }
+    }
+
+    pub(crate) const fn provide_not_declared(
+        plugin: PluginId,
+        service: &'static str,
+        scope: ScopeId,
+    ) -> Self {
+        Self::ProvideNotDeclared {
+            plugin,
+            service,
+            scope,
+        }
     }
 
     pub(crate) const fn undeclared_service(
@@ -350,6 +401,20 @@ impl KernelError {
         }
     }
 
+    pub(crate) const fn drain_cancelled(
+        plugin: PluginId,
+        owner: OwnerId,
+        generation: Generation,
+        active_leases: usize,
+    ) -> Self {
+        Self::DrainCancelled {
+            plugin,
+            owner,
+            generation,
+            active_leases,
+        }
+    }
+
     pub(crate) const fn drain_skipped(
         plugin: PluginId,
         owner: OwnerId,
@@ -404,6 +469,14 @@ impl fmt::Display for KernelError {
             ),
             Self::ScopeClosed { scope } => write!(formatter, "scope {scope} is closed"),
             Self::ScopeNotFound { scope } => write!(formatter, "scope {scope} was not found"),
+            Self::ProvideNotDeclared {
+                plugin,
+                service,
+                scope,
+            } => write!(
+                formatter,
+                "{plugin} did not declare service `{service}` for publication in {scope}"
+            ),
             Self::UndeclaredService {
                 plugin,
                 service,
@@ -446,6 +519,15 @@ impl fmt::Display for KernelError {
                 formatter,
                 "{plugin} activation {owner} at {generation} failed to drain {} cleanup effect(s)",
                 failures.len()
+            ),
+            Self::DrainCancelled {
+                plugin,
+                owner,
+                generation,
+                active_leases,
+            } => write!(
+                formatter,
+                "drain for {plugin} activation {owner} at {generation} was cancelled with {active_leases} active lease(s)"
             ),
             Self::DrainSkipped {
                 plugin,

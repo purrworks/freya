@@ -371,3 +371,26 @@ fn concurrent_resolutions_share_the_service_without_panicking() {
 
     assert_eq!(counter.load(Ordering::Relaxed), 16_000);
 }
+
+#[test]
+fn a_parent_scope_does_not_accumulate_dropped_child_references() {
+    let root = Scope::new_root();
+
+    for _ in 0..512 {
+        let child = expect_ok(root.create_child(ScopeVisibility::Inherit));
+        let _service = expect_ok(child.register(CHILD, Arc::new(Primary(1))));
+        drop(child);
+    }
+
+    assert_eq!(
+        root.live_child_count(),
+        0,
+        "dropped child scopes must not remain live in the parent"
+    );
+
+    let live = expect_ok(root.create_child(ScopeVisibility::Inherit));
+    assert_eq!(root.live_child_count(), 1);
+    let _live_service = expect_ok(live.register(CHILD, Arc::new(Primary(2))));
+    drop(live);
+    assert_eq!(root.live_child_count(), 0);
+}

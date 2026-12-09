@@ -119,6 +119,20 @@ impl Scope {
         self.state.is_closed()
     }
 
+    /// Returns the number of child scopes that are still alive.
+    ///
+    /// A child that was created and then dropped no longer holds its state,
+    /// so it is not counted. The parent prunes those expired references when
+    /// it creates another child, so creating and discarding child scopes
+    /// repeatedly does not make the parent's child list grow without bound.
+    /// This is a read-only diagnostic; it does not close or revive a child.
+    pub fn live_child_count(&self) -> usize {
+        mutex_lock(&self.state.children)
+            .iter()
+            .filter(|child| child.strong_count() > 0)
+            .count()
+    }
+
     /// Creates a child scope under this scope.
     ///
     /// The child is registered in the same tree index and keeps a strong
@@ -145,7 +159,9 @@ impl Scope {
             index: Arc::clone(&self.state.index),
         });
         state.index.insert(&state);
-        mutex_lock(&self.state.children).push(Arc::downgrade(&state));
+        let mut children = mutex_lock(&self.state.children);
+        children.retain(|child| child.strong_count() > 0);
+        children.push(Arc::downgrade(&state));
 
         Ok(Self { state })
     }
@@ -418,6 +434,21 @@ impl Scope {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn retract_published(&self, entries: &[Arc<ServiceEntry>]) {
+        let mut services = write_lock(&self.state.services);
+        for entry in entries {
+            let matches = services
+                .get(entry.name)
+                .map(|registered| registered.id == entry.id)
+                .unwrap_or(false);
+            if matches {
+                if let Some(removed) = services.remove(entry.name) {
+                    removed.retire();
+                }
+            }
+        }
     }
 
     pub(crate) fn remove_registration(&self, name: &'static str, service: ServiceId) -> bool {
@@ -907,4 +938,28 @@ fn retire_map(lock: &RwLock<ServiceMap>) {
         entry.retire();
     }
     services.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creating_and_dropping_children_does_not_grow_the_parent_child_index() {
+        let root = Scope::new_root();
+        for _ in 0..1_024 {
+            let child = match root.create_child(ScopeVisibility::Inherit) {
+                Ok(child) => child,
+                Err(error) => panic!("child creation failed: {error}"),
+            };
+            drop(child);
+        }
+
+        let stored = mutex_lock(&root.state.children).len();
+        assert!(
+            stored <= 1,
+            "the parent retained {stored} child slots after repeated create/drop churn"
+        );
+        assert_eq!(root.live_child_count(), 0);
+    }
 }

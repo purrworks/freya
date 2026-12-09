@@ -7,10 +7,11 @@
 
 This document describes the architecture freya is being built towards. The workspace and crate
 boundaries exist. The kernel currently implements the typed, scoped service registry, service
-leases, reversible effects, transactional plugin activation and a minimal `mount` / `unload` /
-`reload` supervisor. Pending dependency scheduling, live events, diagnostics, the runtime, the Lua
-host and desktop behaviour are not implemented yet. As code lands, this document must describe the
-actual tree and contracts rather than the plan.
+leases, reversible effects, transactional plugin activation with per-activation private scopes,
+declared service publication, cancellable drains and coordinated shutdown, plus a minimal `mount` /
+`unload` / `reload` supervisor. Pending dependency scheduling, live events, diagnostics beyond
+drop-time drain records, the runtime, the Lua host and desktop behaviour are not implemented yet. As
+code lands, this document must describe the actual tree and contracts rather than the plan.
 
 Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit +
 Tauri** form the host and capability foundation. **Lua 5.4** implements both applications and
@@ -94,11 +95,19 @@ Its responsibilities are:
 
 The implemented kernel slice covers service, dependency, lifecycle, activation, effect and
 generation/lease responsibilities, with dependency scheduling limited to mount-time required and
-optional checks. `Plugin::load` receives a restricted `PluginContext`; its service registrations
-stay staged until the whole activation can be published atomically. Replacing a generation keeps old
-handles and leases valid while the old effect group drains in reverse registration order. A missing
-required dependency fails the mount; this slice does not queue `PENDING` plugins or wake waiters.
-Drain has no kernel timer, so the supervisor above the kernel owns timeout policy.
+optional checks. Each activation owns a private child scope of the shared provider scope:
+`PluginContext` keeps private registrations there and publishes only services declared in the
+descriptor's `provides` list. An undeclared publication fails the mount with `PROVIDE_NOT_DECLARED`
+and rolls the whole activation back. `Plugin::load` receives that restricted context, and its staged
+sets are published together with the `ACTIVE` transition under one commit, so a failed publication
+leaves neither a visible service nor an active record. Replacing a generation keeps old handles and
+leases valid while the old effect group drains in reverse registration order. Unload and reload
+accept an optional cancellation token: a cancelled drain keeps the revoked group in the kernel's
+pending drains, reports `DRAIN_CANCELLED` with the live lease count, and `drain_pending` finishes
+the cleanup after the leases are released. `shutdown` revokes, stops, drains and closes the provider
+scope, while `Drop` only revokes and records `DRAIN_SKIPPED` diagnostics. A missing required
+dependency fails the mount; this slice does not queue `PENDING` plugins or wake waiters. Drain has
+no kernel timer, so the supervisor above the kernel owns timeout policy.
 
 A child scope may represent an app or instance, but those words remain runtime concepts. Scope
 visibility is not a substitute for capability authorization.

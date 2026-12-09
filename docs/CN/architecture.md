@@ -6,10 +6,11 @@
 </p>
 
 本文描述 freya 正在朝之构建的架构。Workspace 和 Crate 边界已经存在。Kernel 目前实现了
-类型化、带作用域的服务注册表、服务 Lease、可逆 Effect、事务化插件激活，以及最小的
-`mount` / `unload` / `reload` Supervisor；Pending 依赖调度、实时事件、诊断、Runtime、
-Lua Host 和桌面行为尚未实现。代码继续落地后，本文必须描述真实的目录和契约，而不是继续
-描述计划。
+类型化、带作用域的服务注册表、服务 Lease、可逆 Effect、带每次激活私有子 Scope 的事务化
+插件激活、服务声明的发布校验、可取消 Drain 与协同 Shutdown，以及最小的
+`mount` / `unload` / `reload` Supervisor；Pending 依赖调度、实时事件、Drop 之外的诊断、
+Runtime、Lua Host 和桌面行为尚未实现。代码继续落地后，本文必须描述真实的目录和契约，
+而不是继续描述计划。
 
 Freya 是本地 AI 应用平台，不是限定 Persona 的 Agent 或 CLI。**Rust + purr-kit + Tauri**
 构成宿主和能力基础；**Lua 5.4** 实现应用与应用层插件；**TypeScript** 实现受信任桌面工作台
@@ -88,10 +89,16 @@ Conversation Session 和 Persona 属于 Chat App，不是平台顶层组合模�
 - 有作用域的实时事件和可诊断生命周期。
 
 已实现的 Kernel 切片覆盖服务、依赖、生命周期、激活、Effect 与 Generation/Lease 职责；
-依赖调度仅限挂载时的必需和可选检查。`Plugin::load` 接收受限的 `PluginContext`；其服务注册
-先进入暂存区，直到整个激活可以原子发布。替换 Generation 时，旧句柄与 Lease 保持有效，旧
-EffectGroup 按注册逆序 Drain。必需依赖缺失会使挂载失败；本切片不排队 `PENDING` 插件，也不
-唤醒 Waiter。Kernel 不拥有 Drain 定时器，超时策略由上层 Supervisor 负责。
+依赖调度仅限挂载时的必需和可选检查。每次激活拥有共享 Provider Scope 下的私有子 Scope：
+`PluginContext` 把私有注册留在该子 Scope，只发布 Descriptor `provides` 中声明的服务；未声明
+的发布会以 `PROVIDE_NOT_DECLARED` 使挂载失败并整体回滚。`Plugin::load` 接收这一受限上下文，
+暂存注册与 `ACTIVE` 转换在同一个 Commit 内发布，因此发布失败既不会留下可见服务，也不会留下
+Active 记录。替换 Generation 时，旧句柄与 Lease 保持有效，旧 EffectGroup 按注册逆序 Drain。
+unload/reload 接受可选 Cancellation；被取消的 Drain 会把已 Revoke 的 Group 留在 Kernel 的
+Pending Drain 中，以 `DRAIN_CANCELLED` 报告仍存活的 Lease 数，`drain_pending` 在 Lease 释放后
+完成清理。`shutdown` 依次 Revoke、Stop、Drain 并关闭 Provider Scope；`Drop` 只 Revoke 并记录
+`DRAIN_SKIPPED` 诊断。必需依赖缺失会使挂载失败；本切片不排队 `PENDING` 插件，也不唤醒
+Waiter。Kernel 不拥有 Drain 定时器，超时策略由上层 Supervisor 负责。
 
 子 Scope 可以表示 App 或 Instance，但这些词汇仍属于 Runtime。Scope 可见性不能替代
 Capability 授权。

@@ -9,27 +9,28 @@
 //! Activation is a transaction:
 //!
 //! ```text
-//! load into a staged registry
+//! create a private child scope
+//!   -> load into staged provider and private registries
 //!   -> validate dependencies and publication
 //!   -> publish all staged services atomically
 //!   -> ACTIVE
 //! ```
 //!
-//! Any failure before publication revokes the staged effects and drains them.
-//! Staged services were never in the public scope, so rollback leaves no
-//! visible registration behind. The original load error is preserved and
-//! cleanup errors are reported beside it rather than replacing it.
+//! Any failure before publication revokes the staged effects, drains them and
+//! closes the private scope. Staged services were never in a public scope, so
+//! rollback leaves no visible registration behind. The original load error is
+//! preserved and cleanup errors are reported beside it rather than replacing
+//! it.
 
 use std::fmt;
-use std::sync::MutexGuard;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::context::{PluginContext, StagedServices};
 use crate::effect::{plugin_state_for, EffectGroup, EffectGroupState};
 use crate::error::KernelError;
 use crate::id::{Generation, OwnerId, PluginId};
 use crate::plugin::{Plugin, PluginDescriptor};
-use crate::scope::Scope;
+use crate::scope::{Scope, ScopeVisibility};
 use crate::service::ServiceEntry;
 
 /// The lifecycle state of one plugin record.
@@ -110,39 +111,50 @@ pub(crate) struct Activation {
     pub(crate) owner: OwnerId,
     pub(crate) generation: Generation,
     pub(crate) effects: EffectGroup,
-    pub(crate) staged: Vec<Arc<ServiceEntry>>,
+    pub(crate) scope: Scope,
+    pub(crate) provides: Vec<Arc<ServiceEntry>>,
+    pub(crate) private: Vec<Arc<ServiceEntry>>,
 }
 
 pub(crate) async fn activate(
     plugin: Box<dyn Plugin>,
     descriptor: &PluginDescriptor,
-    scope: &Scope,
+    provider: &Scope,
     generation: Generation,
 ) -> Result<Activation, KernelError> {
     let plugin_id = descriptor.id();
     let owner = OwnerId::allocate();
     let effects = EffectGroup::new(plugin_id, owner, generation);
-    let staged: Arc<StagedServices> = Arc::new(Mutex::new(Vec::new()));
+    let staged = Arc::new(StagedServices::new());
     let declared = descriptor.injections().collect();
+    let provides = descriptor.provides().to_vec();
+    let scope = provider.create_child(ScopeVisibility::Inherit)?;
     let context = PluginContext::new(
         plugin_id,
         owner,
         generation,
         scope.clone(),
+        provider.clone(),
         effects.clone(),
         Arc::clone(&staged),
         declared,
+        provides,
     );
 
     let mut plugin = plugin;
     match plugin.load(context).await {
-        Ok(()) if effects.state() == EffectGroupState::Active => Ok(Activation {
-            plugin,
-            owner,
-            generation,
-            effects,
-            staged: take_staged(&staged),
-        }),
+        Ok(()) if effects.state() == EffectGroupState::Active => {
+            let (provides, private) = staged.take();
+            Ok(Activation {
+                plugin,
+                owner,
+                generation,
+                effects,
+                scope,
+                provides,
+                private,
+            })
+        }
         Ok(()) => {
             let source = KernelError::invalid_state_transition(
                 plugin_id,
@@ -154,6 +166,7 @@ pub(crate) async fn activate(
                 KernelError::plugin_load_failed(plugin_id, generation, source, Vec::new()),
             )
             .await;
+            scope.close();
             Err(error)
         }
         Err(source) => {
@@ -162,6 +175,7 @@ pub(crate) async fn activate(
                 KernelError::plugin_load_failed(plugin_id, generation, source, Vec::new()),
             )
             .await;
+            scope.close();
             Err(error)
         }
     }
@@ -194,12 +208,4 @@ pub(crate) async fn rollback(effects: &EffectGroup, source: KernelError) -> Kern
         }
         other => other,
     }
-}
-
-fn take_staged(staged: &Arc<StagedServices>) -> Vec<Arc<ServiceEntry>> {
-    let mut staged: MutexGuard<'_, Vec<Arc<ServiceEntry>>> = match staged.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    std::mem::take(&mut *staged)
 }

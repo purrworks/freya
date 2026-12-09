@@ -4,13 +4,13 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use freya_kernel::{
-    DrainReport, Effect, EffectGroup, EffectGroupState, Generation, Kernel, KernelError,
-    KernelErrorCode, OwnerId, Plugin, PluginContext, PluginDescriptor, PluginFuture, PluginId,
-    PluginState, PluginVersion, Scope, ServiceKey,
+    Cancellation, DrainReport, Effect, EffectGroup, EffectGroupState, Generation, Kernel,
+    KernelError, KernelErrorCode, OwnerId, Plugin, PluginContext, PluginDescriptor, PluginFuture,
+    PluginId, PluginState, PluginVersion, Scope, ScopeId, ServiceKey,
 };
 
 const PROVIDED: ServiceKey<u32> = ServiceKey::new("test.plugin.provided");
@@ -18,6 +18,9 @@ const REQUIRED: ServiceKey<u32> = ServiceKey::new("test.plugin.required");
 const OPTIONAL: ServiceKey<u32> = ServiceKey::new("test.plugin.optional");
 const UNDECLARED: ServiceKey<u32> = ServiceKey::new("test.plugin.undeclared");
 const RELOAD_FAILED: ServiceKey<u32> = ServiceKey::new("test.plugin.reload-failed");
+const PRIVATE: ServiceKey<u32> = ServiceKey::new("test.plugin.private");
+const PUBLIC_A: ServiceKey<u32> = ServiceKey::new("test.plugin.public-a");
+const PUBLIC_B: ServiceKey<u32> = ServiceKey::new("test.plugin.public-b");
 
 fn plugin_id(name: &'static str) -> PluginId {
     PluginId::new(name)
@@ -152,6 +155,11 @@ fn new_error_codes_have_stable_spellings() {
         "EFFECT_DRAIN_FAILED"
     );
     assert_eq!(KernelErrorCode::DrainSkipped.as_str(), "DRAIN_SKIPPED");
+    assert_eq!(
+        KernelErrorCode::ProvideNotDeclared.as_str(),
+        "PROVIDE_NOT_DECLARED"
+    );
+    assert_eq!(KernelErrorCode::DrainCancelled.as_str(), "DRAIN_CANCELLED");
 }
 
 #[test]
@@ -653,4 +661,447 @@ fn lock_log<'a>(log: &'a Mutex<Vec<&'static str>>) -> std::sync::MutexGuard<'a, 
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+fn lock_context(cell: &Mutex<Option<PluginContext>>) -> MutexGuard<'_, Option<PluginContext>> {
+    match cell.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn captured_scope_id(cell: &Arc<Mutex<Option<PluginContext>>>) -> ScopeId {
+    match lock_context(cell).as_ref() {
+        Some(context) => context.scope_id(),
+        None => panic!("the plugin did not publish its context for the test"),
+    }
+}
+
+fn isolated_plugin(
+    name: &'static str,
+    private_value: u32,
+    public_key: ServiceKey<u32>,
+    public_value: u32,
+    captured: Arc<Mutex<Option<PluginContext>>>,
+) -> Box<dyn Plugin> {
+    let descriptor = descriptor(name, "1.0.0")
+        .optional_require(PRIVATE)
+        .optional_require(PUBLIC_B)
+        .provide(public_key);
+    Box::new(TestPlugin::new(descriptor, move |context| {
+        let private = context.register_private(PRIVATE, Arc::new(private_value))?;
+        assert_eq!(private.value(), &private_value);
+        let _public = context.register(public_key, Arc::new(public_value))?;
+        *lock_context(&captured) = Some(context);
+        Ok(())
+    }))
+}
+
+fn context_resolve(
+    cell: &Arc<Mutex<Option<PluginContext>>>,
+    key: ServiceKey<u32>,
+) -> Result<u32, KernelError> {
+    let context = lock_context(cell);
+    let context = match context.as_ref() {
+        Some(context) => context,
+        None => panic!("the plugin did not publish its context for the test"),
+    };
+    context.resolve(key).map(|service| *service.value())
+}
+
+#[test]
+fn plugin_activations_isolate_private_services_and_publish_only_provided_ones() {
+    let kernel = Kernel::new();
+    let a_context = Arc::new(Mutex::new(None));
+    let b_context = Arc::new(Mutex::new(None));
+
+    expect_ok(ready(kernel.mount(isolated_plugin(
+        "test.isolation-a",
+        11,
+        PUBLIC_A,
+        1,
+        Arc::clone(&a_context),
+    ))));
+    expect_ok(ready(kernel.mount(isolated_plugin(
+        "test.isolation-b",
+        22,
+        PUBLIC_B,
+        2,
+        Arc::clone(&b_context),
+    ))));
+
+    let a_scope_id = captured_scope_id(&a_context);
+    let b_scope_id = captured_scope_id(&b_context);
+    assert_ne!(
+        a_scope_id, b_scope_id,
+        "each activation must own a distinct private scope"
+    );
+
+    assert_code(
+        kernel.scope().resolve(PRIVATE),
+        KernelErrorCode::ServiceOutsideScope,
+    );
+    assert_eq!(expect_ok(kernel.resolve(PUBLIC_A)).value(), &1);
+    assert_eq!(expect_ok(kernel.resolve(PUBLIC_B)).value(), &2);
+
+    assert_eq!(
+        expect_ok(context_resolve(&a_context, PRIVATE)),
+        11,
+        "a context resolves its own private service"
+    );
+    assert_eq!(
+        expect_ok(context_resolve(&b_context, PRIVATE)),
+        22,
+        "a private service with the same name is isolated per activation"
+    );
+    assert_eq!(
+        expect_ok(context_resolve(&a_context, PUBLIC_B)),
+        2,
+        "a private scope inherits the shared provider services"
+    );
+
+    let a_private = expect_ok(kernel.scope().find_scope(a_scope_id));
+    let b_private = expect_ok(kernel.scope().find_scope(b_scope_id));
+    assert_eq!(expect_ok(a_private.resolve(PRIVATE)).value(), &11);
+    assert_eq!(expect_ok(b_private.resolve(PRIVATE)).value(), &22);
+
+    expect_ok(ready(kernel.unload(plugin_id("test.isolation-a"))));
+
+    assert_code(
+        kernel.scope().find_scope(a_scope_id),
+        KernelErrorCode::ScopeNotFound,
+    );
+    assert_code(
+        kernel.scope().resolve(PUBLIC_A),
+        KernelErrorCode::ServiceNotFound,
+    );
+    assert_eq!(expect_ok(kernel.resolve(PUBLIC_B)).value(), &2);
+    let b_private = expect_ok(kernel.scope().find_scope(b_scope_id));
+    assert_eq!(
+        expect_ok(b_private.resolve(PRIVATE)).value(),
+        &22,
+        "unloading one plugin must not revoke another plugin's private service"
+    );
+}
+
+#[test]
+fn publishing_an_undeclared_service_rolls_back_the_activation() {
+    let kernel = Kernel::new();
+    let failing = TestPlugin::new(
+        descriptor("test.undeclared-publish", "1.0.0").provide(PROVIDED),
+        |context| {
+            let _staged = context.register(UNDECLARED, Arc::new(3))?;
+            Ok(())
+        },
+    );
+
+    let error = expect_err(ready(kernel.mount(Box::new(failing))));
+    expect_code(&error, KernelErrorCode::PluginLoadFailed);
+    match &error {
+        KernelError::PluginLoadFailed { source, .. } => {
+            expect_code(source, KernelErrorCode::ProvideNotDeclared);
+        }
+        other => panic!("expected PLUGIN_LOAD_FAILED, got {other}"),
+    }
+    assert_eq!(
+        kernel.plugin_state(plugin_id("test.undeclared-publish")),
+        Some(PluginState::Failed)
+    );
+    assert_code(
+        kernel.scope().resolve(UNDECLARED),
+        KernelErrorCode::ServiceNotFound,
+    );
+    assert_code(
+        kernel.scope().resolve(PROVIDED),
+        KernelErrorCode::ServiceNotFound,
+    );
+
+    let consistent = TestPlugin::new(
+        descriptor("test.declared-publish", "1.0.0").provide(PROVIDED),
+        |context| {
+            let _published = context.register(PROVIDED, Arc::new(4))?;
+            Ok(())
+        },
+    );
+    let handle = expect_ok(ready(kernel.mount(Box::new(consistent))));
+    assert_eq!(handle.state(), PluginState::Active);
+    assert_eq!(expect_ok(kernel.resolve(PROVIDED)).value(), &4);
+}
+
+#[test]
+fn a_conflicting_provider_publication_fails_the_mount_without_touching_the_existing_plugin() {
+    let kernel = Kernel::new();
+    let owner = expect_ok(ready(kernel.mount(service_plugin(
+        "test.conflict-owner",
+        "1.0.0",
+        1,
+    ))));
+
+    let failing = TestPlugin::new(
+        descriptor("test.conflict", "1.0.0").provide(PROVIDED),
+        |context| {
+            let _staged = context.register(PROVIDED, Arc::new(2))?;
+            Ok(())
+        },
+    );
+    let error = expect_err(ready(kernel.mount(Box::new(failing))));
+    expect_code(&error, KernelErrorCode::PluginLoadFailed);
+    match &error {
+        KernelError::PluginLoadFailed {
+            source, cleanup, ..
+        } => {
+            expect_code(source, KernelErrorCode::DuplicateService);
+            assert!(cleanup.is_empty(), "rollback should be clean: {cleanup:?}");
+        }
+        other => panic!("expected PLUGIN_LOAD_FAILED, got {other}"),
+    }
+
+    assert_eq!(
+        kernel.plugin_state(plugin_id("test.conflict")),
+        Some(PluginState::Failed)
+    );
+    assert_eq!(
+        kernel.plugin_state(plugin_id("test.conflict-owner")),
+        Some(PluginState::Active)
+    );
+    let current = expect_ok(kernel.resolve(PROVIDED));
+    assert_eq!(current.value(), &1);
+    assert_eq!(current.generation(), owner.generation());
+}
+
+fn cleanup_plugin(
+    name: &'static str,
+    version: &'static str,
+    value: u32,
+    cleaned: Arc<AtomicBool>,
+) -> Box<dyn Plugin> {
+    let descriptor = descriptor(name, version).provide(PROVIDED);
+    Box::new(TestPlugin::new(descriptor, move |context| {
+        let flag = Arc::clone(&cleaned);
+        context.effect_group().add(Effect::new(
+            "test.cleanup",
+            || {},
+            move || {
+                let flag = Arc::clone(&flag);
+                Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            },
+        ))?;
+        let _service = context.register(PROVIDED, Arc::new(value))?;
+        Ok(())
+    }))
+}
+
+#[test]
+fn cancelling_a_reload_during_the_old_drain_keeps_the_new_generation_and_records_the_pending_drain()
+{
+    let kernel = Kernel::new();
+    let id = plugin_id("test.cancel-reload");
+    let first_cleaned = Arc::new(AtomicBool::new(false));
+    let first = expect_ok(ready(kernel.mount(cleanup_plugin(
+        id.as_str(),
+        "1.0.0",
+        1,
+        Arc::clone(&first_cleaned),
+    ))));
+    let old_generation = first.generation();
+    let (old_handle, old_lease) = expect_ok(kernel.resolve_leased(PROVIDED)).into_parts();
+
+    let cancellation = Cancellation::new();
+    let second_cleaned = Arc::new(AtomicBool::new(false));
+    let mut reload = Box::pin(kernel.reload_with_cancellation(
+        cleanup_plugin(id.as_str(), "2.0.0", 2, Arc::clone(&second_cleaned)),
+        Some(&cancellation),
+    ));
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    poll_pending(reload.as_mut(), &mut context);
+
+    let current = kernel
+        .plugin_handle(id)
+        .unwrap_or_else(|| panic!("reload must publish the new generation"));
+    assert_eq!(current.state(), PluginState::Active);
+    assert_ne!(current.generation(), old_generation);
+    assert_eq!(expect_ok(kernel.resolve(PROVIDED)).value(), &2);
+    assert!(
+        !first_cleaned.load(Ordering::SeqCst),
+        "the old cleanup must still wait for the old lease"
+    );
+
+    cancellation.cancel();
+    let error = expect_err(poll_ready(reload.as_mut(), &mut context));
+    expect_code(&error, KernelErrorCode::DrainCancelled);
+    match &error {
+        KernelError::DrainCancelled { active_leases, .. } => {
+            assert_eq!(*active_leases, 1, "the error must report the live lease");
+        }
+        other => panic!("expected DRAIN_CANCELLED, got {other}"),
+    }
+    assert_eq!(kernel.pending_drain_count(), 1);
+    assert_eq!(kernel.plugin_state(id), Some(PluginState::Active));
+    assert_eq!(expect_ok(kernel.resolve(PROVIDED)).value(), &2);
+    assert!(!first_cleaned.load(Ordering::SeqCst));
+
+    drop(old_lease);
+    let reports = ready(kernel.drain_pending());
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].generation(), old_generation);
+    assert!(reports[0].is_clean(), "{:?}", reports[0]);
+    assert!(
+        first_cleaned.load(Ordering::SeqCst),
+        "drain_pending must run the remaining cleanup"
+    );
+    assert_eq!(kernel.pending_drain_count(), 0);
+    assert_eq!(old_handle.value(), &1);
+}
+
+#[test]
+fn cancelling_an_unload_records_the_pending_drain_and_drain_pending_disposes_the_record() {
+    let kernel = Kernel::new();
+    let id = plugin_id("test.cancel-unload");
+    let cleaned = Arc::new(AtomicBool::new(false));
+    expect_ok(ready(kernel.mount(cleanup_plugin(
+        id.as_str(),
+        "1.0.0",
+        5,
+        Arc::clone(&cleaned),
+    ))));
+    let (_handle, lease) = expect_ok(kernel.resolve_leased(PROVIDED)).into_parts();
+
+    let cancellation = Cancellation::new();
+    let mut unload = Box::pin(kernel.unload_with_cancellation(id, Some(&cancellation)));
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    poll_pending(unload.as_mut(), &mut context);
+
+    cancellation.cancel();
+    let error = expect_err(poll_ready(unload.as_mut(), &mut context));
+    expect_code(&error, KernelErrorCode::DrainCancelled);
+    match &error {
+        KernelError::DrainCancelled { active_leases, .. } => assert_eq!(*active_leases, 1),
+        other => panic!("expected DRAIN_CANCELLED, got {other}"),
+    }
+
+    assert_eq!(kernel.plugin_state(id), Some(PluginState::Unloading));
+    assert_code(
+        kernel.scope().resolve(PROVIDED),
+        KernelErrorCode::ServiceNotFound,
+    );
+    assert_eq!(kernel.pending_drain_count(), 1);
+
+    drop(lease);
+    let reports = ready(kernel.drain_pending());
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].is_clean(), "{:?}", reports[0]);
+    assert!(
+        cleaned.load(Ordering::SeqCst),
+        "the pending drain must execute the cleanup"
+    );
+    assert_eq!(kernel.plugin_state(id), None);
+    assert_eq!(kernel.pending_drain_count(), 0);
+}
+
+struct ShutdownPlugin {
+    descriptor: PluginDescriptor,
+    scope: Scope,
+    stopped: Arc<AtomicBool>,
+    cleaned: Arc<AtomicBool>,
+}
+
+impl Plugin for ShutdownPlugin {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn load<'a>(&'a mut self, context: PluginContext) -> PluginFuture<'a> {
+        let cleaned = Arc::clone(&self.cleaned);
+        Box::pin(async move {
+            context.effect_group().add(Effect::new(
+                "test.shutdown-cleanup",
+                || {},
+                move || {
+                    let cleaned = Arc::clone(&cleaned);
+                    Box::pin(async move {
+                        cleaned.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                },
+            ))?;
+            let _service = context.register(PROVIDED, Arc::new(5))?;
+            Ok(())
+        })
+    }
+
+    fn stop<'a>(&'a mut self) -> PluginFuture<'a> {
+        let scope = self.scope.clone();
+        let stopped = Arc::clone(&self.stopped);
+        Box::pin(async move {
+            assert!(
+                scope.resolve(PROVIDED).is_err(),
+                "shutdown must revoke before calling the stop hook"
+            );
+            stopped.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn shutdown_revokes_stops_drains_and_closes_the_scope_and_is_idempotent() {
+    let kernel = Kernel::new();
+    let diagnostics = kernel.diagnostics();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let plugin = ShutdownPlugin {
+        descriptor: descriptor("test.shutdown", "1.0.0").provide(PROVIDED),
+        scope: kernel.scope().clone(),
+        stopped: Arc::clone(&stopped),
+        cleaned: Arc::clone(&cleaned),
+    };
+    expect_ok(ready(kernel.mount(Box::new(plugin))));
+    assert_eq!(expect_ok(kernel.resolve(PROVIDED)).value(), &5);
+
+    let reports = ready(kernel.shutdown());
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].plugin(), plugin_id("test.shutdown"));
+    match reports[0].report() {
+        Some(report) => assert!(report.is_clean(), "{report:?}"),
+        None => panic!("an active plugin must report its drain"),
+    }
+    assert!(
+        stopped.load(Ordering::SeqCst),
+        "shutdown must run stop hooks"
+    );
+    assert!(cleaned.load(Ordering::SeqCst), "shutdown must run cleanups");
+    assert!(kernel.scope().is_closed());
+    assert_code(
+        kernel.scope().resolve(PROVIDED),
+        KernelErrorCode::ScopeClosed,
+    );
+
+    let second = ready(kernel.shutdown());
+    assert!(second.is_empty(), "shutdown must be idempotent");
+    assert!(!diagnostics.dropped_without_shutdown());
+}
+
+#[test]
+fn dropping_a_kernel_without_shutdown_records_a_skipped_drain_diagnostic() {
+    let kernel = Kernel::new();
+    let diagnostics = kernel.diagnostics();
+    let scope = kernel.scope().clone();
+    expect_ok(ready(kernel.mount(service_plugin(
+        "test.drop-diagnostics",
+        "1.0.0",
+        41,
+    ))));
+
+    drop(kernel);
+
+    assert!(diagnostics.dropped_without_shutdown());
+    let skipped = diagnostics.skipped_drains();
+    assert_eq!(skipped.len(), 1);
+    expect_code(&skipped[0], KernelErrorCode::DrainSkipped);
+    assert_code(scope.resolve(PROVIDED), KernelErrorCode::ScopeClosed);
 }

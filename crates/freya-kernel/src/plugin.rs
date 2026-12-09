@@ -2,9 +2,17 @@
 //! loading contract.
 //!
 //! A plugin declares what it provides and what it needs before it is loaded.
-//! The descriptor is the kernel's input for dependency checks and diagnostics;
-//! the plugin's [`Plugin::load`] implementation performs the actual
-//! registrations through a [`PluginContext`](crate::PluginContext).
+//! The descriptor is the kernel's input for dependency checks, publication
+//! validation and diagnostics; the plugin's [`Plugin::load`] implementation
+//! performs the actual registrations through a
+//! [`PluginContext`](crate::PluginContext).
+//!
+//! Service publication is declaration-checked. A context registration that is
+//! staged for the shared provider scope must match a `provides` declaration by
+//! service name and Rust type, or the activation fails with
+//! [`KernelErrorCode::ProvideNotDeclared`](crate::KernelErrorCode::ProvideNotDeclared).
+//! Private registrations use the activation's private child scope and do not
+//! need a `provides` declaration.
 //!
 //! This slice does not schedule pending plugins. A missing optional injection
 //! is allowed to stay missing, and a missing required injection fails the
@@ -101,6 +109,12 @@ impl ServiceDeclaration {
 /// its context may resolve. A declaration does not register anything; it only
 /// permits the matching operation. Duplicate names within one category are
 /// preserved and treated as one requirement by the kernel.
+///
+/// The `provides` list is enforced at publication time: a service registered
+/// through [`PluginContext::register`](crate::PluginContext::register) must
+/// match one declaration by name and Rust type. Registration through
+/// [`PluginContext::register_private`](crate::PluginContext::register_private)
+/// stays in the activation's private scope and needs no `provides` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginDescriptor {
     id: PluginId,
@@ -194,12 +208,15 @@ impl PluginDescriptor {
 /// # Loading
 ///
 /// [`Plugin::load`] receives a [`PluginContext`] bound to the activation's
-/// plugin identity, owner, scope, generation and effect group. Every service
-/// registration made through that context is recorded as a reversible effect
-/// and staged, not published. The kernel publishes the staged set atomically
-/// only after this future resolves with `Ok(())`. If it resolves with an
-/// error, or any later activation step fails, the kernel revokes and drains
-/// the staged effects and leaves no public registration behind.
+/// plugin identity, owner, private scope, shared provider scope, generation
+/// and effect group. Every service registration made through that context is
+/// recorded as a reversible effect and staged, not published. Declared
+/// providers go to the shared provider scope; private registrations stay in
+/// the activation's child scope. The kernel publishes both staged sets
+/// atomically only after this future resolves with `Ok(())`. If it resolves
+/// with an error, or any later activation step fails, the kernel revokes and
+/// drains the staged effects, closes the private scope and leaves no public
+/// registration behind.
 ///
 /// # Stopping
 ///
