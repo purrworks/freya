@@ -28,23 +28,27 @@ freya-runtime
   |-- EventLog / Projection / UI broker
   |-- Subagent and Job services
   |
-  v
-freya-kernel
-  |-- Context / Scope / Service Registry
-  |-- Plugin lifecycle / Dependency graph / Effect
-  |-- Scoped live events
+  +--> freya-kernel
+  |      |-- Context / Scope / Service Registry
+  |      |-- Plugin lifecycle / Dependency graph / Effect
+  |      `-- Scoped live events
   |
-  +-----------------------------+
-  |                             |
-  v                             v
-freya-lua-host                Rust capability plugins
-  |-- Lua Realm supervision     |-- inference / tools / sandbox
-  |-- package/module loader     |-- storage / HTTP / process
-  |-- async and stream bridge   |-- skills / search
-  |-- Lua app and plugin SDK    |
-  |                             |
-  v                             v
-Lua apps and plugins          purr-kit
+  `--> freya-lua-host ----> freya-kernel
+         |-- Lua Realm supervision
+         |-- package/module loader
+         |-- async and stream bridge
+         |-- Lua app and plugin SDK
+         |
+         v
+       Lua apps and plugins
+
+Rust capability plugins ----> freya-kernel
+  |-- inference / tools / sandbox
+  |-- storage / HTTP / process
+  |-- skills / search
+  |
+  v
+purr-kit
 ```
 
 The central boundary is:
@@ -230,7 +234,11 @@ Prettier.
 pnpm install
 make fmt
 make fmt-check
+make ci
 ```
+
+`make ci` is the current complete gate: formatting, locked Cargo check, tests and Clippy with
+warnings denied.
 
 Local working notes under `docs/plans/` and `docs/design-notes/` are ignored and are not release
 artifacts or formatting-gate inputs.

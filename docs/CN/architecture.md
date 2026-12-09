@@ -26,23 +26,27 @@ freya-runtime
   |-- EventLog / Projection / UI Broker
   |-- Subagent 与 Job 服务
   |
-  v
-freya-kernel
-  |-- Context / Scope / Service Registry
-  |-- 插件生命周期 / 依赖图 / Effect
-  |-- 有作用域的实时事件
+  +--> freya-kernel
+  |      |-- Context / Scope / Service Registry
+  |      |-- 插件生命周期 / 依赖图 / Effect
+  |      `-- 有作用域的实时事件
   |
-  +-----------------------------+
-  |                             |
-  v                             v
-freya-lua-host                Rust Capability 插件
-  |-- Lua Realm 监督            |-- 推理 / 工具 / 沙箱
-  |-- 包与模块加载器            |-- 存储 / HTTP / 进程
-  |-- 异步与流桥                |-- 技能 / 搜索
-  |-- Lua App 与插件 SDK        |
-  |                             |
-  v                             v
-Lua Apps 与 Plugins           purr-kit
+  `--> freya-lua-host ----> freya-kernel
+         |-- Lua Realm 监督
+         |-- 包与模块加载器
+         |-- 异步与流桥
+         |-- Lua App 与插件 SDK
+         |
+         v
+       Lua Apps 与 Plugins
+
+Rust Capability 插件 ----> freya-kernel
+  |-- 推理 / 工具 / 沙箱
+  |-- 存储 / HTTP / 进程
+  |-- 技能 / 搜索
+  |
+  v
+purr-kit
 ```
 
 核心边界：
@@ -216,7 +220,10 @@ Prettier。
 pnpm install
 make fmt
 make fmt-check
+make ci
 ```
+
+`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试和禁止警告的 Clippy。
 
 `docs/plans/` 和 `docs/design-notes/` 是忽略的本地工作笔记，不是发布产物或格式门禁输入。
 

@@ -36,7 +36,8 @@ executable itself is still `freya`.
 
 Install the JavaScript tooling with `pnpm install`, then run `make fmt` to format Rust with
 `rustfmt` and the documentation and Web sources with Prettier. Use `make fmt-check` to check without
-modifying files.
+modifying files. Run `make ci` for the complete current gate: formatting, locked Cargo check, tests
+and Clippy with warnings denied.
 
 ## Status
 

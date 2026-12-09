@@ -24,21 +24,17 @@ Current repository-wide commands:
 
 ```bash
 pnpm install    # once per clone, or when the frontend lockfile changes
-make fmt        # write formatting: rustfmt when a Cargo workspace exists, then Prettier
+make fmt        # write formatting: rustfmt, then Prettier
 make fmt-check  # check formatting without modifying files
+make check      # cargo check --workspace --locked
+make test       # cargo test --workspace --locked
+make lint       # clippy for all workspace targets, warnings as errors
+make ci         # the complete current gate
 ```
 
-When a root Cargo workspace exists, the Rust checks are also required:
-
-```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-Run the checks for every package touched by a change once those packages and their scripts exist. Do
-not claim that a build, test or lint ran when its manifest or entry point does not exist.
-`make fmt-check` is the current formatting gate, not a substitute for tests or a future full CI
-gate.
+`make ci` runs formatting checks, locked Cargo check, tests and Clippy. Run the checks for every
+package touched by a change once those packages and their scripts exist. Do not claim that a build,
+test or lint ran when its manifest or entry point does not exist.
 
 `cargo build` succeeding is not sufficient evidence: lints and behaviour tests carry rules that a
 build does not check.
