@@ -7,25 +7,24 @@
 
 > Freyja's chariot is drawn by two cats. A harness, in the oldest sense of the word.
 
-`freya` is a pluggable persona-agent desktop application built on
+`freya` is a local AI application platform built on
 [purr-kit](https://github.com/purrworks/purr-kit). One idea from each of its two parents:
 
 - From **purr-kit**: model calls, tool execution, capability narrowing and sandbox boundaries are
-  solved problems. A persona is data — a system message and a skill catalogue — and nothing is
-  generated or compiled for one.
+  solved problems. Applications compose these capabilities; personas are data used by the Chat App,
+  not the platform's top-level abstraction.
 - From **DeepSeek Harness**: everything is a plugin. The model adapter, the tool sources, the
   session log and the agent loop itself are plugins behind one mechanism, replaceable from
   configuration. There is no privileged core to patch.
 
-The desktop shell uses **Tauri 2**. A trusted TypeScript workspace hosts isolated **TypeScript /
-JavaScript UI plugins**, while a UI-independent Rust runtime owns sessions and calls the plugin
-kernel directly. Agent and tool plugins are written in **Luau** (via `mlua`): the Lua state limits
-what a script can execute, and purr-kit's capabilities limit what a tool can touch. UI plugins call
-tools through the runtime's versioned, capability-checked API rather than crossing into Luau
-directly.
+The desktop shell uses **Tauri 2**. A trusted TypeScript workspace hosts isolated app and plugin UI
+contributions. The Rust kernel and runtime own services, apps, instances and runs, while **Lua 5.4**
+implements both launchable apps and application-level plugins. A package may combine a Lua host half
+with an optional TypeScript web half without sharing a script realm or bypassing the
+capability-checked runtime API.
 
-A persona is a bundle manifest: a model, a system message, a skill directory and a list of plugins.
-Changing the persona changes no Rust code.
+Chat is the first reference app; a second non-chat app validates that the host is a general AI
+application platform rather than a persona-specific harness.
 
 ## Naming
 

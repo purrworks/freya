@@ -2,4 +2,7 @@
 **/node_modules/
 **/dist/
 **/dist-isolation/
+docs/plans/
+docs/design-notes/
+docs/CN/design-notes/
 pnpm-lock.yaml

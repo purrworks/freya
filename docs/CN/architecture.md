@@ -5,268 +5,229 @@
   <a href="architecture.md">简体中文</a>
 </p>
 
-本文描述 freya 正在朝之构建的架构。这里的一切都尚未实现；当代码树存在之后，本文必须
-描述它，而不是继续描述计划。
+本文描述 freya 正在朝之构建的架构。这里的一切都尚未实现；代码落地后，本文必须描述真实的
+目录和契约，而不是继续描述计划。
 
-Freya 是桌面应用，不是 CLI。选定的技术栈是 **Tauri 2 + TypeScript / JavaScript 界面
-插件 + UI 无关的 Rust runtime + Luau agent 与工具插件**。
+Freya 是本地 AI 应用平台，不是限定 Persona 的 Agent 或 CLI。**Rust + purr-kit + Tauri**
+构成宿主和能力基础；**Lua 5.4** 实现应用与应用层插件；**TypeScript** 实现受信任桌面工作台
+和沙箱化 Web UI。
 
 ## 分层
 
 ```text
-Persona bundle（TOML：模型 + 技能 + 插件；纯数据）
+Tauri 2 桌面外壳
+  |-- 受信任 TypeScript 工作台与 App Launcher
+  |-- 沙箱化 TypeScript / JavaScript App 和插件 UI
+  |
+  | 带版本 Commands / Channels / Events
+  v
+freya-runtime
+  |-- AppManager / AppInstance / Run
+  |-- EventLog / Projection / UI Broker
+  |-- Subagent 与 Job 服务
   |
   v
-Tauri 2 桌面外壳（操作系统集成）
-  |-- 窗口、菜单、托盘、通知、更新器
+freya-kernel
+  |-- Context / Scope / Service Registry
+  |-- 插件生命周期 / 依赖图 / Effect
+  |-- 有作用域的实时事件
   |
-  v
-受信任的 TypeScript 工作台（系统 WebView）
-  |-- 会话、聊天、设置、面板、工具结果渲染器
-  |-- 沙箱化 TypeScript / JavaScript 界面插件
-  |
-  | Commands / Channels / Events（带版本的 DTO）
-  v
-freya-runtime（UI 无关）
-  |-- 会话 actor、persona 加载器、界面插件代理
-  |
-  v
-Freya 插件宿主
-  |-- Luau：工具、loop 策略、prompt 片段、事件钩子
-  |-- Rust：provider、沙箱宿主、技能、会话日志、MCP
-  |
-  v
-极薄 harness 内核（无 agent 语义）
-  |-- Context、生命周期、事件、可逆 effect
-  |
-  v
-purr-kit
-  `-- 消息、推理、工具、沙箱、技能、搜索
+  +-----------------------------+
+  |                             |
+  v                             v
+freya-lua-host                Rust Capability 插件
+  |-- Lua Realm 监督            |-- 推理 / 工具 / 沙箱
+  |-- 包与模块加载器            |-- 存储 / HTTP / 进程
+  |-- 异步与流桥                |-- 技能 / 搜索
+  |-- Lua App 与插件 SDK        |
+  |                             |
+  v                             v
+Lua Apps 与 Plugins           purr-kit
 ```
 
-内核里只有插件机制，没有任何 agent 语义。`Provider`、`Registry` 和 `Sandbox` 是挂在
-`Context` 上的服务，由插件贡献。agent 循环也是插件：purr-kit 刻意不提供循环，因此默认的
-四步循环只是可替换实现中的一种。
+核心边界：
 
-## 桌面外壳与 runtime
+> Rust 拥有权限、生命周期和执行；Lua 拥有应用行为；TypeScript 拥有 Web 展示。
 
-Tauri 适配器是桌面端的组合根（composition root）。它负责窗口、菜单、托盘、通知、更新和
-IPC 接口，但不实现 agent 语义。
+## 平台对象模型
 
-`freya-runtime` 位于适配器与插件内核之间，提供 UI 无关的用例：创建和恢复会话、发送与
-取消消息、加载 persona、协调插件以及发布 runtime 事件。Rust 代码直接调用它；序列化只
-存在于桌面 IPC 边界。
+| 对象            | 含义                                                             |
+| --------------- | ---------------------------------------------------------------- |
+| **Package**     | 包含 Lua、可选 Web UI、技能和元数据的可安装单元                  |
+| **Plugin**      | 不可独立启动的包，提供服务、工具、事件或策略                     |
+| **App**         | 可启动的包，提供应用命令、实例和 UI                              |
+| **Realm**       | 由 `freya-lua-host` 拥有的 Lua State、模块缓存、调度器和资源预算 |
+| **AppInstance** | 具有持久身份和状态的 App 运行实例                                |
+| **Run**         | 具有有序事件和 deadline 的一次可取消执行                         |
+| **CallContext** | 跨调用传播的调用者身份、有效授权、取消和 Trace 数据              |
+| **EffectGroup** | Rust 可为一个已加载包撤销的全部注册与资源                        |
+| **EventLog**    | Runtime 拥有的持久应用事实                                       |
+| **Projection**  | 从事件派生的带版本 UI/应用状态                                   |
 
-每个会话由一个 Rust actor 持有，通过 channel 接收命令。Tauri State 中只保存轻量的
-`RuntimeHandle`，而不是插件 `Context` 或一把全局锁保护的 agent。模型调用、工具和 Lua
-执行都不占用 UI 线程。
+Conversation Session 和 Persona 属于 Chat App，不是平台顶层组合模型。
 
-受信任的 TypeScript 工作台负责展示和交互：会话导航、聊天、设置、工具审批和界面扩展宿主。
-它保存的是可重建的 runtime 状态投影，而不是事实源，也不负责执行 agent 循环。
+## Kernel
 
-### IPC 契约
+`freya-kernel` 是通用插件与服务内核，不包含 Agent 语义，也不 import mlua、purr-kit 或 Tauri。
 
-Tauri 的三种通信机制各司其职：
+职责：
 
-| 机制         | 用途                                                  |
-| ------------ | ----------------------------------------------------- |
-| **Commands** | 发送消息、取消运行、查询会话、修改设置等请求—响应操作 |
-| **Channels** | 模型增量、工具输出等有序、持续的数据流                |
-| **Events**   | 插件生命周期、会话完成等低频、多消费者通知            |
+- 类型化、带作用域的服务注册与解析。
+- 必需和可选服务依赖。
+- `PENDING -> LOADING -> ACTIVE -> UNLOADING -> DISPOSED`，加载错误进入 `FAILED`。
+- 事务化激活，部分 Setup 不会公开可见。
+- 可逆 Effect，支持同步 Revoke 和异步 Drain。
+- Generation 与 Lease，避免替换时释放仍被旧调用使用的服务。
+- 有作用域的实时事件和可诊断生命周期。
 
-全局事件不承担 token 流传输。命令和数据流使用带版本、可由 serde 序列化的 DTO；
-`session_id`、`run_id` 和序号让取消、排序与重连变得明确。前端不会拿到 `Context`、插件
-指针或 Rust capability 对象。
+子 Scope 可以表示 App 或 Instance，但这些词汇仍属于 Runtime。Scope 可见性不能替代
+Capability 授权。
 
-受信任的外壳使用严格的 CSP 和 Tauri isolation pattern，避免前端被攻破后自动获得无限制
-的 Rust command 访问能力。Tauri capabilities 只授予每个受信任窗口所必需的 command。
+详细实现设计保存在本地工作笔记中；实现前，公开契约必须提升为中英文架构和 Lua Host 文档。
 
-## 插件机制
+## Runtime
 
-借鉴自 DeepSeek Harness 的 Cordis，映射到 Rust：
+`freya-runtime` 拥有应用用例和执行身份：
 
-1. **Context 是服务的仓库。** 插件贡献服务和带类型的事件；加载顺序通过服务依赖表达，
-   而不是通过启动序列。依赖缺席的插件停留在 pending。
-2. **生命周期**：`PENDING → LOADING → ACTIVE → UNLOADING → DISPOSED`，外加 `load` 返回
-   错误时的 `FAILED`。一个插件的失败不会拖垮其他插件。
-3. **注册是可逆的 effect。** `Plugin::load` 返回一个 `Effect`，其 drop 撤销该插件做过的
-   每一次注册。RAII 直接表达了这一点。
+- 通过 Host Package Service 安装、启动和停止 App。
+- AppInstance 与 Run 监督、取消和 deadline。
+- 通用持久 EventLog 和带版本 Projection。
+- UI Broker 和 App 私有存储命名空间。
+- 携带完整 CallContext 的 Guarded Tool Dispatcher。
+- Job 与 Subagent 服务。
+- 供 Tauri 和未来适配器使用的带版本 DTO。
 
-到 purr-kit 工具注册表上的映射是精确的：每个工具插件是一个 `tool::Source`，卸载它意味着
-移除该来源并刷新——它贡献的所有工具作为一个 listing 整体消失，不需要按名删除的 API。
+Runtime 驱动 Kernel 和 Lua Host，但不直接访问 Lua State，也不实现默认 Agent Loop、Prompt
+策略或 App 专属工作流。
 
-插件分为三种形态：
+## Lua Host
 
-- **内建 Rust 插件**提供 provider、沙箱宿主、技能、会话日志、循环和受信任的桌面集成。
-- **Luau 插件**提供 agent 工具、循环策略、prompt 片段和事件钩子。
-- **TypeScript / JavaScript 界面插件**提供工作台面板、工具结果渲染器、设置页面和其他
-  可视化贡献。
+`freya-lua-host` 拥有 Lua 5.4 执行桥，完整语义见 [Lua Host 设计](lua-host.md)。
 
-每个界面插件都有一个轻量 Rust 适配器，参与同一套逻辑生命周期，并把 manifest 和 UI
-贡献注册为 effect。前端扩展宿主只是这个注册表的投影，不是第二套插件管理器。卸载插件会
-撤销它的桥接授权，移除命令和视图，终止订阅并销毁沙箱。已经打开的面板可以变成占位符，
-使工作台布局在插件卸载或重载失败后仍能保留。
+核心职责：
 
-界面插件和工具插件只通过带版本的 runtime API 通信。默认情况下，一个第三方插件不同时
-包含 TypeScript 和 Luau 两种入口，避免在两个脚本运行时之间制造分裂的状态、能力和失败
-语义。
+- 每个 Lua Realm 一个 Owner 和有界调度器。
+- 包级模块加载和按 Generation 隔离的模块缓存。
+- Host Trusted、App Managed 和 Worker Sandboxed 信任模式。
+- Rust 拥有的注册和 Callback 清理。
+- 受检查的同 Realm 与跨 Realm 服务调用。
+- 可取消异步 Host Function 和有界 Stream Handle。
+- HostValue 转换、Schema、资源限制和诊断。
+- Context、App、事件、工具、模型、存储、Projection、UI、Job 和 Subagent 的 Lua SDK。
 
-## 界面插件：TypeScript 编译为 JavaScript
+受信任 Host 插件可以共享 Realm 进行组合；App 默认使用独立 Realm。Effect 隔离不是 App 间
+安全边界。
 
-界面插件作者可以使用 TypeScript、HTML、CSS 和 Web 框架。TypeScript 在加载前编译为
-JavaScript；WebView 不直接执行 TypeScript。插件依赖和资源在本地打包，默认禁止远程脚本
-和远程 UI 文档。
+Lua App 不访问 Tauri、DOM 或裸 purr-kit 对象，只调用有作用域的 Host API。
 
-受信任的工作台与不受信任的插件代码不共享 JavaScript realm。不受信任的插件文档运行在
-没有同源访问能力的沙箱化 iframe 中。如果目标 WebView 上无法证明所需的隔离，就改用
-独立的受限 WebView；绝不会退回到与受信任外壳在同一个 realm 中执行。
+## App 与 Plugin 共用 Lua 基础
 
-界面插件没有 Node.js API，也不能直接访问 Tauri IPC。它们通过专属 `MessageChannel` 与
-受信任的扩展代理通信，该 channel 与插件所属 frame 绑定。代理把每个 port 绑定到不可伪造
-的插件实例身份，使用带版本的 schema 校验每条消息，并对请求的宿主操作进行授权。发送方
-window 会被显式检查；沙箱 frame 序列化后的 `"null"` origin 不会被当作身份。
+App 和 Plugin 使用相同模块系统与 Host SDK，但生命周期和权限不同。
 
-代理只暴露一个小型 SDK，而不是整个 runtime。典型操作包括读取已授权的会话投影、调用
-允许的工具、订阅指定事件和使用插件私有存储。一次工具调用只有一条路径：
+- Plugin 贡献服务、工具、Loop 策略、Prompt 片段和其他扩展。
+- App 可以启动，拥有 Instance，并贡献工作流、命令和页面。
+
+一个 Package 可以同时具有 Lua Host 半部和可选 TypeScript Web 半部：
 
 ```text
-界面插件
-  -> 沙箱消息 port
-  -> 受信任代理
-  -> Tauri command
-  -> freya-runtime
-  -> 能力检查
-  -> Luau 工具
-
-Luau 工具结果
-  -> runtime 事件
-  -> 受信任代理
-  -> 界面插件
+research-app/
+  |-- app.toml
+  |-- host/init.lua
+  `-- web/index.tsx
 ```
 
-两个脚本运行时不会直接互相调用。界面能力和 purr-kit 工具能力是两份独立授权：允许展示
-会话并不意味着允许读取会话文件或执行其中的工具。
+两个半部共享包身份、版本和逻辑生命周期，但不共享 JavaScript 或 Lua Realm。Web 半部使用
+沙箱化 Runtime Broker。
 
-## 脚本：通过 mlua 使用 Luau
+默认 Agent Loop、Prompt 组装、工具和 Compaction 是 Lua Plugin；Chat 是 Lua App。Research 或
+Automation 是第二个参考 App，用于发现 Host 中意外隐藏的聊天假设。
 
-`mlua` 启用 `luau`、`vendored`、`async` 和 `serialize`。选 Luau 而不是 Lua 5.4，因为
-脚本来自插件作者：默认没有 `io`、没有 `loadstring`、不加载原生模块，此外还有渐进类型
-可以用于检查插件代码。如果哪天需要 LuaRocks 生态，Lua 5.4 仍是可选项，代价是沙箱拒绝
-名单要由我们自己维护。
+## purr-kit 集成与 Capability
 
-每个 Luau 插件一个独立的 `Lua` 状态，由专属 task 持有，通过 channel 访问。插件之间不
-共享 Lua 全局变量；脚本故障和热替换都被隔离。指令计数 hook 约束执行时间，
-`set_memory_limit` 约束内存。
+purr-kit 提供消息、推理、工具、技能、搜索和沙箱底层接缝。Freya 不把应用组合移进 purr-kit。
 
-唯一的 Rust `LuaTool` 适配器实现 `purr_kit::tool::Tool`；插件的 `needs` 列表对照一张
-静态白名单校验，名字映射到 `CapabilitySlot`，`Binding` 把每次调用收窄到已声明的能力。
-来自界面插件的调用也经过同一个适配器和检查；UI 桥不是权限绕过通道。
+两条工具路径必须分开：
 
-## 安全边界
+- Source 列出的 Lua App 工具不声明 purr-kit `needs`，由 Freya Guarded Dispatcher 和 Host Capability
+  Broker 根据 CallContext 授权。
+- 明确受信任的本地工具可以通过静态 CapabilitySlot 白名单使用 purr-kit `Binding`，不能混用
+  Source 与直接 Binding 语义。
 
-这些边界相互组合，不能彼此替代：
+purr-kit 基础 Tool 执行不携带 Freya AppInstance、Run、UI Stream 或 CallContext，这些属于
+Freya Guarded Runtime Pipeline。
 
-1. **界面插件隔离**：独立 JavaScript realm、沙箱 frame 或受限 WebView、本地资源、严格
-   CSP 和经过 schema 校验的消息 port，用于约束第三方界面代码。
-2. **Tauri capabilities 与 permissions**：限制每个受信任窗口或 WebView 能调用哪些
-   command。它们不能表达单个内嵌插件的授权，因此插件 frame 不获得直接 IPC 能力。
-3. **Runtime 插件授权**：代理和 runtime 在每次请求上检查插件身份、界面宿主 API 授权、
-   事件范围和工具调用权限。
-4. **Lua 沙箱**：约束 Luau 能执行什么——没有 `os`/`io`/`debug`，有指令和内存上限。
-5. **purr-kit capabilities 与沙箱宿主**：约束工具能接触什么。命令执行仍经过
-   `Sandbox::open`；无法实施所请求边界的宿主会拒绝调用。
+服务调用保留调用者身份。高权限被调用方不会隐式扩大低权限调用者授权；Manifest 中的
+Capability 请求不等于授权。
 
-capability 实例由宿主或 persona 配置，脚本不能自行签发。没有什么东西在无约束下运行，
-却自称被约束。
+## 桌面 IPC 与 UI 隔离
 
-## 会话日志、事件与 UI 投影
+Tauri Command 是启动 App、发送 App 命令、取消 Run 和处理审批等通用平台操作。安装 App 不应
+要求新增 Rust Command。
 
-会话是一条只追加的日志（先用 JSONL，查询需求值得时再上 SQLite）。`Message` 和
-`ToolResult` 在 purr-kit 里都是 serde 形态，可以直接持久化；每个 `ModelRequest` 在步
-边界从日志推导历史。崩溃恢复、审计和分支，是读同一条日志的三种方式。
+- **Commands** 承载请求—响应操作。
+- **Channels** 承载有序、持续的模型、工具和子 Agent 事件流。
+- **Events** 承载低频生命周期通知，不承担 Token Stream。
 
-日志保存完整消息、工具调用、工具结果和运行状态变化等语义事件。单个 token delta 是
-临时传输数据，不是日志条目。前端先从日志重建会话投影，再按顺序应用实时增量。因此
-runtime 状态是事实源，而滚动位置、选择、焦点和面板布局仍属于 UI 状态。
+受信任工作台使用严格 CSP 和 Tauri Isolation。不可信 Web 贡献运行在沙箱 iframe 或独立受限
+WebView 中，绝不进入受信任工作台的 JavaScript Realm，也没有 Node.js 或直接 Tauri IPC。
 
-带类型的事件——`before_model_request`、`after_tool_call`、`on_finish`——是后端挂接点。
-prompt 片段（当前日期、环境说明）作为 effect 贡献，而不是硬编码进循环。桌面事件 API
-只向受信任外壳和界面插件暴露经过明确限定范围的事件投影。
+Broker 把消息 Port 绑定到不可伪造的 Package/Instance 身份，校验 Schema，并在卸载时撤销权限。
+Tauri Window ACL 不能替代 Runtime 的 App 级授权。
 
-## Persona 组合包
+## 持久状态与 Projection
 
-```toml
-# personas/release-assistant.toml
-model = { provider = "anthropic", id = "claude-sonnet-4-5" }
-system = "You are a careful release assistant..."
-skills = ["./skills"]
-plugins = [
-  "builtin:session-log",
-  "builtin:sandbox-bwrap",
-  "lua:word_count",
-  "lua:release_notes",
-  "ui:release_dashboard",
-]
-loop = { plugin = "builtin:default-loop", max_turns = 12 }
+通用 Runtime 词汇是 AppInstance、Run、EventLog 和 Projection。Chat Conversation 只是一种
+应用 Projection，工作流和 Automation 使用其他 Projection。
 
-[capabilities."app/files"]
-root = "./workspace"   # capability 实例在这里配置，绝不由脚本配置
-```
+EventLog 保存完整消息、工具结果和工作流迁移等语义事实。除非 App 显式持久化，Token Delta
+只是临时流数据。前端重建 Projection，然后应用有序实时更新。
 
-persona 组合模型、技能、后端插件和界面插件。界面宿主能力仍需宿主明确授权，并在适当
-情况下取得用户批准；把插件列进 persona 不意味着插件可以自行制造权限。
+单所有者 Todo 和多 Agent 共享任务板是不同插件。Subagent 身份、Activation、Inbox、取消和冷
+恢复属于 Runtime 服务，不属于 Agent Loop。
 
 ## 仓库布局
 
 ```text
 apps/
   desktop/
-    src/                    受信任的 TypeScript 工作台与界面扩展宿主
+    src/                    受信任 TypeScript 工作台和 UI 扩展宿主
     src-tauri/              freya-desktop：Tauri 适配器与组合根
 crates/
-  freya-kernel/             Context、Plugin、Effect、事件、生命周期——无 agent 语义
-  freya-runtime/            会话 actor、用例、DTO、UI 代理授权
-  freya-lua-host/           mlua 嵌入、LuaTool、能力桥、沙箱、加载器
-  freya-plugins/            provider、沙箱宿主、技能、会话日志、默认循环
+  freya-kernel/             Context、Scope、Service、Plugin、Effect 和实时事件
+  freya-lua-host/           Lua 5.4 Realm、加载器、异步桥和 Lua SDK
+  freya-runtime/            App、Instance、Run、EventLog、Projection 和 Host API
+  freya-plugins/            Rust Capability 适配器和 purr-kit 集成
 packages/
-  ui-plugin-sdk/            TypeScript 类型、manifest schema 与沙箱代理客户端
-personas/
-plugins/
-  lua/
-  ui/
+  ui-plugin-sdk/            TypeScript 类型和沙箱 Broker 客户端
+bundles/                    内建 Lua App 和 Plugin
+plugins/                    本地和第三方 Package
 skills/
 ```
 
-发布的库 crate 带 `freya-` 前缀，因为 crates.io 上裸名 `freya` 是一个无关的 GUI 库。
-桌面可执行文件仍命名为 `freya`。
+发布的库 crate 带 `freya-` 前缀，因为 crates.io 上裸名 `freya` 是一个无关的 GUI 库。桌面
+可执行文件仍命名为 `freya`。
 
 ## 格式化
 
-Rust 使用 `rustfmt`；Markdown、TypeScript / JavaScript、JSON、YAML、HTML 和 CSS 使用
-Prettier。根目录 `package.json` 固定 Prettier 版本，`.prettierignore` 排除生成产物。
-
-首次安装 JavaScript 工具链，然后格式化整个仓库：
+Rust 使用 `rustfmt`；入库 Markdown、TypeScript / JavaScript、JSON、YAML、HTML 和 CSS 使用
+Prettier。
 
 ```sh
 pnpm install
 make fmt
-```
-
-当根目录存在 Cargo workspace 时，`make fmt` 会先运行 `cargo fmt --all`，然后运行
-Prettier。只检查格式而不修改文件：
-
-```sh
 make fmt-check
 ```
 
+`docs/plans/` 和 `docs/design-notes/` 是忽略的本地工作笔记，不是发布产物或格式门禁输入。
+
 ## 里程碑
 
-1. 构建对接真实 provider 的 UI 无关 runtime：一个 persona、一个会话，没有插件系统。
-2. 加入 `Context` + `Plugin` + `Effect`；provider、registry 和循环成为内建插件。
-3. 加入 Tauri 外壳和受信任的 TypeScript 工作台：Command、流式 Channel 和可恢复的会话
-   投影。
-4. 接入 mlua：`LuaTool` 适配器和能力桥，让一个 Luau 工具端到端跑通。
-5. 加入会话日志插件、带类型的事件总线、崩溃恢复和事件范围控制。
-6. 加入沙箱化界面扩展宿主和 TypeScript SDK：一个界面面板调用一个已授权 Luau 工具，
-   并完整通过卸载/重载周期。
-7. 加入可替换循环、完整 persona 组合清单和签名桌面安装包。
+1. 建立 Workspace、工具链、依赖方向和验证门禁。
+2. 实现 Kernel Service、Scope、事务生命周期和可逆 Effect。
+3. 实现 Lua Realm、App Managed 加载、值转换和异步桥。
+4. 接入 Guarded Tool 和 Fake Inference Provider，运行 Lua 默认 Loop。
+5. 增加 AppInstance、Run、EventLog、Projection 和最小桌面工作台。
+6. 完成 Lua App/Plugin Package 生命周期和沙箱 UI Broker。
+7. 在不修改 Host 的情况下运行 Chat 和第二个非聊天参考 App。
+8. 增加 Job、Subagent、热重载以及完整故障与安全测试。
+9. 只有不可信 App 产生真实需求时才增加 Worker Sandboxed Realm。

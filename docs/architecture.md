@@ -6,235 +6,197 @@
 </p>
 
 This document describes the architecture freya is being built towards. Nothing here is implemented
-yet; when the tree exists, this document must describe it rather than the plan.
+yet; as code lands, this document must describe the actual tree and contracts rather than the plan.
 
-Freya is a desktop application, not a CLI. The selected stack is **Tauri 2 + TypeScript / JavaScript
-UI plugins + a UI-independent Rust runtime + Luau agent and tool plugins**.
+Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit +
+Tauri** form the host and capability foundation. **Lua 5.4** implements both applications and
+application-level plugins. **TypeScript** implements the trusted desktop workspace and sandboxed web
+UI contributions.
 
 ## Layering
 
 ```text
-Persona bundle (TOML: model + skills + plugins; pure data)
+Tauri 2 desktop shell
+  |-- trusted TypeScript workspace and app launcher
+  |-- sandboxed TypeScript / JavaScript app and plugin UI
+  |
+  | versioned Commands / Channels / Events
+  v
+freya-runtime
+  |-- AppManager / AppInstance / Run
+  |-- EventLog / Projection / UI broker
+  |-- Subagent and Job services
   |
   v
-Tauri 2 desktop shell (OS integration)
-  |-- windows, menus, tray, notifications, updater
+freya-kernel
+  |-- Context / Scope / Service Registry
+  |-- Plugin lifecycle / Dependency graph / Effect
+  |-- Scoped live events
   |
-  v
-Trusted TypeScript workspace (system WebView)
-  |-- sessions, chat, settings, panels, tool renderers
-  |-- sandboxed TypeScript / JavaScript UI plugins
-  |
-  | Commands / Channels / Events (versioned DTOs)
-  v
-freya-runtime (UI-independent)
-  |-- session actors, persona loader, UI plugin broker
-  |
-  v
-Freya plugin hosts
-  |-- Luau: tools, loop policies, prompt parts, event hooks
-  |-- Rust: providers, sandbox hosts, skills, session log, MCP
-  |
-  v
-Thin harness kernel (no agent semantics)
-  |-- Context, lifecycle, events, reversible effects
-  |
-  v
-purr-kit
-  `-- messages, inference, tools, sandbox, skills, search
+  +-----------------------------+
+  |                             |
+  v                             v
+freya-lua-host                Rust capability plugins
+  |-- Lua Realm supervision     |-- inference / tools / sandbox
+  |-- package/module loader     |-- storage / HTTP / process
+  |-- async and stream bridge   |-- skills / search
+  |-- Lua app and plugin SDK    |
+  |                             |
+  v                             v
+Lua apps and plugins          purr-kit
 ```
 
-The kernel contains only the plugin mechanism. `Provider`, `Registry` and `Sandbox` are services on
-the `Context`, contributed by plugins. The agent loop is a plugin too: purr-kit deliberately ships
-no loop, so the default four-step loop is one replaceable implementation among others.
+The central boundary is:
 
-## Desktop shell and runtime
+> Rust owns authority, lifecycle and execution; Lua owns application behaviour; TypeScript owns web
+> presentation.
 
-The Tauri adapter is the desktop composition root. It owns windows, menus, tray integration,
-notifications, updates and the IPC surface, but it does not implement agent semantics.
+## Platform object model
 
-`freya-runtime` sits between that adapter and the plugin kernel. It provides UI-independent use
-cases: creating and restoring sessions, sending and cancelling messages, loading personas,
-coordinating plugins and publishing runtime events. Rust code calls it directly; serialization is
-confined to the desktop IPC boundary.
+| Object          | Meaning                                                                                |
+| --------------- | -------------------------------------------------------------------------------------- |
+| **Package**     | An installable unit containing Lua, optional web UI, skills and metadata               |
+| **Plugin**      | A non-launchable package contributing services, tools, events or policy                |
+| **App**         | A launchable package contributing application commands, instances and UI               |
+| **Realm**       | A Lua state, module cache, scheduler and resource budget owned by `freya-lua-host`     |
+| **AppInstance** | One running app instance with its own durable identity and state                       |
+| **Run**         | One cancellable execution with ordered events and a deadline                           |
+| **CallContext** | Caller identity, effective grants, cancellation and trace data propagated across calls |
+| **EffectGroup** | All registrations and resources that Rust can revoke for one loaded package            |
+| **EventLog**    | Durable application facts owned by the runtime                                         |
+| **Projection**  | Versioned UI/application state derived from events                                     |
 
-Each session is owned by a Rust actor and receives commands through a channel. Tauri state holds a
-lightweight `RuntimeHandle`, not the plugin `Context` or a globally locked agent. Model calls, tools
-and Lua execution stay off the UI thread.
+Conversation sessions and personas belong to the Chat App. They are not the platform's top-level
+composition model.
 
-The trusted TypeScript workspace owns presentation and interaction: session navigation, chat,
-settings, tool approval and the UI extension host. It holds a rebuildable projection of runtime
-state, not the source of truth, and never executes the agent loop itself.
+## Kernel
 
-### IPC contract
+`freya-kernel` is a generic plugin and service kernel. It contains no agent semantics and does not
+import mlua, purr-kit or Tauri.
 
-The three Tauri communication mechanisms have distinct roles:
+Its responsibilities are:
 
-| Mechanism    | Use                                                                                                              |
-| ------------ | ---------------------------------------------------------------------------------------------------------------- |
-| **Commands** | Request/response operations such as sending a message, cancelling a run, querying sessions and changing settings |
-| **Channels** | Ordered, sustained streams such as model deltas and tool output                                                  |
-| **Events**   | Low-rate, multi-consumer notifications such as plugin lifecycle and session completion                           |
+- Typed and scoped service registration and resolution.
+- Required and optional service dependencies.
+- `PENDING -> LOADING -> ACTIVE -> UNLOADING -> DISPOSED`, with `FAILED` for load errors.
+- Transactional activation: partial setup never becomes publicly visible.
+- Reversible effects with synchronous revocation and asynchronous drain.
+- Generations and leases so replacement does not free a service while an old call still uses it.
+- Scoped live events and deterministic lifecycle diagnostics.
 
-Global events are not the token streaming transport. Commands and streams carry versioned,
-serde-compatible DTOs; `session_id`, `run_id` and sequence numbers make cancellation, ordering and
-reconnection explicit. The frontend never receives a `Context`, plugin pointer or Rust capability
-object.
+A child scope may represent an app or instance, but those words remain runtime concepts. Scope
+visibility is not a substitute for capability authorization.
 
-The trusted shell uses a restrictive CSP and Tauri's isolation pattern so that a compromised
-frontend does not automatically become unrestricted access to Rust commands. Tauri capabilities
-grant only the commands each trusted window needs.
+The detailed implementation design is maintained as local working notes; public contracts must be
+promoted into the bilingual architecture and Lua host documents before implementation.
 
-## The plugin mechanism
+## Runtime
 
-Borrowed from DeepSeek Harness's Cordis, mapped onto Rust:
+`freya-runtime` owns application use cases and execution identity:
 
-1. **A context is a repository of services.** Plugins contribute services and typed events; load
-   order is expressed through service requirements, not a boot sequence. A plugin whose requirements
-   are absent stays pending.
-2. **Lifecycle**: `PENDING → LOADING → ACTIVE → UNLOADING → DISPOSED`, plus `FAILED` when `load`
-   returns an error. One plugin's failure does not take down the others.
-3. **Registrations are reversible effects.** `Plugin::load` returns an `Effect` whose drop undoes
-   every registration the plugin made. RAII expresses this directly.
+- Installing, launching and stopping apps through host-provided package services.
+- AppInstance and Run supervision, cancellation and deadlines.
+- Generic durable EventLogs and versioned Projections.
+- The UI broker and app-scoped storage namespaces.
+- Guarded tool dispatch with a full CallContext.
+- Job and Subagent services.
+- Versioned DTOs consumed by Tauri and other future adapters.
 
-The mapping onto purr-kit's tool registry is exact: each tool plugin is a `tool::Source`, and
-unloading it means removing that source and refreshing — every tool the plugin contributed
-disappears as one listing, with no per-name deletion API.
+The runtime drives the kernel and Lua host but does not access Lua state directly. It does not
+implement the default agent loop, prompt policy or app-specific workflows.
 
-There are three plugin forms:
+## Lua host
 
-- **Built-in Rust plugins** provide providers, sandbox hosts, skills, session logging, loops and
-  trusted desktop integrations.
-- **Luau plugins** provide agent tools, loop policies, prompt sections and event hooks.
-- **TypeScript / JavaScript UI plugins** provide workspace panels, tool-result renderers, settings
-  pages and other visual contributions.
+`freya-lua-host` owns the Lua 5.4 execution bridge. Its complete semantic design is in
+[lua-host.md](lua-host.md).
 
-A UI plugin has a thin Rust adapter that participates in the same logical lifecycle and registers
-its manifest and UI contributions as effects. The frontend extension host is a projection of that
-registry, not a second plugin manager. Unloading a plugin revokes its bridge authorization, removes
-its commands and views, terminates its subscriptions and disposes its sandbox. An open panel may
-become a placeholder so that workspace layout survives an uninstall or failed reload.
+Core responsibilities:
 
-UI and tool plugins communicate only through versioned runtime APIs. A single third-party plugin
-does not combine a TypeScript and a Luau entry point by default; this avoids split state, capability
-and failure semantics across two script runtimes.
+- One owner and bounded scheduler per Lua Realm.
+- Package-local module loading and generation-scoped module caches.
+- Host Trusted, App Managed and Worker Sandboxed trust modes.
+- Rust-owned registration and callback cleanup.
+- Checked same-realm and cross-realm service calls.
+- Cancellable async host functions and bounded stream handles.
+- HostValue conversion, schemas, resource limits and diagnostics.
+- Lua SDK bindings for context, apps, events, tools, models, storage, projections, UI, jobs and
+  subagents.
 
-## UI plugins: TypeScript to JavaScript
+Trusted host plugins may share a realm for composition. Apps have independent realms by default.
+Effect isolation is not a security boundary between apps.
 
-UI plugin authors may use TypeScript, HTML, CSS and Web frameworks. TypeScript is compiled to
-JavaScript before loading; the WebView does not execute TypeScript directly. Plugin dependencies and
-assets are bundled locally. Remote scripts and remote UI documents are disabled by default.
+Lua apps do not access Tauri, the DOM or raw purr-kit objects. They call scoped Host APIs.
 
-The trusted workspace and untrusted plugin code do not share a JavaScript realm. Untrusted plugin
-documents run in sandboxed iframes without same-origin access. If the required isolation cannot be
-demonstrated on a target WebView, a separate restricted WebView is used instead; the fallback is
-never same-realm execution with the trusted shell.
+## Apps and plugins use the same Lua foundation
 
-UI plugins receive no Node.js API and no direct Tauri IPC access. They talk to a trusted extension
-broker through a dedicated `MessageChannel` established with their owning frame. The broker binds
-each port to an unforgeable plugin-instance identity, validates every message against a versioned
-schema and authorizes the requested host operation. Sender windows are checked explicitly;
-serialized `"null"` origins from sandboxed frames are not treated as identities.
+An app and a plugin use the same module system and Host SDK but have different lifecycle and
+authority.
 
-The broker exposes a small SDK rather than the whole runtime. Typical operations include reading an
-authorized session projection, invoking an allowed tool, subscribing to selected events and using
-plugin-private storage. A tool call follows one path:
+- A plugin contributes services, tools, loop policies, prompt sections or other extensions.
+- An app is launchable, owns instances and contributes workflows, commands and pages.
+
+A package may contain a Lua host half and an optional TypeScript web half:
 
 ```text
-UI plugin
-  -> sandboxed message port
-  -> trusted broker
-  -> Tauri command
-  -> freya-runtime
-  -> capability check
-  -> Luau tool
-
-Luau tool result
-  -> runtime event
-  -> trusted broker
-  -> UI plugin
+research-app/
+  |-- app.toml
+  |-- host/init.lua
+  `-- web/index.tsx
 ```
 
-No script runtime calls the other directly. UI capabilities and purr-kit tool capabilities are
-separate grants: permission to display a session does not imply permission to read its files or
-execute its tools.
+The halves share package identity, version and logical lifecycle. They do not share a JavaScript or
+Lua realm. The web half uses the sandboxed runtime broker.
 
-## Scripting: Luau through mlua
+The default agent loop, prompt assembly, tools and compaction are Lua plugins. Chat is a Lua app.
+Research or Automation is a second reference app used to detect accidental chat-specific host
+assumptions.
 
-`mlua` uses the `luau`, `vendored`, `async` and `serialize` features. Luau is preferred over Lua 5.4
-because scripts come from plugin authors: no `io`, no `loadstring`, no native module loading by
-default, plus gradual typing for linting plugin code. Lua 5.4 remains an option if the LuaRocks
-ecosystem is ever needed, at the cost of maintaining the sandbox deny-list ourselves.
+## purr-kit integration and capabilities
 
-One independent `Lua` state per Luau plugin is owned by its own task and reached through a channel.
-Plugins share no Lua globals; a script failure or hot reload is isolated. Instruction count hooks
-bound execution time and `set_memory_limit` bounds memory.
+purr-kit supplies lower-level message, inference, tool, skill, search and sandbox seams. Freya does
+not move application composition into purr-kit.
 
-A single Rust `LuaTool` adapter implements `purr_kit::tool::Tool`. A plugin's `needs` list is
-checked against a static whitelist mapping names to `CapabilitySlot`s, and the `Binding` narrows
-each call to what was declared. Calls originating in a UI plugin go through the same adapter and
-checks; the UI bridge is not a privilege bypass.
+Two tool paths must remain distinct:
 
-## Security boundaries
+- Source-listed Lua app tools declare no purr-kit `needs`; Freya's guarded dispatcher and Host
+  Capability Broker authorize them using CallContext.
+- Explicitly trusted local tools may use purr-kit `Binding` through a static CapabilitySlot
+  whitelist. Source and direct-binding semantics are never mixed.
 
-The boundaries compose rather than substitute for one another:
+purr-kit's basic Tool execution does not carry Freya AppInstance, Run, UI streaming or CallContext.
+Those belong to Freya's guarded runtime pipeline.
 
-1. **UI plugin isolation**: separate JavaScript realms, sandboxed frames or restricted WebViews,
-   local assets, a restrictive CSP and schema-validated message ports contain third-party UI code.
-2. **Tauri capabilities and permissions**: restrict which commands each trusted window or WebView
-   can invoke. They do not express authorization for an individual embedded plugin, and plugin
-   frames therefore receive no direct IPC access.
-3. **Runtime plugin authorization**: the broker and runtime enforce plugin identity, UI host API
-   grants, event scopes and tool-call permission on every request.
-4. **The Lua sandbox**: governs what Luau can execute — no `os`/`io`/`debug`, with instruction and
-   memory limits.
-5. **purr-kit capabilities and sandbox hosts**: govern what a tool can touch. Command execution
-   still goes through `Sandbox::open`; a host that cannot enforce the requested boundary refuses the
-   call.
+Caller identity is preserved through service calls. A high-privilege callee does not implicitly
+widen a low-privilege caller's grants. Manifest capability requests are not grants.
 
-Capability instances are configured by the host or persona, never self-issued by scripts. Nothing
-runs unconfined while being presented as confined.
+## Desktop IPC and UI isolation
 
-## Session log, events and UI projections
+Tauri commands are generic platform operations such as launching apps, sending app commands,
+cancelling runs and resolving approvals. Installing an app must not require a new Rust command.
 
-A session is an append-only log (JSONL to start, SQLite if querying earns it). `Message` and
-`ToolResult` are serde shapes in purr-kit, so they persist directly; each `ModelRequest` derives its
-history from the log at a step boundary. Crash recovery, audit and branching are three ways of
-reading the same log.
+- **Commands** carry request/response operations.
+- **Channels** carry ordered, sustained model, tool and child-event streams.
+- **Events** carry low-rate lifecycle notifications, not token streams.
 
-The log stores semantic events such as complete messages, tool calls, tool results and run status
-changes. Individual token deltas are transient transport data, not log entries. The frontend
-rebuilds a session projection from the log, then applies ordered live deltas. Runtime state is
-therefore authoritative while scroll position, selection, focus and panel layout remain UI state.
+The trusted workspace uses a restrictive CSP and Tauri isolation. Untrusted web contributions run in
+sandboxed iframes or separate restricted WebViews, never in the trusted workspace's JavaScript
+realm. They receive no Node.js or direct Tauri IPC.
 
-Typed events — `before_model_request`, `after_tool_call`, `on_finish` — are the backend hook points.
-Prompt sections (today's date, environment notes) are contributed as effects, not hardcoded into the
-loop. The desktop event API exposes only explicitly scoped projections of these events to the
-trusted shell and UI plugins.
+The broker binds message ports to unforgeable package and instance identities, validates schemas and
+revokes authority on unload. Tauri window ACL does not replace app-level runtime authorization.
 
-## Persona bundles
+## Durable state and projections
 
-```toml
-# personas/release-assistant.toml
-model = { provider = "anthropic", id = "claude-sonnet-4-5" }
-system = "You are a careful release assistant..."
-skills = ["./skills"]
-plugins = [
-  "builtin:session-log",
-  "builtin:sandbox-bwrap",
-  "lua:word_count",
-  "lua:release_notes",
-  "ui:release_dashboard",
-]
-loop = { plugin = "builtin:default-loop", max_turns = 12 }
+The generic runtime vocabulary is AppInstance, Run, EventLog and Projection. Chat conversations are
+one application projection; workflows and automation use others.
 
-[capabilities."app/files"]
-root = "./workspace"   # capability instances are configured here, never by scripts
-```
+EventLogs store semantic facts such as complete messages, tool results and workflow transitions.
+Token deltas are transient stream data unless an app explicitly persists them. Frontends rebuild
+Projections and then apply ordered live updates.
 
-A persona composes model, skills, backend plugins and UI plugins. UI host capabilities still require
-an explicit host grant and, where appropriate, user approval; listing a plugin in a persona does not
-let it mint its own permissions.
+Single-owner Todo state and a shared multi-agent task board are separate plugins. Subagent identity,
+activation, inbox, cancellation and cold resume belong to runtime services rather than the agent
+loop.
 
 ## Repository layout
 
@@ -244,16 +206,14 @@ apps/
     src/                    trusted TypeScript workspace and UI extension host
     src-tauri/              freya-desktop: Tauri adapter and composition root
 crates/
-  freya-kernel/             Context, Plugin, Effect, events, lifecycle — no agent semantics
-  freya-runtime/            session actors, use cases, DTOs, UI broker authorization
-  freya-lua-host/           mlua embedding, LuaTool, capability bridge, sandbox, loader
-  freya-plugins/            providers, sandbox hosts, skills, session-log, default-loop
+  freya-kernel/             Context, Scope, Service, Plugin, Effect and live events
+  freya-lua-host/           Lua 5.4 Realms, loaders, async bridge and Lua SDK
+  freya-runtime/            Apps, Instances, Runs, EventLogs, Projections and Host APIs
+  freya-plugins/            Rust capability adapters and purr-kit integration
 packages/
-  ui-plugin-sdk/            TypeScript types, manifest schema and sandboxed broker client
-personas/
-plugins/
-  lua/
-  ui/
+  ui-plugin-sdk/            TypeScript types and sandboxed broker client
+bundles/                    built-in Lua apps and plugins
+plugins/                    local and third-party packages
 skills/
 ```
 
@@ -262,33 +222,26 @@ unrelated GUI library. The desktop executable is still named `freya`.
 
 ## Formatting
 
-Rust is formatted with `rustfmt`. Markdown, TypeScript / JavaScript, JSON, YAML, HTML and CSS are
-formatted with Prettier. The root `package.json` pins Prettier, and `.prettierignore` excludes
-generated output.
-
-Install the JavaScript tooling once, then format the repository:
+Rust uses `rustfmt`; tracked Markdown, TypeScript / JavaScript, JSON, YAML, HTML and CSS use
+Prettier.
 
 ```sh
 pnpm install
 make fmt
-```
-
-`make fmt` runs `cargo fmt --all` when a root Cargo workspace exists and then runs Prettier. To
-check formatting without changing files, run:
-
-```sh
 make fmt-check
 ```
 
+Local working notes under `docs/plans/` and `docs/design-notes/` are ignored and are not release
+artifacts or formatting-gate inputs.
+
 ## Milestones
 
-1. Build a UI-independent runtime against a real provider: one persona and one session, no plugin
-   system.
-2. Add `Context` + `Plugin` + `Effect`; provider, registry and loop become built-in plugins.
-3. Add the Tauri shell and trusted TypeScript workspace: Commands, a streaming Channel and a
-   recoverable session projection.
-4. Integrate mlua: the `LuaTool` adapter and capability bridge, with one Luau tool end to end.
-5. Add the session-log plugin, typed event bus, crash recovery and event scoping.
-6. Add the sandboxed UI extension host and TypeScript SDK: one UI panel invokes one authorized Luau
-   tool and survives an unload/reload cycle.
-7. Add replaceable loops, complete persona bundle manifests and signed desktop packaging.
+1. Establish the workspace, toolchain, dependency directions and verification gates.
+2. Implement kernel services, scopes, transactional lifecycle and reversible effects.
+3. Implement Lua Realms, App Managed loading, value conversion and the async bridge.
+4. Connect guarded tools and a fake inference provider; run a Lua default loop.
+5. Add AppInstance, Run, EventLog and Projection with a minimal desktop workspace.
+6. Add the complete Lua app/plugin package lifecycle and sandboxed UI broker.
+7. Run Chat and a second non-chat reference app on the unchanged host.
+8. Add Job and Subagent services, hot reload and comprehensive fault/security testing.
+9. Add Worker Sandboxed realms only when untrusted apps justify the process boundary.
