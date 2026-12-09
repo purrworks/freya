@@ -5,7 +5,8 @@
   <a href="lua-host.md">简体中文</a>
 </p>
 
-状态：目标设计。本文描述的内容尚未实现。
+状态：目标设计。`freya-lua-host` Crate 边界已经存在，但本文描述的 Lua Host API 与行为尚未
+实现。
 
 本文定义 `freya-lua-host`：Rust 权限体系与 Lua 应用行为之间的边界。上层应用架构仍见
 [architecture.md](architecture.md)。

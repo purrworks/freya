@@ -40,8 +40,9 @@ modifying files.
 
 ## Status
 
-Design stage. The target architecture is in [docs/architecture.md](docs/architecture.md); no code
-has landed yet.
+Workspace scaffold stage. The four Rust crates and verification gates exist, but no functional
+platform APIs have landed. The target architecture is in
+[docs/architecture.md](docs/architecture.md).
 
 ## License
 

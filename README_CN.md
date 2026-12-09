@@ -37,7 +37,8 @@ Rust，并使用 Prettier 格式化文档和 Web 源码。运行 `make fmt-check
 
 ## 状态
 
-设计阶段。目标架构见 [docs/architecture.md](docs/architecture.md)；尚无代码落地。
+Workspace 骨架阶段。四个 Rust crate 和验证门禁已经存在，但尚无功能平台 API。目标架构见
+[docs/architecture.md](docs/architecture.md)。
 
 ## 许可证
 

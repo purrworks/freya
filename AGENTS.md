@@ -9,10 +9,10 @@ gate fails.
 trusted TypeScript workspace, sandboxed TypeScript / JavaScript UI contributions, a Rust plugin
 kernel and runtime, and Lua 5.4 applications and application-level plugins.
 
-This is currently a design-stage repository. `README.md`, `README_CN.md` and `docs/architecture.md`
-describe the target tree; most source directories do not exist yet. Check what exists before naming
-a path. Do not create a module merely to make a proposed import resolve, and do not describe a
-planned path as implemented.
+This is currently a workspace-scaffold repository. `README.md`, `README_CN.md` and
+`docs/architecture.md` describe the target tree; the four crate boundaries exist, but functional
+APIs do not. Check what exists before naming a path. Do not create a module merely to make a
+proposed import resolve, and do not describe a planned path as implemented.
 
 The central design rule is a thin plugin kernel with no privileged agent core. Providers, tool
 registries, sandboxes, durable logging and agent loops are replaceable plugins. Apps and plugins are

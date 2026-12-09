@@ -5,8 +5,9 @@
   <a href="CN/architecture.md">简体中文</a>
 </p>
 
-This document describes the architecture freya is being built towards. Nothing here is implemented
-yet; as code lands, this document must describe the actual tree and contracts rather than the plan.
+This document describes the architecture freya is being built towards. The workspace and crate
+boundaries exist, but the services and execution behaviour below are not implemented yet. As code
+lands, this document must describe the actual tree and contracts rather than the plan.
 
 Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit +
 Tauri** form the host and capability foundation. **Lua 5.4** implements both applications and

@@ -5,7 +5,8 @@
   <a href="CN/lua-host.md">简体中文</a>
 </p>
 
-Status: target design. Nothing in this document is implemented yet.
+Status: target design. The `freya-lua-host` crate boundary exists, but none of the Lua host APIs or
+behaviour in this document is implemented yet.
 
 This document owns the design of `freya-lua-host`: the boundary between Rust's authority and Lua's
 application behaviour. The higher-level application architecture remains in
