@@ -734,6 +734,67 @@ fn cancelling_a_pending_reload_keeps_the_old_generation_serving() {
 }
 
 #[test]
+fn provider_loss_cancels_a_pending_reload_before_parking_the_dependent() {
+    let kernel = Kernel::new();
+    let id = plugin_id("test.reload-provider-loss");
+    expect_ok(poll_ready(
+        &mut Box::pin(kernel.mount(provider("test.a", PROVIDER_A, 1))),
+        Waker::noop(),
+        "the provider mount",
+    ));
+    let (first, _created) = factory(
+        descriptor(id.as_str(), "1.0.0")
+            .provide(PROVIDER_B)
+            .require(PROVIDER_A),
+        |context| {
+            let _handle = context.register(PROVIDER_B, Arc::new(2))?;
+            Ok(())
+        },
+    );
+    expect_ok(poll_ready(
+        &mut Box::pin(kernel.mount(first)),
+        Waker::noop(),
+        "the dependent mount",
+    ));
+
+    let (waiting, _created) = factory(
+        descriptor(id.as_str(), "2.0.0")
+            .provide(PROVIDER_B)
+            .require(PROVIDER_C),
+        |context| {
+            let _handle = context.register(PROVIDER_B, Arc::new(3))?;
+            Ok(())
+        },
+    );
+    let (waker, wakes) = counting_waker();
+    let mut reload = Box::pin(kernel.reload(waiting));
+    assert!(matches!(poll_with(&mut reload, &waker), Poll::Pending));
+    let wakes_before_unload = wakes.load(Ordering::SeqCst);
+
+    expect_ok(poll_ready(
+        &mut Box::pin(kernel.unload(plugin_id("test.a"))),
+        &waker,
+        "the provider unload that also parks the dependent",
+    ));
+    assert!(
+        wakes.load(Ordering::SeqCst) > wakes_before_unload,
+        "superseding the pending reload must wake its waiter"
+    );
+    let error = expect_err(poll_ready(
+        &mut reload,
+        &waker,
+        "the superseded reload after provider loss",
+    ));
+    expect_code(&error, KernelErrorCode::OperationCancelled);
+    assert_eq!(
+        kernel.plugin_state(id),
+        Some(PluginState::Pending),
+        "the dependent itself should wait for its original provider"
+    );
+    assert_eq!(kernel.pending_operations().len(), 1);
+}
+
+#[test]
 fn cancelling_a_pending_mount_returns_operation_cancelled_and_removes_the_record() {
     let kernel = Kernel::new();
     let (consumer, created) = factory(
