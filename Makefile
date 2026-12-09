@@ -13,12 +13,12 @@ fmt-check:
 	pnpm fmt:check
 
 check:
-	cargo check --workspace
+	cargo check --workspace --locked
 
 test:
-	cargo test --workspace
+	cargo test --workspace --locked
 
 lint:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ci: fmt-check check test lint

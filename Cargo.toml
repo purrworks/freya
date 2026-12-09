@@ -16,5 +16,6 @@ missing_docs = "deny"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
+# Tests follow the same policy; use #[expect(..., reason = "...")] for a justified exception.
 expect_used = "deny"
 unwrap_used = "deny"
