@@ -6,8 +6,10 @@
 </p>
 
 This document describes the architecture freya is being built towards. The workspace and crate
-boundaries exist, but the services and execution behaviour below are not implemented yet. As code
-lands, this document must describe the actual tree and contracts rather than the plan.
+boundaries exist, and the kernel currently implements the typed, scoped service registry. Plugin
+lifecycle, dependency scheduling, effects, live events, the runtime, the Lua host and desktop
+behaviour are not implemented yet. As code lands, this document must describe the actual tree and
+contracts rather than the plan.
 
 Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit +
 Tauri** form the host and capability foundation. **Lua 5.4** implements both applications and

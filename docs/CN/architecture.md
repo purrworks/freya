@@ -5,8 +5,9 @@
   <a href="architecture.md">简体中文</a>
 </p>
 
-本文描述 freya 正在朝之构建的架构。Workspace 和 Crate 边界已经存在，但下述服务与执行行为
-尚未实现。代码继续落地后，本文必须描述真实的目录和契约，而不是继续描述计划。
+本文描述 freya 正在朝之构建的架构。Workspace 和 Crate 边界已经存在，Kernel 目前实现了类型化、
+带作用域的服务注册表；插件生命周期、依赖调度、Effect、实时事件、Runtime、Lua Host 和桌面
+行为尚未实现。代码继续落地后，本文必须描述真实的目录和契约，而不是继续描述计划。
 
 Freya 是本地 AI 应用平台，不是限定 Persona 的 Agent 或 CLI。**Rust + purr-kit + Tauri**
 构成宿主和能力基础；**Lua 5.4** 实现应用与应用层插件；**TypeScript** 实现受信任桌面工作台

@@ -41,9 +41,10 @@ and Clippy with warnings denied.
 
 ## Status
 
-Workspace scaffold stage. The four Rust crates and verification gates exist, but no functional
-platform APIs have landed. The target architecture is in
-[docs/architecture.md](docs/architecture.md).
+Early implementation stage. The four Rust crates and verification gates exist. The kernel now
+provides a typed, scoped service registry; plugin lifecycle, dependency scheduling, effects, live
+events, the runtime, the Lua host and desktop APIs are still being built. The target architecture is
+in [docs/architecture.md](docs/architecture.md).
 
 ## License
 

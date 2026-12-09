@@ -1,0 +1,666 @@
+//! Scope trees, visibility and the scoped typed service registry.
+
+use std::any::TypeId;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+
+use crate::error::KernelError;
+use crate::id::ScopeId;
+use crate::service::{ServiceEntry, ServiceHandle, ServiceKey};
+
+type ServiceMap = BTreeMap<&'static str, Arc<ServiceEntry>>;
+type BridgeMap = BTreeMap<&'static str, Arc<BridgeEntry>>;
+
+/// How a child scope derives visibility from its ancestors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeVisibility {
+    /// The scope sees its own services and, transitively, services of every
+    /// ancestor up to the root. Sibling scopes are never visible.
+    Inherit,
+    /// The scope sees only its own services and services explicitly bridged
+    /// into it. Ancestor services are not inherited, even though the scope's
+    /// parent remains responsible for cascade closure.
+    Isolated,
+}
+
+/// A cloneable handle to one scope in a scope tree.
+///
+/// A scope owns its local service registrations and its child scopes. It is
+/// not an OS or scripting security boundary; it is the visibility and
+/// lifecycle boundary for the kernel service registry.
+///
+/// # Visibility
+///
+/// A child created with [`ScopeVisibility::Inherit`] resolves its own
+/// services first, then the services of its ancestors. A child created with
+/// [`ScopeVisibility::Isolated`] resolves only its own services and
+/// registrations made through [`Scope::bridge`]. Siblings never see each
+/// other. A name that exists in the tree but is not visible returns
+/// [`KernelErrorCode::ServiceOutsideScope`](crate::KernelErrorCode::ServiceOutsideScope),
+/// while a name that exists nowhere reachable returns
+/// [`KernelErrorCode::ServiceNotFound`](crate::KernelErrorCode::ServiceNotFound).
+///
+/// Names are unique within a scope's visible set by default. A child cannot
+/// silently shadow an inherited name: registering an already visible name is
+/// [`KernelErrorCode::DuplicateService`](crate::KernelErrorCode::DuplicateService).
+/// Sibling scopes may each register the same name because neither is visible
+/// to the other. An isolated scope may register a name that its parent has
+/// because that parent service is not visible to it.
+///
+/// # Replacement and unregistration
+///
+/// [`Scope::replace`] and [`Scope::unregister`] operate only on a
+/// registration owned by this exact scope. They never mutate an inherited or
+/// bridged registration. Replacement is the explicit alternative to duplicate
+/// registration. Every registration and replacement receives a fresh
+/// [`Generation`](crate::Generation). Handles issued before a mutation keep
+/// their snapshot; only future resolutions observe the new state.
+///
+/// # Closing
+///
+/// [`Scope::close`] is idempotent. It revokes this scope's services and
+/// bridges, recursively closes every live child scope and removes the closed
+/// scopes from the tree index. After it returns, the scope and all of its
+/// descendants reject registration, replacement, unregistration, bridging,
+/// child creation and resolution with
+/// [`KernelErrorCode::ScopeClosed`](crate::KernelErrorCode::ScopeClosed);
+/// looking up a closed scope by ID returns
+/// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound).
+/// Already issued handles remain valid snapshots.
+///
+/// The registry uses per-scope [`RwLock`]s for service maps and a separate
+/// writer mutex for tree mutations. Resolution takes only short read locks,
+/// clones the entry and releases them before constructing a handle; it never
+/// holds a write lock and never executes a callback under a lock.
+pub struct Scope {
+    state: Arc<ScopeState>,
+}
+
+impl Scope {
+    /// Creates a new root scope with an empty service registry.
+    ///
+    /// Each call creates an independent scope tree and index. IDs are
+    /// process-wide unique, so IDs from different trees do not collide.
+    pub fn new_root() -> Self {
+        let index = Arc::new(ScopeIndex::new());
+        let state = Arc::new(ScopeState {
+            id: ScopeId::allocate(),
+            visibility: ScopeVisibility::Inherit,
+            parent: None,
+            children: Mutex::new(Vec::new()),
+            services: RwLock::new(BTreeMap::new()),
+            bridges: RwLock::new(BTreeMap::new()),
+            closed: AtomicBool::new(false),
+            index,
+        });
+        state.index.insert(&state);
+        Self { state }
+    }
+
+    /// Returns the stable identity of this scope.
+    pub fn id(&self) -> ScopeId {
+        self.state.id
+    }
+
+    /// Returns the visibility rule this scope was created with.
+    pub fn visibility(&self) -> ScopeVisibility {
+        self.state.visibility
+    }
+
+    /// Returns the parent scope ID, or `None` for a root scope.
+    pub fn parent_id(&self) -> Option<ScopeId> {
+        self.state.parent.as_ref().map(Scope::id)
+    }
+
+    /// Returns whether this scope has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.state.is_closed()
+    }
+
+    /// Creates a child scope under this scope.
+    ///
+    /// The child is registered in the same tree index and keeps a strong
+    /// reference to its parent, so dropping every handle to the parent does
+    /// not invalidate a live child's inherited visibility. The parent keeps
+    /// only a weak reference to the child; without a live handle to the child
+    /// or one of its descendants, dropping the child simply drops its
+    /// registrations.
+    ///
+    /// Returns [`KernelErrorCode::ScopeClosed`](crate::KernelErrorCode::ScopeClosed)
+    /// if this scope is already closed.
+    pub fn create_child(&self, visibility: ScopeVisibility) -> Result<Self, KernelError> {
+        let _mutation = self.mutation_guard();
+        self.ensure_open()?;
+
+        let state = Arc::new(ScopeState {
+            id: ScopeId::allocate(),
+            visibility,
+            parent: Some(self.clone()),
+            children: Mutex::new(Vec::new()),
+            services: RwLock::new(BTreeMap::new()),
+            bridges: RwLock::new(BTreeMap::new()),
+            closed: AtomicBool::new(false),
+            index: Arc::clone(&self.state.index),
+        });
+        state.index.insert(&state);
+        mutex_lock(&self.state.children).push(Arc::downgrade(&state));
+
+        Ok(Self { state })
+    }
+
+    /// Finds a live scope in this scope tree by ID.
+    ///
+    /// Closed scopes are removed from the index and return
+    /// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound),
+    /// as does an ID belonging to another tree.
+    pub fn find_scope(&self, id: ScopeId) -> Result<Self, KernelError> {
+        self.state
+            .index
+            .find(id)
+            .ok_or_else(|| KernelError::scope_not_found(id))
+    }
+
+    /// Registers a service value under `key` in this scope.
+    ///
+    /// The value is shared through an [`Arc`]; the returned handle is a
+    /// snapshot for this registration. Registration fails with
+    /// [`KernelErrorCode::DuplicateService`](crate::KernelErrorCode::DuplicateService)
+    /// when `key.name()` is already visible from this scope through a local
+    /// registration, an ancestor or an explicit bridge. Registration never
+    /// overwrites an existing registration, regardless of registration order.
+    ///
+    /// Returns [`KernelErrorCode::ScopeClosed`](crate::KernelErrorCode::ScopeClosed)
+    /// if this scope is closed. A failed registration leaves the visible set
+    /// unchanged.
+    pub fn register<T>(
+        &self,
+        key: ServiceKey<T>,
+        value: Arc<T>,
+    ) -> Result<ServiceHandle<T>, KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let _mutation = self.mutation_guard();
+        self.ensure_open()?;
+
+        if let Some(registered_in) = self.visible_owner(key.name()) {
+            return Err(KernelError::duplicate_service(
+                key.name(),
+                self.id(),
+                registered_in,
+            ));
+        }
+
+        let entry = Arc::new(ServiceEntry::new(
+            key.name(),
+            value,
+            Arc::downgrade(&self.state),
+            self.id(),
+        ));
+        let handle = entry.handle::<T>()?;
+        write_lock(&self.state.services).insert(key.name(), entry);
+
+        Ok(handle)
+    }
+
+    /// Explicitly replaces this scope's own registration for `key`.
+    ///
+    /// Only a registration owned by this exact scope can be replaced; an
+    /// inherited or bridged service is not local and returns
+    /// [`KernelErrorCode::ServiceNotFound`](crate::KernelErrorCode::ServiceNotFound).
+    /// A local registration with the same name but a different Rust type
+    /// returns
+    /// [`KernelErrorCode::ServiceTypeMismatch`](crate::KernelErrorCode::ServiceTypeMismatch).
+    ///
+    /// The replacement receives a new [`ServiceId`](crate::ServiceId) and
+    /// [`Generation`](crate::Generation). Handles issued before the call keep
+    /// pointing at the old value; handles returned by this call and by later
+    /// resolutions see the new value. Bridges that resolve through this
+    /// registration see the replacement as well, provided its type is
+    /// unchanged.
+    ///
+    /// Returns [`KernelErrorCode::ScopeClosed`](crate::KernelErrorCode::ScopeClosed)
+    /// if this scope is closed. A failed replacement leaves the old
+    /// registration in place.
+    pub fn replace<T>(
+        &self,
+        key: ServiceKey<T>,
+        value: Arc<T>,
+    ) -> Result<ServiceHandle<T>, KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let _mutation = self.mutation_guard();
+        self.ensure_open()?;
+
+        let _existing = self.local_entry_required::<T>(key)?;
+        let entry = Arc::new(ServiceEntry::new(
+            key.name(),
+            value,
+            Arc::downgrade(&self.state),
+            self.id(),
+        ));
+        let handle = entry.handle::<T>()?;
+        let _previous = write_lock(&self.state.services).insert(key.name(), entry);
+
+        Ok(handle)
+    }
+
+    /// Removes this scope's own registration for `key`.
+    ///
+    /// Only a registration owned by this exact scope can be removed. An
+    /// inherited or bridged service returns
+    /// [`KernelErrorCode::ServiceNotFound`](crate::KernelErrorCode::ServiceNotFound).
+    /// A local registration with the same name but a different Rust type
+    /// returns
+    /// [`KernelErrorCode::ServiceTypeMismatch`](crate::KernelErrorCode::ServiceTypeMismatch).
+    ///
+    /// Already issued handles remain valid snapshots. Future resolutions,
+    /// including resolutions through bridges, no longer find this
+    /// registration. Returns
+    /// [`KernelErrorCode::ScopeClosed`](crate::KernelErrorCode::ScopeClosed)
+    /// if this scope is closed. A failed unregistration leaves the
+    /// registration in place.
+    pub fn unregister<T>(&self, key: ServiceKey<T>) -> Result<(), KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let _mutation = self.mutation_guard();
+        self.ensure_open()?;
+
+        let _existing = self.local_entry_required::<T>(key)?;
+        let _removed = write_lock(&self.state.services).remove(key.name());
+
+        Ok(())
+    }
+
+    /// Resolves `key` to a typed snapshot handle.
+    ///
+    /// Resolution checks, in order, the visible registrations and bridges of
+    /// this scope and its ancestors. It then distinguishes:
+    ///
+    /// - no matching name anywhere in the tree:
+    ///   [`KernelErrorCode::ServiceNotFound`](crate::KernelErrorCode::ServiceNotFound);
+    /// - a visible name whose Rust type differs from `T`:
+    ///   [`KernelErrorCode::ServiceTypeMismatch`](crate::KernelErrorCode::ServiceTypeMismatch)
+    ///   with both type names;
+    /// - a name registered in the tree but hidden by sibling isolation or an
+    ///   isolated scope boundary:
+    ///   [`KernelErrorCode::ServiceOutsideScope`](crate::KernelErrorCode::ServiceOutsideScope);
+    /// - a closed scope:
+    ///   [`KernelErrorCode::ScopeClosed`](crate::KernelErrorCode::ScopeClosed).
+    ///
+    /// The returned handle keeps its value, ID, generation and owning scope
+    /// after later replacement, unregistration or scope closure. Resolution
+    /// does not hold a write lock and does not invoke user code.
+    pub fn resolve<T>(&self, key: ServiceKey<T>) -> Result<ServiceHandle<T>, KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let entry = self.resolve_entry(key)?;
+        entry.handle::<T>()
+    }
+
+    /// Explicitly bridges one service from `source` into this scope.
+    ///
+    /// A bridge is the only way for an isolated scope to see a service that
+    /// is not registered locally. It is also available on inheriting scopes
+    /// for an explicit extra grant, but a name that is already visible cannot
+    /// be bridged twice and returns
+    /// [`KernelErrorCode::DuplicateService`](crate::KernelErrorCode::DuplicateService).
+    ///
+    /// The bridge records the source scope and the registration's owning
+    /// scope. It follows a same-name, same-type replacement at the origin,
+    /// reports a type mismatch if the origin later holds a different type,
+    /// and becomes unavailable when either the source scope or the owning
+    /// scope closes, or when the service is unregistered at the origin. A
+    /// bridge does not copy the value into this scope's local registry, so it
+    /// cannot be replaced or unregistered here.
+    ///
+    /// `source` is resolved using its own visibility rules. Returns
+    /// [`KernelErrorCode::ScopeClosed`](crate::KernelErrorCode::ScopeClosed)
+    /// if this scope or the source is closed, and the usual not-found,
+    /// outside-scope or type-mismatch error if the source cannot resolve
+    /// `key`.
+    pub fn bridge<T>(&self, source: &Self, key: ServiceKey<T>) -> Result<(), KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let _mutation = self.mutation_guard();
+        self.ensure_open()?;
+
+        if let Some(registered_in) = self.visible_owner(key.name()) {
+            return Err(KernelError::duplicate_service(
+                key.name(),
+                self.id(),
+                registered_in,
+            ));
+        }
+
+        let entry = source.resolve_entry(key)?;
+        let bridge = Arc::new(BridgeEntry {
+            source: Arc::downgrade(&source.state),
+            owner: entry.owner.clone(),
+            owner_id: entry.owner_id,
+            name: key.name(),
+            type_id: entry.type_id,
+            type_name: entry.type_name,
+        });
+        write_lock(&self.state.bridges).insert(key.name(), bridge);
+
+        Ok(())
+    }
+
+    /// Closes this scope and recursively closes all live descendants.
+    ///
+    /// Closing is idempotent. The scope immediately rejects new registrations,
+    /// replacements, unregistrations, bridges, child creation and
+    /// resolutions; closes its children; clears its local services and
+    /// bridges; and removes itself and its descendants from the tree index.
+    /// Handles issued before closure remain valid value snapshots.
+    ///
+    /// Closing a scope does not close its parent or its siblings.
+    pub fn close(&self) {
+        let children = {
+            let _mutation = self.mutation_guard();
+            if self.state.closed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+
+            clear_map(&self.state.services);
+            clear_map(&self.state.bridges);
+            self.state.index.remove(self.id());
+
+            let mut children = mutex_lock(&self.state.children);
+            std::mem::take(&mut *children)
+        };
+
+        for child in children {
+            if let Some(child) = child.upgrade() {
+                Self { state: child }.close();
+            }
+        }
+    }
+
+    fn ensure_open(&self) -> Result<(), KernelError> {
+        if self.state.is_closed() {
+            Err(KernelError::scope_closed(self.id()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mutation_guard(&self) -> MutexGuard<'_, ()> {
+        mutex_lock(&self.state.index.mutation)
+    }
+
+    fn local_entry(&self, name: &'static str) -> Option<Arc<ServiceEntry>> {
+        read_lock(&self.state.services).get(name).cloned()
+    }
+
+    fn bridge_entry(&self, name: &'static str) -> Option<Arc<BridgeEntry>> {
+        read_lock(&self.state.bridges).get(name).cloned()
+    }
+
+    fn visible_owner(&self, name: &'static str) -> Option<ScopeId> {
+        let mut cursor = Some(self);
+        while let Some(scope) = cursor {
+            if let Some(entry) = scope.local_entry(name) {
+                return Some(entry.owner_id);
+            }
+            if let Some(bridge) = scope.bridge_entry(name) {
+                if live_bridge_entry(&bridge).is_some() {
+                    return Some(bridge.owner_id);
+                }
+            }
+            if scope.visibility() == ScopeVisibility::Isolated {
+                break;
+            }
+            cursor = scope.state.parent.as_ref();
+        }
+        None
+    }
+
+    fn resolve_entry<T>(&self, key: ServiceKey<T>) -> Result<Arc<ServiceEntry>, KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.ensure_open()?;
+
+        let mut visible_scopes = Vec::new();
+        let mut cursor = Some(self);
+        while let Some(scope) = cursor {
+            visible_scopes.push(scope.id());
+
+            if let Some(entry) = scope.local_entry(key.name()) {
+                if entry.type_id == key.type_id() {
+                    return Ok(entry);
+                }
+                return Err(KernelError::service_type_mismatch(
+                    key.name(),
+                    key.type_name(),
+                    entry.type_name,
+                    self.id(),
+                ));
+            }
+
+            if let Some(bridge) = scope.bridge_entry(key.name()) {
+                if let Some(entry) = scope.lookup_bridged(&bridge, key)? {
+                    return Ok(entry);
+                }
+            }
+
+            if scope.visibility() == ScopeVisibility::Isolated {
+                break;
+            }
+            cursor = scope.state.parent.as_ref();
+        }
+
+        if let Some(registered_in) = self.find_outside_registration(key.name(), &visible_scopes) {
+            return Err(KernelError::service_outside_scope(
+                key.name(),
+                self.id(),
+                registered_in,
+            ));
+        }
+
+        Err(KernelError::service_not_found(key.name(), self.id()))
+    }
+
+    fn lookup_bridged<T>(
+        &self,
+        bridge: &BridgeEntry,
+        key: ServiceKey<T>,
+    ) -> Result<Option<Arc<ServiceEntry>>, KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let entry = match live_bridge_entry(bridge) {
+            Some(entry) => entry,
+            None => return Ok(None),
+        };
+
+        if bridge.type_id != key.type_id() {
+            return Err(KernelError::service_type_mismatch(
+                key.name(),
+                key.type_name(),
+                bridge.type_name,
+                self.id(),
+            ));
+        }
+
+        if entry.type_id != key.type_id() {
+            return Err(KernelError::service_type_mismatch(
+                key.name(),
+                key.type_name(),
+                entry.type_name,
+                self.id(),
+            ));
+        }
+
+        Ok(Some(entry))
+    }
+
+    fn find_outside_registration(
+        &self,
+        name: &'static str,
+        visible_scopes: &[ScopeId],
+    ) -> Option<ScopeId> {
+        self.state
+            .index
+            .live_scopes()
+            .into_iter()
+            .filter(|scope| !visible_scopes.contains(&scope.id()))
+            .find(|scope| scope.local_entry(name).is_some())
+            .map(|scope| scope.id())
+    }
+
+    fn local_entry_required<T>(&self, key: ServiceKey<T>) -> Result<Arc<ServiceEntry>, KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let entry = self
+            .local_entry(key.name())
+            .ok_or_else(|| KernelError::service_not_found(key.name(), self.id()))?;
+        if entry.type_id != key.type_id() {
+            return Err(KernelError::service_type_mismatch(
+                key.name(),
+                key.type_name(),
+                entry.type_name,
+                self.id(),
+            ));
+        }
+        Ok(entry)
+    }
+}
+
+impl Clone for Scope {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl fmt::Debug for Scope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Scope")
+            .field("id", &self.state.id)
+            .field("visibility", &self.state.visibility)
+            .field("parent", &self.parent_id())
+            .field("closed", &self.state.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct ScopeState {
+    id: ScopeId,
+    visibility: ScopeVisibility,
+    parent: Option<Scope>,
+    children: Mutex<Vec<Weak<ScopeState>>>,
+    services: RwLock<ServiceMap>,
+    bridges: RwLock<BridgeMap>,
+    closed: AtomicBool,
+    index: Arc<ScopeIndex>,
+}
+
+impl ScopeState {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+struct BridgeEntry {
+    source: Weak<ScopeState>,
+    owner: Weak<ScopeState>,
+    owner_id: ScopeId,
+    name: &'static str,
+    type_id: TypeId,
+    type_name: &'static str,
+}
+
+struct ScopeIndex {
+    mutation: Mutex<()>,
+    scopes: RwLock<BTreeMap<ScopeId, Weak<ScopeState>>>,
+}
+
+impl ScopeIndex {
+    fn new() -> Self {
+        Self {
+            mutation: Mutex::new(()),
+            scopes: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    fn insert(&self, state: &Arc<ScopeState>) {
+        let _previous = write_lock(&self.scopes).insert(state.id, Arc::downgrade(state));
+    }
+
+    fn remove(&self, id: ScopeId) {
+        let _removed = write_lock(&self.scopes).remove(&id);
+    }
+
+    fn find(&self, id: ScopeId) -> Option<Scope> {
+        let state = read_lock(&self.scopes).get(&id).and_then(Weak::upgrade)?;
+        if state.is_closed() {
+            return None;
+        }
+        Some(Scope { state })
+    }
+
+    fn live_scopes(&self) -> Vec<Scope> {
+        let weak_scopes = read_lock(&self.scopes)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        weak_scopes
+            .into_iter()
+            .filter_map(|weak| weak.upgrade())
+            .filter(|state| !state.is_closed())
+            .map(|state| Scope { state })
+            .collect()
+    }
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    match lock.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    match lock.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn mutex_lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn live_bridge_entry(bridge: &BridgeEntry) -> Option<Arc<ServiceEntry>> {
+    let source = bridge.source.upgrade()?;
+    if source.is_closed() {
+        return None;
+    }
+
+    let owner = bridge.owner.upgrade()?;
+    if owner.is_closed() {
+        return None;
+    }
+
+    let entry = read_lock(&owner.services).get(bridge.name).cloned()?;
+    Some(entry)
+}
+
+fn clear_map<T>(lock: &RwLock<BTreeMap<&'static str, T>>) {
+    write_lock(lock).clear();
+}
