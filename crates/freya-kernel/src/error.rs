@@ -4,7 +4,9 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::id::{Generation, OwnerId, PluginId, ScopeId};
+use crate::dependency::DependencyStep;
+use crate::event::DispatchMode;
+use crate::id::{Generation, OperationId, OwnerId, PluginId, ScopeId};
 use crate::lifecycle::PluginState;
 
 /// A stable, machine-readable classification for a [`KernelError`].
@@ -38,8 +40,35 @@ pub enum KernelErrorCode {
     /// A plugin attempted to publish a service that its descriptor did not
     /// declare in its `provides` list.
     ProvideNotDeclared,
-    /// A required service was not available when a plugin tried to mount.
+    /// A required service was unavailable for an activation.
+    ///
+    /// The kernel no longer returns this code: a missing required service is
+    /// reported as a [`PendingOperation`](crate::PendingOperation) with a
+    /// [`PendingReason`](crate::PendingReason) instead of failing the
+    /// operation. The code is retained as a stable classification so adapters
+    /// that map kernel errors keep compiling and so a host-level policy can
+    /// reuse it.
     DependencyUnavailable,
+    /// The prospective dependency graph contains a strong cycle.
+    DependencyCycle,
+    /// A plugin declares itself as the provider of a service it requires.
+    SelfDependency,
+    /// A pending mount, reload or restart was cancelled before it published.
+    OperationCancelled,
+    /// A reload or restart is already pending for this plugin.
+    ReloadAlreadyPending,
+    /// An event was registered with a handler shape that does not match the
+    /// dispatch mode fixed by its [`EventKey`](crate::EventKey).
+    EventModeMismatch,
+    /// An event handler failed in a mode where the failure stops dispatch.
+    EventHandlerFailed,
+    /// A nested event exceeded the reentrancy policy of its key.
+    EventReentrancyLimit,
+    /// An event dispatch stopped because its cancellation was signalled.
+    EventDispatchCancelled,
+    /// A registration, publication or subscription was attempted through a
+    /// context whose generation is no longer current.
+    StaleGeneration,
     /// A plugin with the same [`PluginId`] is already mounted or loading.
     DuplicatePlugin,
     /// A plugin's load step failed. The original failure is kept as the
@@ -78,6 +107,15 @@ impl KernelErrorCode {
             Self::UndeclaredService => "UNDECLARED_SERVICE",
             Self::ProvideNotDeclared => "PROVIDE_NOT_DECLARED",
             Self::DependencyUnavailable => "DEPENDENCY_UNAVAILABLE",
+            Self::DependencyCycle => "DEPENDENCY_CYCLE",
+            Self::SelfDependency => "SELF_DEPENDENCY",
+            Self::OperationCancelled => "OPERATION_CANCELLED",
+            Self::ReloadAlreadyPending => "RELOAD_ALREADY_PENDING",
+            Self::EventModeMismatch => "EVENT_MODE_MISMATCH",
+            Self::EventHandlerFailed => "EVENT_HANDLER_FAILED",
+            Self::EventReentrancyLimit => "EVENT_REENTRANCY_LIMIT",
+            Self::EventDispatchCancelled => "EVENT_DISPATCH_CANCELLED",
+            Self::StaleGeneration => "STALE_GENERATION",
             Self::DuplicatePlugin => "DUPLICATE_PLUGIN",
             Self::PluginLoadFailed => "PLUGIN_LOAD_FAILED",
             Self::InvalidStateTransition => "INVALID_STATE_TRANSITION",
@@ -181,6 +219,82 @@ pub enum KernelError {
         /// The scope in which the requirement was checked.
         scope: ScopeId,
     },
+    /// The prospective dependency graph would contain a strong cycle.
+    ///
+    /// The path starts and ends with the candidate plugin and lists every
+    /// `plugin requires service` step between them, so a caller can read the
+    /// cycle rather than only knowing that one exists.
+    DependencyCycle {
+        /// The candidate plugin whose declarations were rejected.
+        plugin: PluginId,
+        /// The dependency steps forming the cycle, in traversal order.
+        path: Vec<DependencyStep>,
+    },
+    /// A plugin declares itself as the provider of a service it requires.
+    SelfDependency {
+        /// The plugin that both provides and requires the service.
+        plugin: PluginId,
+        /// The stable name of the service.
+        service: &'static str,
+    },
+    /// A pending operation was cancelled before it could publish.
+    OperationCancelled {
+        /// The plugin whose operation was cancelled.
+        plugin: PluginId,
+        /// The cancelled operation.
+        operation: OperationId,
+    },
+    /// A reload or restart is already in flight for this plugin.
+    ReloadAlreadyPending {
+        /// The plugin that already has a pending operation.
+        plugin: PluginId,
+        /// The operation that is already pending.
+        operation: OperationId,
+    },
+    /// A handler was registered with a shape that does not match the dispatch
+    /// mode fixed by its event key.
+    EventModeMismatch {
+        /// The stable event name.
+        event: &'static str,
+        /// The mode declared by the key.
+        expected: DispatchMode,
+        /// The mode of the registration that was attempted.
+        actual: DispatchMode,
+    },
+    /// An event handler failed and the failure stopped the dispatch.
+    EventHandlerFailed {
+        /// The stable event name.
+        event: &'static str,
+        /// The subscription sequence of the failing handler.
+        subscription: u64,
+        /// The handler failure.
+        source: Box<KernelError>,
+    },
+    /// A nested event exceeded the reentrancy policy of its key.
+    EventReentrancyLimit {
+        /// The stable event name that was rejected.
+        event: &'static str,
+        /// The event names already on the dispatch path.
+        path: Vec<&'static str>,
+        /// The depth the rejected dispatch would have had.
+        depth: u32,
+    },
+    /// An event dispatch stopped because its cancellation was signalled.
+    EventDispatchCancelled {
+        /// The stable event name.
+        event: &'static str,
+        /// The number of handlers that completed before the dispatch stopped.
+        invoked: usize,
+    },
+    /// A context from a retired generation attempted to publish or subscribe.
+    StaleGeneration {
+        /// The plugin whose context is stale.
+        plugin: PluginId,
+        /// The activation owner of the stale context.
+        owner: OwnerId,
+        /// The generation of the stale context.
+        generation: Generation,
+    },
     /// A plugin with this identity is already mounted or is currently loading.
     DuplicatePlugin {
         /// The plugin identity that is already present.
@@ -265,6 +379,15 @@ impl KernelError {
             Self::UndeclaredService { .. } => KernelErrorCode::UndeclaredService,
             Self::ProvideNotDeclared { .. } => KernelErrorCode::ProvideNotDeclared,
             Self::DependencyUnavailable { .. } => KernelErrorCode::DependencyUnavailable,
+            Self::DependencyCycle { .. } => KernelErrorCode::DependencyCycle,
+            Self::SelfDependency { .. } => KernelErrorCode::SelfDependency,
+            Self::OperationCancelled { .. } => KernelErrorCode::OperationCancelled,
+            Self::ReloadAlreadyPending { .. } => KernelErrorCode::ReloadAlreadyPending,
+            Self::EventModeMismatch { .. } => KernelErrorCode::EventModeMismatch,
+            Self::EventHandlerFailed { .. } => KernelErrorCode::EventHandlerFailed,
+            Self::EventReentrancyLimit { .. } => KernelErrorCode::EventReentrancyLimit,
+            Self::EventDispatchCancelled { .. } => KernelErrorCode::EventDispatchCancelled,
+            Self::StaleGeneration { .. } => KernelErrorCode::StaleGeneration,
             Self::DuplicatePlugin { .. } => KernelErrorCode::DuplicatePlugin,
             Self::PluginLoadFailed { .. } => KernelErrorCode::PluginLoadFailed,
             Self::InvalidStateTransition { .. } => KernelErrorCode::InvalidStateTransition,
@@ -349,20 +472,72 @@ impl KernelError {
         }
     }
 
-    pub(crate) const fn dependency_unavailable(
-        plugin: PluginId,
-        service: &'static str,
-        scope: ScopeId,
+    pub(crate) const fn duplicate_plugin(plugin: PluginId) -> Self {
+        Self::DuplicatePlugin { plugin }
+    }
+
+    pub(crate) fn dependency_cycle(plugin: PluginId, path: Vec<DependencyStep>) -> Self {
+        Self::DependencyCycle { plugin, path }
+    }
+
+    pub(crate) const fn self_dependency(plugin: PluginId, service: &'static str) -> Self {
+        Self::SelfDependency { plugin, service }
+    }
+
+    pub(crate) const fn operation_cancelled(plugin: PluginId, operation: OperationId) -> Self {
+        Self::OperationCancelled { plugin, operation }
+    }
+
+    pub(crate) const fn reload_already_pending(plugin: PluginId, operation: OperationId) -> Self {
+        Self::ReloadAlreadyPending { plugin, operation }
+    }
+
+    pub(crate) const fn event_mode_mismatch(
+        event: &'static str,
+        expected: DispatchMode,
+        actual: DispatchMode,
     ) -> Self {
-        Self::DependencyUnavailable {
-            plugin,
-            service,
-            scope,
+        Self::EventModeMismatch {
+            event,
+            expected,
+            actual,
         }
     }
 
-    pub(crate) const fn duplicate_plugin(plugin: PluginId) -> Self {
-        Self::DuplicatePlugin { plugin }
+    pub(crate) fn event_handler_failed(
+        event: &'static str,
+        subscription: u64,
+        source: KernelError,
+    ) -> Self {
+        Self::EventHandlerFailed {
+            event,
+            subscription,
+            source: Box::new(source),
+        }
+    }
+
+    pub(crate) fn event_reentrancy_limit(
+        event: &'static str,
+        path: Vec<&'static str>,
+        depth: u32,
+    ) -> Self {
+        Self::EventReentrancyLimit { event, path, depth }
+    }
+
+    pub(crate) const fn event_dispatch_cancelled(event: &'static str, invoked: usize) -> Self {
+        Self::EventDispatchCancelled { event, invoked }
+    }
+
+    pub(crate) const fn stale_generation(
+        plugin: PluginId,
+        owner: OwnerId,
+        generation: Generation,
+    ) -> Self {
+        Self::StaleGeneration {
+            plugin,
+            owner,
+            generation,
+        }
     }
 
     pub(crate) fn plugin_load_failed(
@@ -493,6 +668,64 @@ impl fmt::Display for KernelError {
                 formatter,
                 "required service `{service}` for {plugin} is unavailable in {scope}"
             ),
+            Self::DependencyCycle { plugin, path } => {
+                write!(formatter, "{plugin} would join a dependency cycle: ")?;
+                for (index, step) in path.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(" -> ")?;
+                    }
+                    write!(formatter, "{}({})", step.plugin(), step.service())?;
+                }
+                Ok(())
+            }
+            Self::SelfDependency { plugin, service } => write!(
+                formatter,
+                "{plugin} requires service `{service}` that it also provides"
+            ),
+            Self::OperationCancelled { plugin, operation } => {
+                write!(formatter, "{operation} for {plugin} was cancelled")
+            }
+            Self::ReloadAlreadyPending { plugin, operation } => {
+                write!(formatter, "{plugin} already has pending {operation}")
+            }
+            Self::EventModeMismatch {
+                event,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "event `{event}` is declared as {} but the handler was registered as {}",
+                expected.as_str(),
+                actual.as_str()
+            ),
+            Self::EventHandlerFailed {
+                event,
+                subscription,
+                source,
+            } => write!(
+                formatter,
+                "handler {subscription} for event `{event}` failed with `{source}`"
+            ),
+            Self::EventReentrancyLimit {
+                event,
+                path,
+                depth,
+            } => write!(
+                formatter,
+                "event `{event}` was rejected at depth {depth} with path {path:?}"
+            ),
+            Self::EventDispatchCancelled { event, invoked } => write!(
+                formatter,
+                "dispatch of event `{event}` was cancelled after {invoked} handler(s)"
+            ),
+            Self::StaleGeneration {
+                plugin,
+                owner,
+                generation,
+            } => write!(
+                formatter,
+                "{plugin} activation {owner} at {generation} is no longer current"
+            ),
             Self::DuplicatePlugin { plugin } => write!(formatter, "{plugin} is already present"),
             Self::PluginLoadFailed {
                 plugin,
@@ -548,6 +781,7 @@ impl Error for KernelError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::PluginLoadFailed { source, .. } => Some(source.as_ref()),
+            Self::EventHandlerFailed { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }

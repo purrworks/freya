@@ -7,10 +7,11 @@
 
 本文描述 freya 正在朝之构建的架构。Workspace 和 Crate 边界已经存在。Kernel 目前实现了
 类型化、带作用域的服务注册表、服务 Lease、可逆 Effect、带每次激活私有子 Scope 的事务化
-插件激活、服务声明的发布校验、可取消 Drain 与协同 Shutdown，以及最小的
-`mount` / `unload` / `reload` Supervisor；Pending 依赖调度、实时事件、Drop 之外的诊断、
-Runtime、Lua Host 和桌面行为尚未实现。代码继续落地后，本文必须描述真实的目录和契约，
-而不是继续描述计划。
+插件激活、服务声明的发布校验、带 Pending Operation 与 Provider 变化策略的依赖调度、带暂存
+订阅与 Handler Lease Drain 的有作用域实时事件、可取消 Drain 与协同 Shutdown，以及带
+`cancel_pending` 与 `settle_pending` 的 `mount` / `unload` / `reload` Supervisor。Runtime、
+Lua Host 和桌面行为尚未实现。代码继续落地后，本文必须描述真实的目录和契约，而不是继续
+描述计划。
 
 Freya 是本地 AI 应用平台，不是限定 Persona 的 Agent 或 CLI。**Rust + purr-kit + Tauri**
 构成宿主和能力基础；**Lua 5.4** 实现应用与应用层插件；**TypeScript** 实现受信任桌面工作台
@@ -88,17 +89,41 @@ Conversation Session 和 Persona 属于 Chat App，不是平台顶层组合模�
 - Generation 与 Lease，避免替换时释放仍被旧调用使用的服务。
 - 有作用域的实时事件和可诊断生命周期。
 
-已实现的 Kernel 切片覆盖服务、依赖、生命周期、激活、Effect 与 Generation/Lease 职责；
-依赖调度仅限挂载时的必需和可选检查。每次激活拥有共享 Provider Scope 下的私有子 Scope：
-`PluginContext` 把私有注册留在该子 Scope，只发布 Descriptor `provides` 中声明的服务；未声明
-的发布会以 `PROVIDE_NOT_DECLARED` 使挂载失败并整体回滚。`Plugin::load` 接收这一受限上下文，
-暂存注册与 `ACTIVE` 转换在同一个 Commit 内发布，因此发布失败既不会留下可见服务，也不会留下
-Active 记录。替换 Generation 时，旧句柄与 Lease 保持有效，旧 EffectGroup 按注册逆序 Drain。
-unload/reload 接受可选 Cancellation；被取消的 Drain 会把已 Revoke 的 Group 留在 Kernel 的
-Pending Drain 中，以 `DRAIN_CANCELLED` 报告仍存活的 Lease 数，`drain_pending` 在 Lease 释放后
-完成清理。`shutdown` 依次 Revoke、Stop、Drain 并关闭 Provider Scope；`Drop` 只 Revoke 并记录
-`DRAIN_SKIPPED` 诊断。必需依赖缺失会使挂载失败；本切片不排队 `PENDING` 插件，也不唤醒
-Waiter。Kernel 不拥有 Drain 定时器，超时策略由上层 Supervisor 负责。
+已实现的 Kernel 切片覆盖服务、依赖、生命周期、激活、Effect、事件与 Generation/Lease 职责。
+
+每次激活拥有共享 Provider Scope 下的私有子 Scope：`PluginContext` 把私有注册留在该子 Scope，
+只发布 Descriptor `provides` 中声明的服务；未声明的发布会以 `PROVIDE_NOT_DECLARED` 使挂载失败
+并整体回滚。`Plugin::load` 接收这一受限上下文，暂存的服务与事件订阅和 `ACTIVE` 转换在同一个
+Commit 内发布，因此发布失败既不会留下可见服务，也不会留下仍在接收事件的订阅或 Active 记录。
+
+依赖调度把当前 Activation 与 Pending Operation 分开。`PluginFactory` 为每次激活、重试、Reload
+与 Restart 创建新实例，重试不会复用已执行过 `load` 的 `Plugin`。必需服务缺失时 Operation 处于
+`PENDING`，记录报告缺失的声明与 `PendingReason`，并通过一个 Waiter 接收 Scope 树中任何注册的
+唤醒，无论该注册来自其他插件还是宿主直接调用 `Scope::register`。类型冲突、被 Scope 隔离隐藏的
+Provider、自依赖与强依赖环会立即以 `SERVICE_TYPE_MISMATCH`、`SERVICE_OUTSIDE_SCOPE`、
+`SELF_DEPENDENCY` 或 `DEPENDENCY_CYCLE` 失败。`load` 期间依赖消失会回滚暂存集合并让 Operation
+重新 `PENDING`；真正的加载错误进入 `FAILED` 且不会自动重试。Reload 与 Restart 在新 Generation
+发布前保持旧 Generation 服务，每个插件同时只能有一个 Operation。Descriptor 策略决定依赖者在必需
+Provider 被替换或消失时的行为：保留、按最新 Generation 重启一次、转为 Pending 或停用；Optional
+注入不参与上述任何动作。
+
+实时事件由名称、Payload 类型与分发模式共同确定。Notify、Transform 与 Intercept 链按订阅顺序串行
+执行，慢 Handler 形成背压而不是隐藏任务。订阅默认隔离到精确 Scope，需显式选择 Subtree；关闭
+Scope 会撤销挂载于其上的订阅。订阅在加载期暂存，与服务同一次 Commit 发布，随 EffectGroup 或句柄
+Drop 撤销，并通过 Handler Lease Drain，运行中的 Handler 未完成时不会声称已清理。事件身份、Scope、
+Owner、Generation、序号与 Trace 随 Envelope 传递，重入与嵌套深度按 Key 设上限，取消在 Handler
+之间生效且不声称能中断正在运行的 Handler。
+
+替换 Generation 时，旧句柄与 Lease 保持有效，旧 EffectGroup 按注册逆序 Drain。unload/reload 接受
+可选 Cancellation；被取消的 Drain 会把已 Revoke 的 Group 留在 Kernel 的 Pending Drain 中，以
+`DRAIN_CANCELLED` 报告仍存活的 Lease 数，`drain_pending` 在 Lease 释放后完成清理。`shutdown` 先
+取消 Pending Operation，再依次 Revoke、Stop、Drain 并关闭 Provider Scope；`Drop` 只 Revoke 并记录
+`DRAIN_SKIPPED` 诊断。
+
+Kernel 不拥有 Executor，因此 `mount` 与 `reload` 驱动调用者请求的 Operation，并顺带推进因此就绪
+的其余 Operation；宿主直接修改服务或在 Kernel 调用之外观察到 Provider 恢复时，调用
+`settle_pending` 驱动剩余 Restart。Drain 与 Shutdown 都没有 Kernel 定时器，超时策略由上层
+Supervisor 负责。
 
 子 Scope 可以表示 App 或 Instance，但这些词汇仍属于 Runtime。Scope 可见性不能替代
 Capability 授权。

@@ -28,29 +28,49 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::effect::{Effect, EffectGroup};
 use crate::error::KernelError;
+use crate::event::{
+    Emitter, EventEnvelope, EventHandlerContext, EventKey, EventRegistry, EventReport,
+    EventSubscription, InterceptHandlerFuture, NotifyHandlerFuture, SubscriptionScope,
+    TransformHandlerFuture,
+};
 use crate::id::{Generation, OwnerId, PluginId, ScopeId};
+use crate::lifecycle::ActivationToken;
 use crate::plugin::ServiceDeclaration;
 use crate::scope::Scope;
 use crate::service::{LeasedService, ServiceEntry, ServiceHandle, ServiceKey};
 
-/// The two staged registration sets of one activation.
-pub(crate) struct StagedServices {
+/// The staged registration sets of one activation.
+///
+/// Services and event subscriptions are staged for the same reason: a
+/// registration made during `Plugin::load` must be revocable before it is
+/// visible. The sets are taken together at commit time so publication is one
+/// transaction.
+pub(crate) struct StagedRegistrations {
     pub(crate) provides: Mutex<Vec<Arc<ServiceEntry>>>,
     pub(crate) private: Mutex<Vec<Arc<ServiceEntry>>>,
+    pub(crate) events: Mutex<Vec<EventSubscription>>,
 }
 
-impl StagedServices {
+impl StagedRegistrations {
     pub(crate) fn new() -> Self {
         Self {
             provides: Mutex::new(Vec::new()),
             private: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
         }
     }
 
-    pub(crate) fn take(&self) -> (Vec<Arc<ServiceEntry>>, Vec<Arc<ServiceEntry>>) {
+    pub(crate) fn take(
+        &self,
+    ) -> (
+        Vec<Arc<ServiceEntry>>,
+        Vec<Arc<ServiceEntry>>,
+        Vec<EventSubscription>,
+    ) {
         (
             std::mem::take(&mut *lock(&self.provides)),
             std::mem::take(&mut *lock(&self.private)),
+            std::mem::take(&mut *lock(&self.events)),
         )
     }
 }
@@ -92,9 +112,11 @@ pub struct PluginContext {
     scope: Scope,
     provider: Scope,
     effects: EffectGroup,
-    staged: Arc<StagedServices>,
+    staged: Arc<StagedRegistrations>,
     declared: Vec<ServiceDeclaration>,
     provides: Vec<ServiceDeclaration>,
+    token: Arc<ActivationToken>,
+    events: Arc<EventRegistry>,
 }
 
 impl PluginContext {
@@ -109,9 +131,11 @@ impl PluginContext {
         scope: Scope,
         provider: Scope,
         effects: EffectGroup,
-        staged: Arc<StagedServices>,
+        staged: Arc<StagedRegistrations>,
         declared: Vec<ServiceDeclaration>,
         provides: Vec<ServiceDeclaration>,
+        token: Arc<ActivationToken>,
+        events: Arc<EventRegistry>,
     ) -> Self {
         Self {
             plugin,
@@ -123,6 +147,8 @@ impl PluginContext {
             staged,
             declared,
             provides,
+            token,
+            events,
         }
     }
 
@@ -171,8 +197,9 @@ impl PluginContext {
     /// [`KernelErrorCode::UndeclaredService`](crate::KernelErrorCode::UndeclaredService)
     /// even if the service exists in the scope. A declared service that is not
     /// currently registered fails with
-    /// [`KernelErrorCode::ServiceNotFound`](crate::KernelErrorCode::ServiceNotFound);
-    /// this slice does not wait for it to appear.
+    /// [`KernelErrorCode::ServiceNotFound`](crate::KernelErrorCode::ServiceNotFound).
+    /// Only required injections gate activation; the context itself never
+    /// waits, because it only exists while the activation is loading.
     ///
     /// Resolution checks the activation's private scope first, then the shared
     /// provider scope. The returned lease must be kept for as long as the
@@ -226,7 +253,8 @@ impl PluginContext {
                 self.provider.id(),
             ));
         }
-        self.stage(&self.provider, &self.staged.provides, key, value)
+        let provider = self.provider.clone();
+        self.stage(&provider, &self.staged.provides, key, value)
     }
 
     /// Stages one service for the activation's private scope.
@@ -249,7 +277,254 @@ impl PluginContext {
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        self.stage(&self.scope, &self.staged.private, key, value)
+        let scope = self.scope.clone();
+        self.stage(&scope, &self.staged.private, key, value)
+    }
+
+    /// Subscribes a notify handler to `key`.
+    ///
+    /// During `Plugin::load` the subscription is staged with the rest of the
+    /// activation: it is owned by the activation's effect group, so a failed
+    /// load leaves no subscription behind, and it receives no events until the
+    /// commit publishes it. After the activation is `ACTIVE` a new
+    /// subscription is published immediately and still belongs to the same
+    /// effect group, so unloading revokes it.
+    ///
+    /// The subscription listens to the activation's private scope by default.
+    /// Use [`PluginContext::subscribe_notify_in`] for an explicit target.
+    pub fn subscribe_notify<T, F>(
+        &self,
+        key: EventKey<T>,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> NotifyHandlerFuture + Send + Sync + 'static,
+    {
+        self.subscribe_notify_in(key, SubscriptionScope::Exact(self.scope.id()), handler)
+    }
+
+    /// Subscribes a notify handler with an explicit subscription scope.
+    pub fn subscribe_notify_in<T, F>(
+        &self,
+        key: EventKey<T>,
+        target: SubscriptionScope,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> NotifyHandlerFuture + Send + Sync + 'static,
+    {
+        let scope = self.subscription_scope(target)?;
+        let published = self.token.is_published();
+        self.track_subscription(published, || {
+            self.events.subscribe_notify(
+                key,
+                &scope,
+                target,
+                Some(self.owner),
+                Some(self.generation),
+                published,
+                handler,
+            )
+        })
+    }
+
+    /// Subscribes a transform handler to `key`.
+    pub fn subscribe_transform<T, F>(
+        &self,
+        key: EventKey<T>,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> TransformHandlerFuture<T>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.subscribe_transform_in(key, SubscriptionScope::Exact(self.scope.id()), handler)
+    }
+
+    /// Subscribes a transform handler with an explicit subscription scope.
+    pub fn subscribe_transform_in<T, F>(
+        &self,
+        key: EventKey<T>,
+        target: SubscriptionScope,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> TransformHandlerFuture<T>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let scope = self.subscription_scope(target)?;
+        let published = self.token.is_published();
+        self.track_subscription(published, || {
+            self.events.subscribe_transform(
+                key,
+                &scope,
+                target,
+                Some(self.owner),
+                Some(self.generation),
+                published,
+                handler,
+            )
+        })
+    }
+
+    /// Subscribes an intercept handler to `key`.
+    pub fn subscribe_intercept<T, F>(
+        &self,
+        key: EventKey<T>,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> InterceptHandlerFuture<T>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.subscribe_intercept_in(key, SubscriptionScope::Exact(self.scope.id()), handler)
+    }
+
+    /// Subscribes an intercept handler with an explicit subscription scope.
+    pub fn subscribe_intercept_in<T, F>(
+        &self,
+        key: EventKey<T>,
+        target: SubscriptionScope,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> InterceptHandlerFuture<T>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let scope = self.subscription_scope(target)?;
+        let published = self.token.is_published();
+        self.track_subscription(published, || {
+            self.events.subscribe_intercept(
+                key,
+                &scope,
+                target,
+                Some(self.owner),
+                Some(self.generation),
+                published,
+                handler,
+            )
+        })
+    }
+
+    /// Emits an event in the activation's private scope.
+    ///
+    /// The emitter identity is the activation owner and generation, so a
+    /// retired context cannot impersonate a live one. Emitting from a context
+    /// whose activation has been revoked fails with
+    /// [`KernelErrorCode::StaleGeneration`](crate::KernelErrorCode::StaleGeneration).
+    pub async fn emit<T: Send + Sync + 'static>(
+        &self,
+        key: EventKey<T>,
+        payload: Arc<T>,
+    ) -> Result<EventReport<T>, KernelError> {
+        self.emit_in(self.scope.clone(), key, payload).await
+    }
+
+    /// Emits an event in another live scope of the same tree.
+    ///
+    /// The target must be a live scope; a closed or foreign identity fails
+    /// without dispatching anything.
+    pub async fn emit_to<T: Send + Sync + 'static>(
+        &self,
+        target: ScopeId,
+        key: EventKey<T>,
+        payload: Arc<T>,
+    ) -> Result<EventReport<T>, KernelError> {
+        let scope = self.provider.find_scope(target)?;
+        self.emit_in(scope, key, payload).await
+    }
+
+    async fn emit_in<T: Send + Sync + 'static>(
+        &self,
+        scope: Scope,
+        key: EventKey<T>,
+        payload: Arc<T>,
+    ) -> Result<EventReport<T>, KernelError> {
+        self.ensure_live()?;
+        let emitter = Emitter::activation(scope, Arc::clone(&self.token), self.effects.clone());
+        self.events
+            .dispatch(key, emitter, payload, None, None)
+            .await
+    }
+
+    fn subscription_scope(&self, target: SubscriptionScope) -> Result<Scope, KernelError> {
+        let scope = match target.anchor() {
+            id if id == self.scope.id() => self.scope.clone(),
+            id => self.provider.find_scope(id)?,
+        };
+        Ok(scope)
+    }
+
+    fn track_subscription<F>(
+        &self,
+        published: bool,
+        register: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        F: FnOnce() -> Result<EventSubscription, KernelError>,
+    {
+        self.ensure_not_revoked()?;
+        let subscription = register()?;
+        let registration = Arc::clone(subscription.registration());
+        let registry = Arc::clone(&self.events);
+        let wait = registration.lease_wait();
+        let revoke_registration = Arc::clone(&registration);
+        if let Err(error) = self.effects.add(Effect::with_lease(
+            "event subscription",
+            Arc::clone(registration.lease_state()),
+            move || registry.close(&revoke_registration),
+            move || {
+                Box::pin(async move {
+                    wait.await;
+                    Ok(())
+                })
+            },
+        )) {
+            subscription.close();
+            return Err(error);
+        }
+        if !published {
+            lock(&self.staged.events).push(subscription.clone());
+        }
+        Ok(subscription)
+    }
+
+    fn ensure_live(&self) -> Result<(), KernelError> {
+        if self.token.is_live() {
+            Ok(())
+        } else {
+            Err(KernelError::stale_generation(
+                self.plugin,
+                self.owner,
+                self.generation,
+            ))
+        }
+    }
+
+    fn ensure_not_revoked(&self) -> Result<(), KernelError> {
+        if self.token.is_revoked() {
+            Err(KernelError::stale_generation(
+                self.plugin,
+                self.owner,
+                self.generation,
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     fn stage<T>(
@@ -291,7 +566,15 @@ impl PluginContext {
             },
         );
         self.effects.add(effect)?;
-        lock(staged).push(entry);
+
+        if self.token.is_published() {
+            // An activation that is already ACTIVE publishes a dynamic
+            // registration immediately; staging it would make it invisible
+            // forever because no later commit revisits the set.
+            scope.publish_staged(&[Arc::clone(&entry)], &[])?;
+        } else {
+            lock(staged).push(entry);
+        }
 
         Ok(handle)
     }

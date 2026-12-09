@@ -23,11 +23,13 @@
 //! it.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::context::{PluginContext, StagedServices};
+use crate::context::{PluginContext, StagedRegistrations};
 use crate::effect::{plugin_state_for, EffectGroup, EffectGroupState};
 use crate::error::KernelError;
+use crate::event::{EventRegistry, EventSubscription};
 use crate::id::{Generation, OwnerId, PluginId};
 use crate::plugin::{Plugin, PluginDescriptor};
 use crate::scope::{Scope, ScopeVisibility};
@@ -114,21 +116,85 @@ pub(crate) struct Activation {
     pub(crate) scope: Scope,
     pub(crate) provides: Vec<Arc<ServiceEntry>>,
     pub(crate) private: Vec<Arc<ServiceEntry>>,
+    pub(crate) events: Vec<EventSubscription>,
+    pub(crate) token: Arc<ActivationToken>,
+}
+
+/// The liveness of one activation as observed from code that outlives it.
+///
+/// A plugin context, an event handler context and the kernel's record share
+/// this token. It becomes live when the activation's registrations commit and
+/// is revoked when the activation stops serving. A stale context can still
+/// read metadata it already holds, but it can no longer publish a service,
+/// subscribe to an event or emit one; those paths return
+/// [`KernelErrorCode::StaleGeneration`](crate::KernelErrorCode::StaleGeneration).
+pub(crate) struct ActivationToken {
+    plugin: PluginId,
+    owner: OwnerId,
+    generation: Generation,
+    published: AtomicBool,
+    revoked: AtomicBool,
+}
+
+impl ActivationToken {
+    fn new(plugin: PluginId, owner: OwnerId, generation: Generation) -> Self {
+        Self {
+            plugin,
+            owner,
+            generation,
+            published: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) const fn plugin(&self) -> PluginId {
+        self.plugin
+    }
+
+    pub(crate) const fn owner(&self) -> OwnerId {
+        self.owner
+    }
+
+    pub(crate) const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub(crate) fn is_published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.is_published() && !self.revoked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn publish(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
 }
 
 pub(crate) async fn activate(
     plugin: Box<dyn Plugin>,
     descriptor: &PluginDescriptor,
     provider: &Scope,
+    events: &Arc<EventRegistry>,
     generation: Generation,
 ) -> Result<Activation, KernelError> {
     let plugin_id = descriptor.id();
     let owner = OwnerId::allocate();
     let effects = EffectGroup::new(plugin_id, owner, generation);
-    let staged = Arc::new(StagedServices::new());
+    let staged = Arc::new(StagedRegistrations::new());
     let declared = descriptor.injections().collect();
     let provides = descriptor.provides().to_vec();
     let scope = provider.create_child(ScopeVisibility::Inherit)?;
+    let token = Arc::new(ActivationToken::new(plugin_id, owner, generation));
     let context = PluginContext::new(
         plugin_id,
         owner,
@@ -139,12 +205,14 @@ pub(crate) async fn activate(
         Arc::clone(&staged),
         declared,
         provides,
+        Arc::clone(&token),
+        Arc::clone(events),
     );
 
     let mut plugin = plugin;
     match plugin.load(context).await {
         Ok(()) if effects.state() == EffectGroupState::Active => {
-            let (provides, private) = staged.take();
+            let (provides, private, events) = staged.take();
             Ok(Activation {
                 plugin,
                 owner,
@@ -153,6 +221,8 @@ pub(crate) async fn activate(
                 scope,
                 provides,
                 private,
+                events,
+                token,
             })
         }
         Ok(()) => {

@@ -14,12 +14,20 @@
 //! Private registrations use the activation's private child scope and do not
 //! need a `provides` declaration.
 //!
-//! This slice does not schedule pending plugins. A missing optional injection
-//! is allowed to stay missing, and a missing required injection fails the
-//! mount with
-//! [`KernelErrorCode::DependencyUnavailable`](crate::KernelErrorCode::DependencyUnavailable).
-//! Waiting for a service to appear, waking waiters and retry scheduling belong
-//! to the dependency stage that follows this one.
+//! # Instances and dependencies
+//!
+//! A [`Plugin`] is one activation instance. It is created by a
+//! [`PluginFactory`], which is retained for the lifetime of the plugin record
+//! so every retry, reload and restart gets a fresh instance instead of
+//! loading an instance a second time. Both halves are needed because a plugin
+//! that had to wait for a dependency, or whose dependency changed while it
+//! was loading, must be loaded again from new state.
+//!
+//! A required injection that no visible provider satisfies keeps the plugin
+//! `PENDING`; it is not an immediate failure unless the declaration itself is
+//! impossible, for example a self-dependency, a strong cycle, a type clash or
+//! a provider that exists outside the plugin's scope. Those cases are
+//! rejected with a stable error code before any plugin instance is created.
 
 use std::any::TypeId;
 use std::fmt;
@@ -63,6 +71,76 @@ impl fmt::Display for PluginVersion {
     }
 }
 
+/// What a dependent plugin does when a required provider is replaced by a
+/// compatible new generation.
+///
+/// A replacement is compatible when the service keeps its name and Rust type,
+/// so no dependent loses its resolution. The policy belongs to the dependent's
+/// descriptor, not to the provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProviderReplacePolicy {
+    /// Keep the dependent running. Its existing handles and leases continue to
+    /// use the replaced generation, while new resolutions observe the new one.
+    ///
+    /// This is the default because a compatible replacement does not create an
+    /// unavailable window.
+    #[default]
+    Keep,
+    /// Restart the dependent against the new provider generation.
+    ///
+    /// Several replacements that arrive before the restart runs collapse into
+    /// one restart that targets the newest state.
+    Restart,
+}
+
+impl ProviderReplacePolicy {
+    /// Returns the stable lowercase spelling used in diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+impl fmt::Display for ProviderReplacePolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// What a dependent plugin does when a required provider disappears.
+///
+/// Absence is not a compatible replacement: no resolution can succeed, so the
+/// dependent either waits for a new generation or stops until a host intervenes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProviderUnavailablePolicy {
+    /// Revoke the dependent's public registrations and subscriptions, drain its
+    /// activation and wait for the dependency to return. A later provider
+    /// activation restarts the dependent with a new instance.
+    #[default]
+    Pending,
+    /// Revoke, drain and mark the dependent `FAILED`. It does not recover
+    /// automatically; a host must unload and mount it again.
+    Deactivate,
+}
+
+impl ProviderUnavailablePolicy {
+    /// Returns the stable lowercase spelling used in diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Deactivate => "deactivate",
+        }
+    }
+}
+
+impl fmt::Display for ProviderUnavailablePolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// A service name and Rust type declared by a plugin descriptor.
 ///
 /// Declarations are type-erased at the descriptor boundary because one
@@ -70,7 +148,7 @@ impl fmt::Display for PluginVersion {
 /// [`PluginContext`](crate::PluginContext) still resolves with a typed
 /// [`ServiceKey`](crate::ServiceKey); this declaration is the kernel-side
 /// description used for dependency checks and diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ServiceDeclaration {
     name: &'static str,
     type_id: TypeId,
@@ -84,6 +162,14 @@ impl ServiceDeclaration {
             name: key.name(),
             type_id: TypeId::of::<T>(),
             type_name: key.type_name(),
+        }
+    }
+
+    pub(crate) const fn new(name: &'static str, type_id: TypeId, type_name: &'static str) -> Self {
+        Self {
+            name,
+            type_id,
+            type_name,
         }
     }
 
@@ -122,6 +208,8 @@ pub struct PluginDescriptor {
     provides: Vec<ServiceDeclaration>,
     requires: Vec<ServiceDeclaration>,
     optional_requires: Vec<ServiceDeclaration>,
+    on_provider_replace: ProviderReplacePolicy,
+    on_provider_unavailable: ProviderUnavailablePolicy,
 }
 
 impl PluginDescriptor {
@@ -133,6 +221,8 @@ impl PluginDescriptor {
             provides: Vec::new(),
             requires: Vec::new(),
             optional_requires: Vec::new(),
+            on_provider_replace: ProviderReplacePolicy::default(),
+            on_provider_unavailable: ProviderUnavailablePolicy::default(),
         }
     }
 
@@ -150,14 +240,28 @@ impl PluginDescriptor {
 
     /// Declares that the plugin can optionally resolve `key`.
     ///
-    /// A missing optional service does not prevent activation. If it appears
-    /// later, this slice does not wake or reload the plugin; that scheduling
-    /// belongs to the dependency stage.
+    /// A missing optional service neither prevents activation nor takes part
+    /// in the activation gate. An optional declaration also forms no strong
+    /// dependency edge, so it cannot create a cycle, and a change to the
+    /// optional provider never restarts or deactivates this plugin.
     pub fn optional_require<T: ?Sized + Send + Sync + 'static>(
         mut self,
         key: ServiceKey<T>,
     ) -> Self {
         self.optional_requires.push(ServiceDeclaration::of(key));
+        self
+    }
+
+    /// Selects what happens when a required provider is replaced by a new
+    /// generation with the same name and type.
+    pub fn on_provider_replace(mut self, policy: ProviderReplacePolicy) -> Self {
+        self.on_provider_replace = policy;
+        self
+    }
+
+    /// Selects what happens when a required provider disappears.
+    pub fn on_provider_unavailable(mut self, policy: ProviderUnavailablePolicy) -> Self {
+        self.on_provider_unavailable = policy;
         self
     }
 
@@ -186,6 +290,16 @@ impl PluginDescriptor {
         &self.optional_requires
     }
 
+    /// Returns the policy applied when a required provider is replaced.
+    pub const fn provider_replace_policy(&self) -> ProviderReplacePolicy {
+        self.on_provider_replace
+    }
+
+    /// Returns the policy applied when a required provider disappears.
+    pub const fn provider_unavailable_policy(&self) -> ProviderUnavailablePolicy {
+        self.on_provider_unavailable
+    }
+
     /// Returns every required or optional injection.
     ///
     /// A [`PluginContext`](crate::PluginContext) uses this set to reject
@@ -200,10 +314,9 @@ impl PluginDescriptor {
 
 /// One loadable plugin instance.
 ///
-/// The trait is object safe: [`Kernel::mount`](crate::Kernel::mount) and
-/// [`Kernel::reload`](crate::Kernel::reload) accept `Box<dyn Plugin>`. Each
-/// activation receives a fresh instance and a fresh generation; the kernel
-/// never reuses a `&mut self` across generations.
+/// The trait is object safe: [`PluginFactory::create`] returns
+/// `Box<dyn Plugin>`. Each activation receives a fresh instance and a fresh
+/// generation; the kernel never reuses a `&mut self` across generations.
 ///
 /// # Loading
 ///
@@ -246,5 +359,70 @@ pub trait Plugin: Send + Sync {
     /// the plugin's services. It does not replace effect cleanup.
     fn stop<'a>(&'a mut self) -> PluginFuture<'a> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// The constructor of plugin instances for one stable plugin identity.
+///
+/// A factory is required because a plugin instance is not reusable: the
+/// kernel may have to activate the same plugin more than once, for example
+/// after a dependency appeared, after the dependency vanished during load,
+/// after a reload, or after a provider change triggered a restart. Each of
+/// those paths calls [`PluginFactory::create`] again and loads the new
+/// instance from scratch.
+///
+/// The descriptor returned by [`PluginFactory::descriptor`] must be stable for
+/// the lifetime of the factory. The kernel validates it before creating any
+/// instance, so a rejected declaration never runs plugin code.
+pub trait PluginFactory: Send + Sync {
+    /// Returns the stable declaration of the plugin this factory creates.
+    fn descriptor(&self) -> &PluginDescriptor;
+
+    /// Creates a fresh, not yet loaded plugin instance.
+    ///
+    /// A failure fails the current operation without calling
+    /// [`Plugin::load`] and without leaving any registration behind.
+    fn create(&self) -> Result<Box<dyn Plugin>, KernelError>;
+}
+
+/// A [`PluginFactory`] backed by a descriptor and a constructor closure.
+///
+/// Hosts and tests use this when the plugin type itself carries no factory
+/// state. The closure is called once per activation, so it must return a new
+/// instance each time it succeeds.
+pub struct PluginFactoryFn {
+    descriptor: PluginDescriptor,
+    create: Box<dyn Fn() -> Result<Box<dyn Plugin>, KernelError> + Send + Sync>,
+}
+
+impl PluginFactoryFn {
+    /// Creates a factory from a descriptor and a plugin constructor.
+    pub fn new<F>(descriptor: PluginDescriptor, create: F) -> Self
+    where
+        F: Fn() -> Result<Box<dyn Plugin>, KernelError> + Send + Sync + 'static,
+    {
+        Self {
+            descriptor,
+            create: Box::new(create),
+        }
+    }
+}
+
+impl PluginFactory for PluginFactoryFn {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn create(&self) -> Result<Box<dyn Plugin>, KernelError> {
+        (self.create)()
+    }
+}
+
+impl fmt::Debug for PluginFactoryFn {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PluginFactoryFn")
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
     }
 }

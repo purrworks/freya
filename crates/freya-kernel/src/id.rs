@@ -19,6 +19,9 @@ static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The stable identity of one plugin in a kernel.
 ///
@@ -147,5 +150,85 @@ impl Generation {
 impl fmt::Display for Generation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "generation:{}", self.0)
+    }
+}
+
+/// The identity of one mount, reload or restart operation.
+///
+/// A [`PluginId`] can have at most one operation in flight. Every mount,
+/// reload and restart attempt allocates a fresh operation identity, and every
+/// step that can publish, cancel or drain an activation checks it. The
+/// identity is stable across the load retries of one operation, while the
+/// [`Generation`] that the operation will publish moves forward, so a late
+/// completion of an abandoned attempt is rejected twice over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperationId(u64);
+
+impl OperationId {
+    pub(crate) fn allocate() -> Self {
+        Self(NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Returns the process-wide numeric form of this operation.
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for OperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "operation:{}", self.0)
+    }
+}
+
+/// The identity of one dispatched event.
+///
+/// The identity is allocated by the kernel when an emitter starts a dispatch
+/// and is preserved across the whole handler chain, including a payload
+/// replacement by a transform handler. A child event emitted from a handler
+/// gets its own identity and records this one as its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventId(u64);
+
+impl EventId {
+    pub(crate) fn allocate() -> Self {
+        Self(NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Returns the process-wide numeric form of this event identity.
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for EventId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "event:{}", self.0)
+    }
+}
+
+/// The identity of one event subscription.
+///
+/// Subscriptions are ordered by identity within one event key, so the order
+/// of a dispatch is the order in which handlers were registered. An
+/// [`EventSubscription`](crate::EventSubscription) reports the identity it
+/// owns so a host can correlate diagnostics with the registration it made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubscriptionId(u64);
+
+impl SubscriptionId {
+    pub(crate) fn allocate() -> Self {
+        Self(NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Returns the process-wide numeric form of this subscription identity.
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for SubscriptionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "subscription:{}", self.0)
     }
 }

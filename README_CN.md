@@ -40,8 +40,9 @@ Rust，并使用 Prettier 格式化文档和 Web 源码。运行 `make fmt-check
 
 早期实现阶段。四个 Rust crate 和验证门禁已经存在。Kernel 现在提供类型化、带作用域的
 服务注册表、服务 Lease、可逆 Effect、事务化插件激活（每次激活拥有私有子 Scope，只发布
-Descriptor 声明的服务）、可取消的 unload/reload Drain、协同 Shutdown，以及最小的
-`mount` / `unload` / `reload` Supervisor。Pending 依赖调度、实时事件、Drop 之外的诊断、
+Descriptor 声明的服务）、带 Pending Operation 与 Provider 变化策略的依赖调度、带暂存订阅与
+Handler Lease Drain 的带作用域实时事件、可取消的 unload/reload Drain、协同 Shutdown，以及
+带 `cancel_pending` 与 `settle_pending` 的 `mount` / `unload` / `reload` Supervisor。
 Runtime、Lua Host 和桌面 API 仍在构建中。目标架构见
 [docs/architecture.md](docs/architecture.md)。
 

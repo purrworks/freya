@@ -1,52 +1,53 @@
-//! The minimal kernel supervisor.
+//! The kernel supervisor: dependency scheduling, transactional activation and
+//! the live-event registry.
 //!
-//! The supervisor owns the shared provider scope and one record per plugin. It
-//! serializes state-changing commits with a short mutex, but never holds that
-//! mutex across [`Plugin::load`](crate::Plugin::load), the stop hook or effect
-//! drain. Load futures run outside the commit lock and publish their staged
-//! registrations through one atomic commit.
+//! The supervisor owns the shared provider scope, the event registry and one
+//! record per plugin. It serializes state-changing commits with a short mutex,
+//! but never holds that mutex across [`Plugin::load`](crate::Plugin::load), the
+//! stop hook, event handlers or effect drain. Load futures run outside the
+//! commit lock and publish their staged registrations through one atomic
+//! commit.
 //!
 //! # Scope layout
 //!
-//! Every activation owns a private child scope of the kernel's shared
-//! provider scope. Services registered through
+//! Every activation owns a private child scope of the kernel's shared provider
+//! scope. Services registered through
 //! [`PluginContext::register_private`](crate::PluginContext::register_private)
 //! stay in that child scope, so two plugins may use the same private name
 //! without conflict and sibling isolation keeps them apart. Services declared
 //! in [`PluginDescriptor::provides`](crate::PluginDescriptor::provides) and
 //! registered through [`PluginContext::register`](crate::PluginContext::register)
-//! are published to the shared provider scope. A plugin still gets its own
-//! activation owner, generation, staged registries and effect group, which are
-//! the transactional and revocation units.
+//! are published to the shared provider scope. Event subscriptions made during
+//! load are staged and published by the same commit.
 //!
-//! Publication is owner-precise: unload removes only that activation's
-//! provider registrations and closes only its private scope. Reload retires
-//! the old owner's registrations while the new generation is published, and a
-//! failure before publication leaves the old generation untouched.
+//! # Dependency scheduling
 //!
-//! # Dependencies
+//! A mount validates the plugin's declarations before creating an instance: a
+//! self-dependency, a strong cycle, a type clash and a provider hidden by scope
+//! isolation fail immediately, while a required service that is simply absent
+//! leaves the operation `PENDING`. A pending operation registers one watch on
+//! the scope tree, so a registration through a plugin and a direct
+//! [`Scope::register`] both wake it without polling. A record has at most one
+//! operation, and an operation publishes only while its identity, generation
+//! and record are still the current ones.
 //!
-//! A mount checks every required injection against the shared provider scope
-//! before loading and again before publication. A missing required service
-//! fails the mount with
-//! [`KernelErrorCode::DependencyUnavailable`](crate::KernelErrorCode::DependencyUnavailable).
-//! Optional injections may be absent. This slice does not schedule PENDING
-//! plugins, wait for services to appear or wake dependents after a provider
-//! change; those behaviours belong to the dependency stage that follows.
+//! A reload or restart keeps the previous generation active while the new one
+//! waits, so dependents never observe a gap. A provider change is reconciled
+//! from the dependent's descriptor policy: a compatible replacement either
+//! keeps it or restarts it, and a missing provider either pends it or
+//! deactivates it. Optional injections take part in none of that.
 //!
-//! # Reload and cancellation
+//! The kernel has no executor. [`Kernel::mount`] and [`Kernel::reload`] drive
+//! the operation the caller asked for, and every call settles the operations
+//! that became ready as a consequence. A host that changes services directly,
+//! or that observes provider recovery outside a kernel call, calls
+//! [`Kernel::settle_pending`] to drive the remaining background restarts.
 //!
-//! A reload loads a new plugin instance and generation while the old
-//! generation remains active. Publication atomically retires the old
-//! activation's registrations and inserts the new staged set. Existing handles
-//! and leases keep the old values; the reload then revokes and drains the old
-//! effect group, so the old generation is released only after its leases are
-//! gone. If the new load or publication fails, the old generation stays
-//! active.
+//! # Reload, cancellation and shutdown
 //!
 //! [`Kernel::reload_with_cancellation`] and
 //! [`Kernel::unload_with_cancellation`] accept an optional
-//! [`Cancellation`](crate::Cancellation). Cancelling while the old effect
+//! [`Cancellation`](crate::Cancellation). Cancelling while the replaced effect
 //! group still waits for leases returns
 //! [`KernelErrorCode::DrainCancelled`](crate::KernelErrorCode::DrainCancelled)
 //! with the still-active lease count, keeps the new generation active (or the
@@ -54,12 +55,10 @@
 //! pending drains. [`Kernel::drain_pending`] finishes them once the leases are
 //! released.
 //!
-//! # Shutdown
-//!
-//! [`Kernel::shutdown`] is the coordinated path: revoke, stop, drain, close
-//! the provider scope and report every plugin's drain result. It is
-//! idempotent. `Drop` is only a synchronous safety net; it revokes remaining
-//! groups and records a
+//! [`Kernel::shutdown`] cancels every pending operation, wakes every waiter,
+//! then revokes, stops, drains and closes the provider scope. It is idempotent.
+//! `Drop` is only a synchronous safety net; it revokes remaining groups and
+//! records a
 //! [`KernelErrorCode::DrainSkipped`](crate::KernelErrorCode::DrainSkipped)
 //! diagnostic per group, exposed through [`Kernel::diagnostics`].
 //!
@@ -76,46 +75,76 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::cancel::Cancellation;
+use crate::dependency::{
+    validate_strong_graph, OperationKind, PendingDependency, PendingOperation, PendingReason,
+};
 use crate::effect::{DrainOutcome, DrainReport, EffectGroup};
 use crate::error::KernelError;
-use crate::id::{Generation, OwnerId, PluginId};
-use crate::lifecycle::{self, Activation, PluginState};
-use crate::plugin::{Plugin, PluginDescriptor, PluginVersion};
-use crate::scope::Scope;
+use crate::event::{
+    Emitter, EventDiagnostics, EventEnvelope, EventHandlerContext, EventKey, EventRegistry,
+    EventReport, EventSubscription, InterceptHandlerFuture, NotifyHandlerFuture, SubscriptionScope,
+    TransformHandlerFuture,
+};
+use crate::id::{Generation, OperationId, OwnerId, PluginId, ScopeId};
+use crate::lifecycle::{self, Activation, ActivationToken, PluginState};
+use crate::plugin::{
+    Plugin, PluginDescriptor, PluginFactory, PluginVersion, ProviderReplacePolicy,
+    ProviderUnavailablePolicy, ServiceDeclaration,
+};
+use crate::scope::{Scope, WatchShared};
 use crate::service::{LeasedService, ServiceHandle, ServiceKey};
+
+/// The number of reconciliation rounds one settle pass may run.
+///
+/// A pass moves forward only by completing an operation or revoking an
+/// activation, and the strong dependency graph is acyclic, so a correct pass
+/// terminates well before this bound. The bound exists so a graph bug cannot
+/// turn a settle pass into an endless loop: the pass stops and leaves the
+/// remaining operations pending, where diagnostics report them.
+const MAX_SETTLE_ROUNDS: usize = 64;
 
 /// The kernel supervisor.
 ///
-/// Cloning a kernel shares the same provider scope, plugin records, pending
-/// drains and diagnostics. All state-changing operations commit serially
-/// through the same supervisor state; a clone is a handle, not a second
-/// kernel.
+/// Cloning a kernel shares the same provider scope, plugin records, event
+/// registry, pending drains and diagnostics. All state-changing operations
+/// commit serially through the same supervisor state; a clone is a handle, not
+/// a second kernel.
 ///
 /// # Drop
 ///
-/// Dropping the last kernel handle revokes every remaining effect group
-/// synchronously, closes every plugin scope and the provider scope so no
-/// service stays silently visible, and records a `DRAIN_SKIPPED` diagnostic
-/// per revoked group. `Drop` cannot await, so stop hooks and asynchronous
-/// drain are not run on this path. Hosts that need those phases call
-/// [`Kernel::shutdown`] before dropping the kernel.
+/// Dropping the last kernel handle cancels pending operations, revokes every
+/// remaining effect group synchronously, closes every plugin scope and the
+/// provider scope so no service stays silently visible, and records a
+/// `DRAIN_SKIPPED` diagnostic per revoked group. `Drop` cannot await, so stop
+/// hooks and asynchronous drain are not run on this path. Hosts that need
+/// those phases call [`Kernel::shutdown`] before dropping the kernel.
 pub struct Kernel {
     inner: Arc<KernelInner>,
 }
 
 impl Kernel {
-    /// Creates a kernel with an empty root provider scope.
+    /// Creates a kernel with an empty root provider scope and event registry.
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(KernelInner {
-                scope: Scope::new_root(),
-                commit: Mutex::new(()),
-                plugins: Mutex::new(BTreeMap::new()),
-                pending_drains: Mutex::new(Vec::new()),
-                diagnostics: Arc::new(KernelDiagnosticsInner::new()),
-                shutdown_complete: AtomicBool::new(false),
-            }),
-        }
+        let scope = Scope::new_root();
+        let inner = Arc::new(KernelInner {
+            scope: scope.clone(),
+            events: Arc::new(EventRegistry::new()),
+            commit: Mutex::new(()),
+            plugins: Mutex::new(BTreeMap::new()),
+            resolved_declarations: Mutex::new(BTreeSet::new()),
+            pending_drains: Mutex::new(Vec::new()),
+            diagnostics: Arc::new(KernelDiagnosticsInner::new()),
+            shutdown_complete: AtomicBool::new(false),
+        });
+
+        let weak = Arc::downgrade(&inner);
+        scope.add_close_hook(move |_closed| {
+            if let Some(inner) = weak.upgrade() {
+                inner.cancel_all_operations();
+            }
+        });
+
+        Self { inner }
     }
 
     /// Returns the kernel provider scope.
@@ -145,11 +174,40 @@ impl Kernel {
     /// Returns the number of revoked effect groups still waiting for their
     /// leases to drain.
     ///
-    /// A group enters this list when a cancellable reload or unload is
-    /// cancelled during drain. [`Kernel::drain_pending`] removes entries once
-    /// their cleanups complete.
+    /// A group enters this list when a cancellable reload, unload or
+    /// dependency cascade is cancelled during drain. [`Kernel::drain_pending`]
+    /// removes entries once their cleanups complete.
     pub fn pending_drain_count(&self) -> usize {
         lock(&self.inner.pending_drains).len()
+    }
+
+    /// Returns every operation that has not published yet.
+    ///
+    /// The snapshot is read-only and never runs plugin code. It reports the
+    /// operation kind, generation, state, the missing required declarations
+    /// with their [`PendingReason`] and the scope revision the snapshot was
+    /// taken at.
+    pub fn pending_operations(&self) -> Vec<PendingOperation> {
+        let plugins = lock(&self.inner.plugins);
+        let revision = self.inner.scope.index().revision();
+        plugins
+            .values()
+            .filter_map(|record| {
+                let operation = record.operation.as_ref()?;
+                let missing = self
+                    .missing_required(&plugins, &operation.descriptor, operation.excluded_owner)
+                    .unwrap_or_else(|_| operation.missing.clone());
+                Some(PendingOperation::new(
+                    record.descriptor.id(),
+                    operation.id,
+                    operation.kind,
+                    operation.generation,
+                    operation.state,
+                    missing,
+                    revision,
+                ))
+            })
+            .collect()
     }
 
     /// Resolves a published service snapshot.
@@ -172,7 +230,7 @@ impl Kernel {
     pub fn plugin_state(&self, plugin: PluginId) -> Option<PluginState> {
         lock(&self.inner.plugins)
             .get(&plugin)
-            .map(|record| record.state)
+            .map(PluginRecord::record_state)
     }
 
     /// Returns a value snapshot of the current plugin activation.
@@ -182,91 +240,198 @@ impl Kernel {
             .map(PluginRecord::handle)
     }
 
+    /// Returns a snapshot of the event registry counters.
+    pub fn event_diagnostics(&self) -> EventDiagnostics {
+        self.inner.events.diagnostics()
+    }
+
+    /// Subscribes a notify handler at `target` scope.
+    ///
+    /// A host subscription has no owning activation; it is closed by
+    /// [`EventSubscription::close`], by dropping the handle or by closing the
+    /// scope it is anchored at.
+    pub fn subscribe_notify<T, F>(
+        &self,
+        key: EventKey<T>,
+        target: SubscriptionScope,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> NotifyHandlerFuture + Send + Sync + 'static,
+    {
+        let scope = self.event_scope(target)?;
+        self.inner
+            .events
+            .subscribe_notify(key, &scope, target, None, None, true, handler)
+    }
+
+    /// Subscribes a transform handler at `target` scope.
+    pub fn subscribe_transform<T, F>(
+        &self,
+        key: EventKey<T>,
+        target: SubscriptionScope,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> TransformHandlerFuture<T>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let scope = self.event_scope(target)?;
+        self.inner
+            .events
+            .subscribe_transform(key, &scope, target, None, None, true, handler)
+    }
+
+    /// Subscribes an intercept handler at `target` scope.
+    pub fn subscribe_intercept<T, F>(
+        &self,
+        key: EventKey<T>,
+        target: SubscriptionScope,
+        handler: F,
+    ) -> Result<EventSubscription, KernelError>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(EventEnvelope<T>, EventHandlerContext) -> InterceptHandlerFuture<T>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let scope = self.event_scope(target)?;
+        self.inner
+            .events
+            .subscribe_intercept(key, &scope, target, None, None, true, handler)
+    }
+
+    /// Emits a host event in `target` scope.
+    pub async fn emit<T: Send + Sync + 'static>(
+        &self,
+        key: EventKey<T>,
+        target: ScopeId,
+        payload: Arc<T>,
+    ) -> Result<EventReport<T>, KernelError> {
+        self.emit_with_cancellation(key, target, payload, None)
+            .await
+    }
+
+    /// Emits a host event with an optional dispatch cancellation.
+    ///
+    /// Cancellation is observed between handlers. A handler that is already
+    /// running is not interrupted; it cooperates through the
+    /// [`EventHandlerContext`] it received.
+    pub async fn emit_with_cancellation<T: Send + Sync + 'static>(
+        &self,
+        key: EventKey<T>,
+        target: ScopeId,
+        payload: Arc<T>,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<EventReport<T>, KernelError> {
+        let scope = self.inner.scope.find_scope(target)?;
+        self.inner
+            .events
+            .dispatch(
+                key,
+                Emitter::host(scope),
+                payload,
+                None,
+                cancellation.cloned(),
+            )
+            .await
+    }
+
+    fn event_scope(&self, target: SubscriptionScope) -> Result<Scope, KernelError> {
+        self.inner.scope.find_scope(target.anchor())
+    }
+
     /// Mounts one plugin asynchronously.
     ///
-    /// The duplicate check and the `PENDING -> LOADING` transition commit
-    /// before the load future starts. Required dependencies are checked before
-    /// load and again before publication. The load runs outside the commit
-    /// lock against a fresh private child scope; its registrations remain
-    /// staged until the whole set can be published atomically.
+    /// The descriptor is validated and the operation record committed before
+    /// any plugin instance exists. A missing required service leaves the
+    /// operation pending: the returned future reports [`std::task::Poll::Pending`]
+    /// until the service appears, the operation is cancelled or the scope
+    /// closes. A declaration that can never be satisfied, such as a
+    /// self-dependency, a strong cycle, a type clash or a provider outside the
+    /// plugin's scope, fails immediately with the corresponding stable code.
     ///
-    /// Publication validates the state transition before mutating either
-    /// scope, publishes the private set first and the declared provides
-    /// second, and retracts anything it already published if a later step
-    /// fails. The record becomes `ACTIVE` in the same commit, so a failed
-    /// publication leaves the record `FAILED` and no service behind.
+    /// Each load attempt calls [`PluginFactory::create`], so a retry after a
+    /// dependency vanished during load never reuses the loaded instance. A load
+    /// failure rolls the staged registrations back and leaves the record
+    /// `FAILED`; it is not retried automatically.
     ///
     /// A duplicate [`PluginId`] fails with
     /// [`KernelErrorCode::DuplicatePlugin`](crate::KernelErrorCode::DuplicatePlugin).
-    /// A missing required dependency fails with
-    /// [`KernelErrorCode::DependencyUnavailable`](crate::KernelErrorCode::DependencyUnavailable)
-    /// and leaves the record `FAILED`. A load or publication failure rolls the
-    /// staged effects back, leaves no public service behind and returns
-    /// [`KernelErrorCode::PluginLoadFailed`](crate::KernelErrorCode::PluginLoadFailed)
-    /// with the original source error.
-    pub async fn mount(&self, plugin: Box<dyn Plugin>) -> Result<PluginHandle, KernelError> {
-        let descriptor = plugin.descriptor().clone();
-        let plugin_id = descriptor.id();
-        let generation = Generation::allocate();
+    /// A cancelled pending mount fails with
+    /// [`KernelErrorCode::OperationCancelled`](crate::KernelErrorCode::OperationCancelled)
+    /// and removes the record.
+    pub async fn mount(
+        &self,
+        factory: Arc<dyn PluginFactory>,
+    ) -> Result<PluginHandle, KernelError> {
+        let plugin_id = factory.descriptor().id();
+        let operation = self.begin_operation(factory, OperationKind::Mount)?;
+        let _result = self
+            .drive_operation(plugin_id, operation, DriveMode::Wait)
+            .await?;
+        let _settled = self.settle_pending().await;
+        match self.plugin_handle(plugin_id) {
+            Some(handle) => Ok(handle),
+            None => Err(KernelError::internal_state(
+                "a completed mount left no plugin record",
+            )),
+        }
+    }
 
-        {
+    /// Cancels the pending operation of `plugin` without touching a published
+    /// activation.
+    ///
+    /// A waiting [`Kernel::mount`] or [`Kernel::reload`] future is woken and
+    /// returns
+    /// [`KernelErrorCode::OperationCancelled`](crate::KernelErrorCode::OperationCancelled).
+    /// Cancelling a pending mount removes its record because the plugin never
+    /// became active; cancelling a pending reload or restart leaves the
+    /// current generation serving. Returns whether an operation was cancelled.
+    pub fn cancel_pending(&self, plugin: PluginId) -> bool {
+        let (watch, remove_record) = {
             let _commit = lock(&self.inner.commit);
             let mut plugins = lock(&self.inner.plugins);
-            if plugins.contains_key(&plugin_id) {
-                return Err(KernelError::duplicate_plugin(plugin_id));
-            }
-
-            let mut state = PluginState::Pending;
-            state.transition_to(PluginState::Loading, plugin_id)?;
-            plugins.insert(
-                plugin_id,
-                PluginRecord {
-                    descriptor: descriptor.clone(),
-                    state,
-                    generation,
-                    owner: None,
-                    scope: None,
-                    plugin: None,
-                    effects: None,
-                },
-            );
-        }
-
-        if let Err(error) = self.ensure_dependencies(&descriptor, None) {
-            self.fail_loading(plugin_id, generation);
-            return Err(error);
-        }
-
-        let activation =
-            match lifecycle::activate(plugin, &descriptor, &self.inner.scope, generation).await {
-                Ok(activation) => activation,
-                Err(error) => {
-                    self.fail_loading(plugin_id, generation);
-                    return Err(error);
+            match plugins.get_mut(&plugin) {
+                Some(record) => {
+                    let operation = match record.operation.take() {
+                        Some(operation) => operation,
+                        None => return false,
+                    };
+                    (operation.watch, record.current.is_none())
                 }
-            };
-
-        match self.commit_mount(&descriptor, activation) {
-            Ok(handle) => Ok(handle),
-            Err((error, effects)) => {
-                let error = wrap_publication_error(plugin_id, generation, error);
-                Err(lifecycle::rollback(&effects, error).await)
+                None => return false,
             }
+        };
+        if remove_record {
+            let _commit = lock(&self.inner.commit);
+            let mut plugins = lock(&self.inner.plugins);
+            let _removed = plugins.remove(&plugin);
         }
+        // Wakers run outside every kernel lock: a waker may schedule an
+        // executor that re-enters the kernel.
+        if let Some(watch) = watch {
+            watch.cancel();
+        }
+        true
     }
 
     /// Unloads one plugin asynchronously.
     ///
-    /// Unload revokes the plugin's registrations synchronously, closes its
-    /// private scope, calls the optional stop hook, drains every effect and
-    /// then removes the record.
-    /// A cleanup failure is reported in the returned [`UnloadOutcome`]; it
-    /// does not prevent the record from being removed.
+    /// Unload cancels a pending operation, revokes the plugin's registrations
+    /// synchronously, closes its private scope, calls the optional stop hook,
+    /// drains every effect and then removes the record. A pending operation
+    /// without a current activation is cancelled and removed without running a
+    /// stop hook. A cleanup failure is reported in the returned
+    /// [`UnloadOutcome`]; it does not prevent the record from being removed.
     ///
     /// Unloading an absent or already disposed plugin is idempotent and
-    /// returns `Ok(None)`. Unloading a plugin while it is still `PENDING` or
-    /// `LOADING` is an invalid transition and returns
-    /// [`KernelErrorCode::InvalidStateTransition`](crate::KernelErrorCode::InvalidStateTransition).
+    /// returns `Ok(None)`.
     pub async fn unload(&self, plugin: PluginId) -> Result<Option<UnloadOutcome>, KernelError> {
         self.unload_with_cancellation(plugin, None).await
     }
@@ -286,7 +451,19 @@ impl Kernel {
         plugin: PluginId,
         cancellation: Option<&Cancellation>,
     ) -> Result<Option<UnloadOutcome>, KernelError> {
-        let taken = {
+        enum UnloadPlan {
+            Nothing,
+            CancelledPending {
+                generation: Generation,
+                watch: Option<Arc<WatchShared>>,
+            },
+            Draining {
+                activation: CurrentActivation,
+                watch: Option<Arc<WatchShared>>,
+            },
+        }
+
+        let plan = {
             let _commit = lock(&self.inner.commit);
             let mut plugins = lock(&self.inner.plugins);
             let record = match plugins.get_mut(&plugin) {
@@ -294,119 +471,89 @@ impl Kernel {
                 None => return Ok(None),
             };
 
-            match record.state {
-                PluginState::Pending | PluginState::Loading => {
-                    return Err(KernelError::invalid_state_transition(
-                        plugin,
-                        record.state,
-                        PluginState::Unloading,
-                    ));
+            let watch = record
+                .operation
+                .take()
+                .and_then(|operation| operation.watch);
+            if record.current.is_none() {
+                let generation = record.generation;
+                let _removed = plugins.remove(&plugin);
+                UnloadPlan::CancelledPending { generation, watch }
+            } else if record.state == PluginState::Unloading {
+                UnloadPlan::Nothing
+            } else {
+                let mut state = record.state;
+                state.transition_to(PluginState::Unloading, plugin)?;
+                record.state = state;
+                match record.current.take() {
+                    Some(activation) => UnloadPlan::Draining { activation, watch },
+                    None => {
+                        return Err(KernelError::internal_state(
+                            "an unloading plugin record lost its activation",
+                        ));
+                    }
                 }
-                PluginState::Unloading | PluginState::Disposed => return Ok(None),
-                PluginState::Active | PluginState::Failed => {}
-            }
-
-            let mut state = record.state;
-            state.transition_to(PluginState::Unloading, plugin)?;
-            record.state = state;
-            (
-                record.generation,
-                record.owner,
-                record.effects.take(),
-                record.scope.take(),
-                record.plugin.take(),
-            )
-        };
-
-        let (generation, owner, effects, activation_scope, plugin_instance) = taken;
-        if let Some(effects) = &effects {
-            effects.revoke();
-        }
-        if let Some(scope) = activation_scope {
-            scope.close();
-        }
-
-        let mut plugin_instance = plugin_instance;
-        let mut stop_failures = Vec::new();
-        if let Some(instance) = plugin_instance.as_mut() {
-            if let Err(error) = instance.stop().await {
-                stop_failures.push(error);
-            }
-        }
-
-        let effects = match effects {
-            Some(effects) => effects,
-            None => {
-                self.finish_unload(plugin);
-                return Ok(Some(UnloadOutcome {
-                    plugin,
-                    generation,
-                    report: None,
-                }));
             }
         };
 
-        match drain_effects(&effects, cancellation).await {
-            DrainOutcome::Completed(mut report) => {
-                for failure in stop_failures {
-                    report.push_failure(failure);
+        match plan {
+            UnloadPlan::Nothing => Ok(None),
+            UnloadPlan::CancelledPending { generation, watch } => {
+                if let Some(watch) = watch {
+                    watch.cancel();
                 }
-                self.finish_unload(plugin);
+                let _settled = self.settle_pending().await;
                 Ok(Some(UnloadOutcome {
                     plugin,
                     generation,
-                    report: Some(report),
+                    report: None,
                 }))
             }
-            DrainOutcome::Cancelled { active_leases } => {
-                let owner = match owner {
-                    Some(owner) => owner,
-                    None => {
-                        self.record_pending_drain(PendingDrain {
-                            plugin,
-                            generation,
-                            effects,
-                            failures: stop_failures,
-                        });
-                        return Err(KernelError::internal_state(
-                            "an unloaded activation with effects had no owner",
-                        ));
+            UnloadPlan::Draining { activation, watch } => {
+                if let Some(watch) = watch {
+                    watch.cancel();
+                }
+                let outcome = match self
+                    .drain_activation(plugin, activation, cancellation, Vec::new())
+                    .await
+                {
+                    Ok(report) => UnloadOutcome {
+                        plugin,
+                        generation: report.generation(),
+                        report: Some(report),
+                    },
+                    Err(error) => {
+                        let _settled = self.settle_pending().await;
+                        return Err(error);
                     }
                 };
-                self.record_pending_drain(PendingDrain {
-                    plugin,
-                    generation,
-                    effects,
-                    failures: stop_failures,
-                });
-                Err(KernelError::drain_cancelled(
-                    plugin,
-                    owner,
-                    generation,
-                    active_leases,
-                ))
+                self.finish_unload(plugin);
+                let _settled = self.settle_pending().await;
+                Ok(Some(outcome))
             }
         }
     }
 
     /// Reloads one plugin asynchronously from a fresh instance.
     ///
-    /// The new generation is loaded while the old generation remains active.
-    /// Publication atomically retires the old activation's registrations and
-    /// inserts the new staged set, so there is no window in which both
-    /// generations are visible. The call then revokes, closes the old private
-    /// scope and drains the old effect group; it does not complete until every
-    /// old lease has been released. New resolutions observe the new generation
-    /// as soon as publication commits, before the old drain completes.
+    /// The new generation is prepared while the old generation remains active.
+    /// A missing required service leaves the reload pending and the old
+    /// generation keeps serving; cancelling the reload only removes the
+    /// operation. Publication atomically retires the old activation's
+    /// registrations and inserts the new staged set, so there is no window in
+    /// which both generations are visible.
     ///
     /// Existing handles and leases remain valid; they keep the old value and
-    /// old generation. A load or publication failure leaves the old
-    /// generation active and returns
+    /// old generation. A load or publication failure leaves the old generation
+    /// active and returns
     /// [`KernelErrorCode::PluginLoadFailed`](crate::KernelErrorCode::PluginLoadFailed).
-    /// Reloading a plugin that is not active returns
-    /// [`KernelErrorCode::InvalidStateTransition`](crate::KernelErrorCode::InvalidStateTransition).
-    pub async fn reload(&self, plugin: Box<dyn Plugin>) -> Result<ReloadOutcome, KernelError> {
-        self.reload_with_cancellation(plugin, None).await
+    /// A second reload while one is pending fails with
+    /// [`KernelErrorCode::ReloadAlreadyPending`](crate::KernelErrorCode::ReloadAlreadyPending).
+    pub async fn reload(
+        &self,
+        factory: Arc<dyn PluginFactory>,
+    ) -> Result<ReloadOutcome, KernelError> {
+        self.reload_with_cancellation(factory, None).await
     }
 
     /// Reloads one plugin with an optional cancellation signal.
@@ -420,111 +567,107 @@ impl Kernel {
     /// by [`Kernel::drain_pending`].
     pub async fn reload_with_cancellation(
         &self,
-        plugin: Box<dyn Plugin>,
+        factory: Arc<dyn PluginFactory>,
         cancellation: Option<&Cancellation>,
     ) -> Result<ReloadOutcome, KernelError> {
-        let descriptor = plugin.descriptor().clone();
-        let plugin_id = descriptor.id();
-        let (old_generation, old_owner) = {
-            let _commit = lock(&self.inner.commit);
-            let plugins = lock(&self.inner.plugins);
-            match plugins.get(&plugin_id) {
-                Some(record) if record.state == PluginState::Active => match record.owner {
-                    Some(owner) => (record.generation, owner),
-                    None => {
-                        return Err(KernelError::internal_state(
-                            "an active plugin record has no activation owner",
-                        ));
-                    }
-                },
-                Some(record) => {
-                    return Err(KernelError::invalid_state_transition(
-                        plugin_id,
-                        record.state,
-                        PluginState::Loading,
-                    ));
-                }
-                None => {
-                    return Err(KernelError::invalid_state_transition(
-                        plugin_id,
-                        PluginState::Disposed,
-                        PluginState::Loading,
-                    ));
-                }
+        let plugin_id = factory.descriptor().id();
+        let operation = self.begin_operation(factory, OperationKind::Reload)?;
+        let result = self
+            .drive_operation(plugin_id, operation, DriveMode::Wait)
+            .await?;
+        let (handle, previous_activation) = match result {
+            OperationResult::Replaced { handle, previous } => (handle, previous),
+            OperationResult::Activated(_) | OperationResult::Pending => {
+                return Err(KernelError::internal_state(
+                    "a reload did not report the generation it replaced",
+                ));
             }
         };
-
-        self.ensure_dependencies(&descriptor, Some(old_owner))?;
-
-        let generation = Generation::allocate();
-        let activation =
-            lifecycle::activate(plugin, &descriptor, &self.inner.scope, generation).await?;
-
-        let committed = self.commit_reload(
-            plugin_id,
-            old_generation,
-            old_owner,
-            &descriptor,
-            activation,
-        );
-        let (handle, old_effects, old_scope, old_plugin) = match committed {
-            Ok(committed) => committed,
-            Err((error, effects)) => {
-                let error = wrap_publication_error(plugin_id, generation, error);
-                return Err(lifecycle::rollback(&effects, error).await);
-            }
-        };
-
-        old_effects.revoke();
-        if let Some(scope) = old_scope {
-            scope.close();
-        }
-
-        let mut old_plugin = old_plugin;
-        let mut stop_failures = Vec::new();
-        if let Some(instance) = old_plugin.as_mut() {
-            if let Err(error) = instance.stop().await {
-                stop_failures.push(error);
-            }
-        }
-
-        match drain_effects(&old_effects, cancellation).await {
-            DrainOutcome::Completed(mut previous_drain) => {
-                for failure in stop_failures {
-                    previous_drain.push_failure(failure);
-                }
-                Ok(ReloadOutcome {
-                    handle,
-                    previous_generation: old_generation,
-                    previous_drain,
-                })
-            }
-            DrainOutcome::Cancelled { active_leases } => {
-                self.record_pending_drain(PendingDrain {
-                    plugin: plugin_id,
-                    generation: old_generation,
-                    effects: old_effects,
-                    failures: stop_failures,
-                });
-                Err(KernelError::drain_cancelled(
-                    plugin_id,
-                    old_owner,
-                    old_generation,
-                    active_leases,
-                ))
-            }
-        }
+        let previous_generation = previous_activation.generation;
+        let previous_drain = self
+            .drain_activation(plugin_id, previous_activation, cancellation, Vec::new())
+            .await?;
+        let _settled = self.settle_pending().await;
+        Ok(ReloadOutcome {
+            handle,
+            previous_generation,
+            previous_drain,
+        })
     }
 
-    /// Finishes every effect group that a cancelled reload or unload left
-    /// revoked.
+    /// Drives every operation that became ready.
+    ///
+    /// The pass first reconciles the active plugins against the current
+    /// services: a required provider that disappeared pends or deactivates its
+    /// dependents according to their descriptor, and a compatible replacement
+    /// restarts them only when they asked for it. It then drives every pending
+    /// operation that has no caller, creating the dependent generation with
+    /// [`PluginFactory::create`]. Operations that are still missing a required
+    /// service stay pending and are reported in the result.
+    ///
+    /// The kernel has no executor, so a host that registers a service directly
+    /// through [`Scope::register`] calls this to let waiting dependents finish.
+    /// A caller-driven [`Kernel::mount`] or [`Kernel::reload`] already settles
+    /// on its own.
+    pub async fn settle_pending(&self) -> SettlementReport {
+        let mut report = SettlementReport::default();
+        for _ in 0..MAX_SETTLE_ROUNDS {
+            let revoked = self.reconcile().await;
+            let candidates = {
+                let plugins = lock(&self.inner.plugins);
+                plugins
+                    .iter()
+                    .filter_map(|(plugin, record)| {
+                        let operation = record.operation.as_ref()?;
+                        let drivable = !operation.driving
+                            && !operation.waiting
+                            && operation.state == PluginState::Pending;
+                        drivable.then_some((*plugin, operation.id))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut progressed = revoked;
+            for (plugin, operation) in candidates {
+                match self
+                    .drive_operation(plugin, operation, DriveMode::Once)
+                    .await
+                {
+                    Ok(OperationResult::Activated(handle)) => {
+                        report.activated.push(handle);
+                        progressed = true;
+                    }
+                    Ok(OperationResult::Replaced { handle, previous }) => {
+                        let _drained = self
+                            .drain_activation(plugin, previous, None, Vec::new())
+                            .await;
+                        report.activated.push(handle);
+                        progressed = true;
+                    }
+                    Ok(OperationResult::Pending) => {}
+                    Err(error) if error.code() == crate::KernelErrorCode::OperationCancelled => {}
+                    Err(error) => {
+                        report.failed.push((plugin, error));
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        report.pending = self.pending_operations();
+        report
+    }
+
+    /// Finishes every effect group that a cancelled reload, unload or
+    /// dependency cascade left revoked.
     ///
     /// Each pending group is drained with no cancellation token, so the future
     /// completes once every outstanding lease is released and every cleanup
     /// has run. Reports are returned in entry order. A record that was left
     /// `UNLOADING` by a cancelled unload transitions to `DISPOSED` and is
-    /// removed when its group finishes; a reload leaves the active record
-    /// untouched because it belongs to a different generation.
+    /// removed when its group finishes; a reload or cascade leaves the active
+    /// record untouched because it belongs to a different generation.
     ///
     /// A second call returns an empty vector when nothing is pending. The
     /// kernel does not add a timeout: a lease that is never released keeps the
@@ -549,16 +692,16 @@ impl Kernel {
 
     /// Shuts the kernel down and returns one report per activation.
     ///
-    /// The sequence is: revoke every remaining effect group, close every
-    /// plugin's private scope, run every stop hook, drain every group and
-    /// every pending drain, close the provider scope and mark the kernel
-    /// complete. The call is idempotent; a second call returns an empty
-    /// vector and does not error.
+    /// The sequence is: cancel every pending operation and wake its waiter,
+    /// revoke every remaining effect group, close every plugin's private scope,
+    /// run every stop hook, drain every group and every pending drain, close
+    /// the provider scope and mark the kernel complete. The call is idempotent;
+    /// a second call returns an empty vector and does not error.
     ///
     /// A plugin that failed before it created effects has no drain report and
-    /// reports `None`. A shutdown does not impose a drain deadline; a host
-    /// that needs one should unload with a [`Cancellation`] first and then
-    /// call [`Kernel::drain_pending`] or this method.
+    /// reports `None`. A shutdown does not impose a drain deadline; a host that
+    /// needs one should unload with a [`Cancellation`] first and then call
+    /// [`Kernel::drain_pending`] or this method.
     pub async fn shutdown(&self) -> Vec<PluginShutdownReport> {
         if self.inner.shutdown_complete.load(Ordering::Acquire) {
             return Vec::new();
@@ -566,6 +709,7 @@ impl Kernel {
 
         let (records, pending_drains) = {
             let _commit = lock(&self.inner.commit);
+            self.inner.cancel_all_operations();
             let mut plugins = lock(&self.inner.plugins);
             let mut pending = lock(&self.inner.pending_drains);
             (std::mem::take(&mut *plugins), std::mem::take(&mut *pending))
@@ -578,19 +722,30 @@ impl Kernel {
 
         let mut activations = Vec::with_capacity(records.len());
         for (plugin, mut record) in records {
-            let effects = record.effects.take();
-            if let Some(effects) = &effects {
-                effects.revoke();
-            }
-            if let Some(scope) = record.scope.take() {
-                scope.close();
+            let generation = record.generation;
+            let activation = record.current.take();
+            let (owner, effects, plugin_instance) = match activation {
+                Some(activation) => {
+                    activation.token.revoke();
+                    activation.effects.revoke();
+                    activation.scope.close();
+                    (
+                        Some(activation.owner),
+                        Some(activation.effects),
+                        Some(activation.plugin),
+                    )
+                }
+                None => (None, None, None),
+            };
+            if effects.is_none() && plugin_instance.is_none() {
+                continue;
             }
             activations.push(ShutdownActivation {
                 plugin,
-                owner: record.owner,
-                generation: record.generation,
+                owner,
+                generation,
                 effects,
-                plugin_instance: record.plugin,
+                plugin_instance,
                 stop_failures: Vec::new(),
             });
         }
@@ -650,198 +805,426 @@ impl Kernel {
         reports
     }
 
-    fn commit_mount(
+    /// Validates a descriptor and registers the operation record.
+    fn begin_operation(
         &self,
-        descriptor: &PluginDescriptor,
-        activation: Activation,
-    ) -> Result<PluginHandle, CommitFailure> {
-        let Activation {
-            plugin,
-            owner,
-            generation,
-            effects,
-            scope,
-            provides,
-            private,
-        } = activation;
+        factory: Arc<dyn PluginFactory>,
+        kind: OperationKind,
+    ) -> Result<OperationId, KernelError> {
+        let descriptor = factory.descriptor().clone();
         let plugin_id = descriptor.id();
-        let effect_handle = effects.clone();
+        let operation = OperationId::allocate();
+        let generation = Generation::allocate();
+
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
 
-        let record = match plugins.get_mut(&plugin_id) {
-            Some(record)
-                if record.state == PluginState::Loading && record.generation == generation =>
-            {
-                record
+        if self.inner.shutdown_complete.load(Ordering::Acquire) {
+            return Err(KernelError::scope_closed(self.inner.scope.id()));
+        }
+
+        let known = known_descriptors(&plugins);
+        if let Err(error) = validate_strong_graph(&descriptor, &known) {
+            if kind == OperationKind::Mount && !plugins.contains_key(&plugin_id) {
+                plugins.insert(
+                    plugin_id,
+                    PluginRecord {
+                        factory,
+                        descriptor,
+                        generation,
+                        current: None,
+                        operation: None,
+                        state: PluginState::Failed,
+                    },
+                );
             }
-            Some(_) => {
-                scope.close();
-                return Err((
-                    KernelError::invalid_state_transition(
+            return Err(error);
+        }
+
+        match plugins.get_mut(&plugin_id) {
+            Some(record) => {
+                if kind == OperationKind::Mount {
+                    return Err(KernelError::duplicate_plugin(plugin_id));
+                }
+                if record.current.is_none() {
+                    return Err(KernelError::invalid_state_transition(
                         plugin_id,
-                        PluginState::Loading,
+                        record.record_state(),
                         PluginState::Active,
-                    ),
-                    effect_handle,
+                    ));
+                }
+                if let Some(pending) = record.operation.as_ref() {
+                    return Err(KernelError::reload_already_pending(plugin_id, pending.id));
+                }
+                record.factory = Arc::clone(&factory);
+                record.operation = Some(OperationSlot::new(
+                    operation,
+                    kind,
+                    generation,
+                    descriptor,
+                    record.current.as_ref().map(|current| current.owner),
                 ));
+                Ok(operation)
             }
             None => {
-                scope.close();
-                return Err((
-                    KernelError::invalid_state_transition(
+                if kind != OperationKind::Mount {
+                    return Err(KernelError::invalid_state_transition(
                         plugin_id,
                         PluginState::Disposed,
-                        PluginState::Active,
-                    ),
-                    effect_handle,
-                ));
+                        PluginState::Loading,
+                    ));
+                }
+                plugins.insert(
+                    plugin_id,
+                    PluginRecord {
+                        factory,
+                        descriptor: descriptor.clone(),
+                        generation,
+                        current: None,
+                        operation: Some(OperationSlot::new(
+                            operation, kind, generation, descriptor, None,
+                        )),
+                        state: PluginState::Pending,
+                    },
+                );
+                Ok(operation)
             }
-        };
-
-        if !record.state.can_transition_to(PluginState::Active) {
-            scope.close();
-            return Err((
-                KernelError::invalid_state_transition(plugin_id, record.state, PluginState::Active),
-                effect_handle,
-            ));
         }
-
-        if let Err(error) = self.ensure_dependencies(descriptor, None) {
-            let _failed = record.state.transition_to(PluginState::Failed, plugin_id);
-            scope.close();
-            return Err((error, effect_handle));
-        }
-
-        if let Err(error) = scope.publish_staged(&private, &[]) {
-            let _failed = record.state.transition_to(PluginState::Failed, plugin_id);
-            scope.close();
-            return Err((error, effect_handle));
-        }
-
-        if let Err(error) = self.inner.scope.publish_staged(&provides, &[]) {
-            scope.close();
-            let _failed = record.state.transition_to(PluginState::Failed, plugin_id);
-            return Err((error, effect_handle));
-        }
-
-        if let Err(error) = record.state.transition_to(PluginState::Active, plugin_id) {
-            self.inner.scope.retract_published(&provides);
-            scope.close();
-            let _failed = record.state.transition_to(PluginState::Failed, plugin_id);
-            return Err((error, effect_handle));
-        }
-
-        record.owner = Some(owner);
-        record.scope = Some(scope);
-        record.effects = Some(effects);
-        record.plugin = Some(plugin);
-        Ok(record.handle())
     }
 
-    fn commit_reload(
+    /// Drives one operation to activation, to a terminal failure or, in
+    /// [`DriveMode::Once`], back to pending without waiting.
+    async fn drive_operation(
         &self,
-        plugin_id: PluginId,
-        old_generation: Generation,
-        old_owner: OwnerId,
-        descriptor: &PluginDescriptor,
+        plugin: PluginId,
+        operation: OperationId,
+        mode: DriveMode,
+    ) -> Result<OperationResult, KernelError> {
+        loop {
+            let (descriptor, excluded, factory) = {
+                let _commit = lock(&self.inner.commit);
+                let mut plugins = lock(&self.inner.plugins);
+                let record = match plugins.get_mut(&plugin) {
+                    Some(record) => record,
+                    None => return Err(KernelError::operation_cancelled(plugin, operation)),
+                };
+                let slot = match record.operation.as_mut() {
+                    Some(slot) if slot.id == operation => slot,
+                    _ => return Err(KernelError::operation_cancelled(plugin, operation)),
+                };
+                if slot.cancelled {
+                    return Err(KernelError::operation_cancelled(plugin, operation));
+                }
+                if slot.driving || slot.waiting {
+                    return Err(KernelError::reload_already_pending(plugin, operation));
+                }
+                slot.driving = true;
+                (
+                    slot.descriptor.clone(),
+                    slot.excluded_owner,
+                    Arc::clone(&record.factory),
+                )
+            };
+
+            let watch = self.inner.scope.index().watch(required_names(&descriptor));
+            let missing = match self.dependency_status(&descriptor, excluded) {
+                Ok(missing) => missing,
+                Err(error) => {
+                    self.fail_operation(plugin, operation, &error);
+                    return Err(error);
+                }
+            };
+
+            if !missing.is_empty() {
+                if mode == DriveMode::Once {
+                    self.release_operation(plugin, operation, missing);
+                    return Ok(OperationResult::Pending);
+                }
+                {
+                    let _commit = lock(&self.inner.commit);
+                    let mut plugins = lock(&self.inner.plugins);
+                    let record = match plugins.get_mut(&plugin) {
+                        Some(record) => record,
+                        None => return Err(KernelError::operation_cancelled(plugin, operation)),
+                    };
+                    let slot = match record.operation.as_mut() {
+                        Some(slot) if slot.id == operation => slot,
+                        _ => return Err(KernelError::operation_cancelled(plugin, operation)),
+                    };
+                    if slot.cancelled {
+                        return Err(KernelError::operation_cancelled(plugin, operation));
+                    }
+                    slot.driving = false;
+                    slot.waiting = true;
+                    slot.missing = missing;
+                    slot.watch = Some(watch.shared());
+                }
+                watch.await;
+                {
+                    let _commit = lock(&self.inner.commit);
+                    let mut plugins = lock(&self.inner.plugins);
+                    if let Some(record) = plugins.get_mut(&plugin) {
+                        if let Some(slot) = record.operation.as_mut() {
+                            if slot.id == operation {
+                                slot.waiting = false;
+                                slot.watch = None;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            drop(watch);
+
+            let generation = Generation::allocate();
+            {
+                let _commit = lock(&self.inner.commit);
+                let mut plugins = lock(&self.inner.plugins);
+                let record = match plugins.get_mut(&plugin) {
+                    Some(record) => record,
+                    None => return Err(KernelError::operation_cancelled(plugin, operation)),
+                };
+                let slot = match record.operation.as_mut() {
+                    Some(slot) if slot.id == operation => slot,
+                    _ => return Err(KernelError::operation_cancelled(plugin, operation)),
+                };
+                if slot.cancelled {
+                    return Err(KernelError::operation_cancelled(plugin, operation));
+                }
+                slot.generation = generation;
+                slot.state = PluginState::Loading;
+                slot.missing.clear();
+            }
+
+            let instance = match factory.create() {
+                Ok(instance) => instance,
+                Err(error) => {
+                    self.fail_operation(plugin, operation, &error);
+                    return Err(error);
+                }
+            };
+
+            let activation = match lifecycle::activate(
+                instance,
+                &descriptor,
+                &self.inner.scope,
+                &self.inner.events,
+                generation,
+            )
+            .await
+            {
+                Ok(activation) => activation,
+                Err(error) => {
+                    self.fail_operation(plugin, operation, &error);
+                    return Err(error);
+                }
+            };
+
+            match self.commit_operation(plugin, operation, generation, activation) {
+                Ok(result) => return Ok(result),
+                Err(CommitFailure::Retry(activation)) => {
+                    self.rollback_activation(*activation).await;
+                    continue;
+                }
+                Err(CommitFailure::Failed(error, activation)) => {
+                    let error = wrap_publication_error(plugin, generation, error);
+                    let rolled_back = self.rollback_failure(*activation, error).await;
+                    self.fail_operation(plugin, operation, &rolled_back);
+                    return Err(rolled_back);
+                }
+            }
+        }
+    }
+
+    /// Publishes one prepared activation if the operation is still current.
+    fn commit_operation(
+        &self,
+        plugin: PluginId,
+        operation: OperationId,
+        generation: Generation,
         activation: Activation,
-    ) -> Result<ReloadCommit, CommitFailure> {
+    ) -> Result<OperationResult, CommitFailure> {
+        let _commit = lock(&self.inner.commit);
+        let mut plugins = lock(&self.inner.plugins);
+
+        let (descriptor, excluded, version) = {
+            let record = match plugins.get_mut(&plugin) {
+                Some(record) => record,
+                None => {
+                    return Err(CommitFailure::Failed(
+                        KernelError::operation_cancelled(plugin, operation),
+                        Box::new(activation),
+                    ));
+                }
+            };
+            let slot = match record.operation.as_mut() {
+                Some(slot) if slot.id == operation && slot.generation == generation => slot,
+                _ => {
+                    return Err(CommitFailure::Failed(
+                        KernelError::operation_cancelled(plugin, operation),
+                        Box::new(activation),
+                    ));
+                }
+            };
+            if slot.cancelled {
+                return Err(CommitFailure::Failed(
+                    KernelError::operation_cancelled(plugin, operation),
+                    Box::new(activation),
+                ));
+            }
+            slot.driving = false;
+            let version = slot.descriptor.version();
+            (slot.descriptor.clone(), slot.excluded_owner, version)
+        };
+
+        let missing = match self.dependency_status_locked(&plugins, &descriptor, excluded) {
+            Ok(missing) => missing,
+            Err(error) => return Err(CommitFailure::Failed(error, Box::new(activation))),
+        };
+        if !missing.is_empty() {
+            if let Some(record) = plugins.get_mut(&plugin) {
+                if let Some(slot) = record.operation.as_mut() {
+                    if slot.id == operation && slot.generation == generation {
+                        slot.state = PluginState::Pending;
+                        slot.missing = missing;
+                    }
+                }
+            }
+            return Err(CommitFailure::Retry(Box::new(activation)));
+        }
+
+        let known = known_descriptors(&plugins);
+        if let Err(error) = validate_strong_graph(&descriptor, &known) {
+            return Err(CommitFailure::Failed(error, Box::new(activation)));
+        }
+
+        let retire = match excluded {
+            Some(owner) => vec![owner],
+            None => Vec::new(),
+        };
+
+        if let Err(error) = activation.scope.publish_staged(&activation.private, &[]) {
+            return Err(CommitFailure::Failed(error, Box::new(activation)));
+        }
+        if let Err(error) = self
+            .inner
+            .scope
+            .publish_staged(&activation.provides, &retire)
+        {
+            activation.scope.retract_published(&activation.private);
+            return Err(CommitFailure::Failed(error, Box::new(activation)));
+        }
+        for subscription in &activation.events {
+            subscription.publish();
+        }
+        activation.token.publish();
+
+        let providers = self.provider_generations(&descriptor);
         let Activation {
-            plugin,
+            plugin: instance,
             owner,
-            generation,
+            generation: published_generation,
             effects,
             scope,
             provides,
             private,
+            events,
+            token,
         } = activation;
-        let effect_handle = effects.clone();
-        let _commit = lock(&self.inner.commit);
-        let mut plugins = lock(&self.inner.plugins);
 
-        let record = match plugins.get_mut(&plugin_id) {
-            Some(record)
-                if record.state == PluginState::Active
-                    && record.generation == old_generation
-                    && record.owner == Some(old_owner) =>
-            {
-                record
-            }
-            Some(record) => {
-                scope.close();
-                return Err((
-                    KernelError::invalid_state_transition(
-                        plugin_id,
-                        record.state,
-                        PluginState::Active,
-                    ),
-                    effect_handle,
-                ));
-            }
-            None => {
-                scope.close();
-                return Err((
-                    KernelError::invalid_state_transition(
-                        plugin_id,
-                        PluginState::Disposed,
-                        PluginState::Active,
-                    ),
-                    effect_handle,
-                ));
-            }
+        let previous = {
+            let record = match plugins.get_mut(&plugin) {
+                Some(record) => record,
+                None => {
+                    self.inner.scope.retract_published(&provides);
+                    return Err(CommitFailure::Failed(
+                        KernelError::operation_cancelled(plugin, operation),
+                        Box::new(Activation {
+                            plugin: instance,
+                            owner,
+                            generation: published_generation,
+                            effects,
+                            scope,
+                            provides,
+                            private,
+                            events,
+                            token,
+                        }),
+                    ));
+                }
+            };
+            let previous = record.current.replace(CurrentActivation {
+                plugin: instance,
+                owner,
+                generation: published_generation,
+                scope,
+                effects,
+                token,
+                events,
+                providers,
+            });
+            record.descriptor = descriptor;
+            record.generation = published_generation;
+            record.state = PluginState::Active;
+            record.operation = None;
+            previous
         };
 
-        if let Err(error) = self.ensure_dependencies(descriptor, Some(old_owner)) {
-            scope.close();
-            return Err((error, effect_handle));
-        }
-
-        let old_effects = match record.effects.take() {
-            Some(effects) => effects,
-            None => {
-                scope.close();
-                return Err((
-                    KernelError::internal_state("an active plugin record had no effect group"),
-                    effect_handle,
-                ));
-            }
+        let handle = PluginHandle {
+            plugin,
+            version,
+            generation: published_generation,
+            state: PluginState::Active,
         };
-        let old_scope = record.scope.take();
-        let old_plugin = record.plugin.take();
-
-        if let Err(error) = scope.publish_staged(&private, &[old_owner]) {
-            record.effects = Some(old_effects);
-            record.scope = old_scope;
-            record.plugin = old_plugin;
-            scope.close();
-            return Err((error, effect_handle));
+        match previous {
+            Some(previous) => {
+                previous.token.revoke();
+                Ok(OperationResult::Replaced { handle, previous })
+            }
+            None => Ok(OperationResult::Activated(handle)),
         }
-
-        if let Err(error) = self.inner.scope.publish_staged(&provides, &[old_owner]) {
-            record.effects = Some(old_effects);
-            record.scope = old_scope;
-            record.plugin = old_plugin;
-            scope.close();
-            return Err((error, effect_handle));
-        }
-
-        record.descriptor = descriptor.clone();
-        record.generation = generation;
-        record.owner = Some(owner);
-        record.scope = Some(scope);
-        record.state = PluginState::Active;
-        record.effects = Some(effects);
-        record.plugin = Some(plugin);
-        Ok((record.handle(), old_effects, old_scope, old_plugin))
     }
 
-    fn ensure_dependencies(
+    fn provider_generations(
+        &self,
+        descriptor: &PluginDescriptor,
+    ) -> BTreeMap<ServiceDeclaration, Generation> {
+        let mut providers = BTreeMap::new();
+        for declaration in descriptor.requires() {
+            if let Ok(entry) = self.inner.scope.resolve_declaration(
+                declaration.name(),
+                declaration.type_id(),
+                declaration.type_name(),
+                None,
+            ) {
+                let _previous = providers.insert(*declaration, entry.generation);
+            }
+        }
+        providers
+    }
+
+    fn dependency_status(
         &self,
         descriptor: &PluginDescriptor,
         excluded_owner: Option<OwnerId>,
-    ) -> Result<(), KernelError> {
-        for declaration in descriptor.requires() {
+    ) -> Result<Vec<PendingDependency>, KernelError> {
+        let plugins = lock(&self.inner.plugins);
+        self.dependency_status_locked(&plugins, descriptor, excluded_owner)
+    }
+
+    /// Returns the required declarations that are not available.
+    ///
+    /// This is a pure read of the provider scope and the record descriptors;
+    /// it does not record which declarations were ever satisfiable.
+    fn missing_required(
+        &self,
+        plugins: &BTreeMap<PluginId, PluginRecord>,
+        descriptor: &PluginDescriptor,
+        excluded_owner: Option<OwnerId>,
+    ) -> Result<Vec<PendingDependency>, KernelError> {
+        let mut missing = Vec::new();
+        for declaration in unique_requires(descriptor) {
             match self.inner.scope.resolve_declaration(
                 declaration.name(),
                 declaration.type_id(),
@@ -849,41 +1232,304 @@ impl Kernel {
                 excluded_owner,
             ) {
                 Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.code(),
-                        crate::KernelErrorCode::ServiceNotFound
-                            | crate::KernelErrorCode::ServiceOutsideScope
-                    ) =>
-                {
-                    return Err(KernelError::dependency_unavailable(
-                        descriptor.id(),
-                        declaration.name(),
-                        self.inner.scope.id(),
-                    ));
-                }
-                Err(error) => return Err(error),
+                Err(error) => match error.code() {
+                    crate::KernelErrorCode::ServiceNotFound => {
+                        missing.push(PendingDependency::new(
+                            declaration,
+                            self.pending_reason(plugins, declaration),
+                        ))
+                    }
+                    _ => return Err(error),
+                },
             }
         }
-
-        for declaration in descriptor.optional_requires() {
-            let _optional = self.inner.scope.resolve_declaration(
-                declaration.name(),
-                declaration.type_id(),
-                declaration.type_name(),
-                excluded_owner,
-            );
-        }
-
-        Ok(())
+        Ok(missing)
     }
 
-    fn fail_loading(&self, plugin: PluginId, generation: Generation) {
+    fn dependency_status_locked(
+        &self,
+        plugins: &BTreeMap<PluginId, PluginRecord>,
+        descriptor: &PluginDescriptor,
+        excluded_owner: Option<OwnerId>,
+    ) -> Result<Vec<PendingDependency>, KernelError> {
+        let missing = self.missing_required(plugins, descriptor, excluded_owner)?;
+        let mut resolved = lock(&self.inner.resolved_declarations);
+        for declaration in unique_requires(descriptor) {
+            if !missing
+                .iter()
+                .any(|dependency| dependency.service() == declaration)
+            {
+                let _inserted = resolved.insert(declaration);
+            }
+        }
+        Ok(missing)
+    }
+
+    fn pending_reason(
+        &self,
+        plugins: &BTreeMap<PluginId, PluginRecord>,
+        declaration: ServiceDeclaration,
+    ) -> PendingReason {
+        if lock(&self.inner.resolved_declarations).contains(&declaration) {
+            return PendingReason::ProviderRevoked;
+        }
+        let declared = plugins.values().any(|record| {
+            let descriptor = record
+                .operation
+                .as_ref()
+                .map(|operation| &operation.descriptor)
+                .unwrap_or(&record.descriptor);
+            descriptor.provides().contains(&declaration)
+        });
+        if declared {
+            PendingReason::ProviderNotActive
+        } else {
+            PendingReason::ProviderNotMounted
+        }
+    }
+
+    fn release_operation(
+        &self,
+        plugin: PluginId,
+        operation: OperationId,
+        missing: Vec<PendingDependency>,
+    ) {
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
         if let Some(record) = plugins.get_mut(&plugin) {
-            if record.generation == generation && record.state == PluginState::Loading {
-                let _failed = record.state.transition_to(PluginState::Failed, plugin);
+            if let Some(slot) = record.operation.as_mut() {
+                if slot.id == operation {
+                    slot.driving = false;
+                    slot.state = PluginState::Pending;
+                    slot.missing = missing;
+                }
+            }
+        }
+    }
+
+    fn fail_operation(&self, plugin: PluginId, operation: OperationId, error: &KernelError) {
+        let _commit = lock(&self.inner.commit);
+        let mut plugins = lock(&self.inner.plugins);
+        let record = match plugins.get_mut(&plugin) {
+            Some(record) => record,
+            None => return,
+        };
+        let matches = record
+            .operation
+            .as_ref()
+            .map(|slot| slot.id == operation)
+            .unwrap_or(false);
+        if !matches {
+            return;
+        }
+        record.operation = None;
+        if record.current.is_some() {
+            record.state = PluginState::Active;
+            return;
+        }
+        if error.code() == crate::KernelErrorCode::OperationCancelled {
+            let _removed = plugins.remove(&plugin);
+            return;
+        }
+        record.state = PluginState::Failed;
+    }
+
+    /// Revokes and drains an activation whose operation stopped before it
+    /// published. It never reported a plugin failure: the operation returns to
+    /// pending and the next attempt creates a new instance.
+    async fn rollback_activation(&self, activation: Activation) {
+        let Activation {
+            effects,
+            scope,
+            token,
+            mut plugin,
+            ..
+        } = activation;
+        token.revoke();
+        effects.revoke();
+        scope.close();
+        let _stopped = plugin.stop().await;
+        let _report = effects.drain().await;
+    }
+
+    async fn rollback_failure(&self, activation: Activation, source: KernelError) -> KernelError {
+        let Activation {
+            effects,
+            scope,
+            token,
+            mut plugin,
+            ..
+        } = activation;
+        token.revoke();
+        effects.revoke();
+        scope.close();
+        let _stopped = plugin.stop().await;
+        lifecycle::rollback(&effects, source).await
+    }
+
+    /// Reconciles active plugins against the current visible services.
+    ///
+    /// Returns whether an activation was revoked, which counts as progress for
+    /// a settle pass.
+    async fn reconcile(&self) -> bool {
+        let actions = {
+            let _commit = lock(&self.inner.commit);
+            let mut plugins = lock(&self.inner.plugins);
+            let mut actions = Vec::new();
+            let ids = plugins.keys().copied().collect::<Vec<_>>();
+            for id in ids {
+                let record = match plugins.get_mut(&id) {
+                    Some(record) => record,
+                    None => continue,
+                };
+                let current = match record.current.as_ref() {
+                    Some(current) => current,
+                    None => continue,
+                };
+                let descriptor = record.descriptor.clone();
+                let mut unavailable = false;
+                let mut replaced = false;
+                for declaration in unique_requires(&descriptor) {
+                    match self.inner.scope.resolve_declaration(
+                        declaration.name(),
+                        declaration.type_id(),
+                        declaration.type_name(),
+                        None,
+                    ) {
+                        Ok(entry) => {
+                            if current.providers.get(&declaration).copied()
+                                != Some(entry.generation)
+                            {
+                                replaced = true;
+                            }
+                        }
+                        Err(_) => {
+                            unavailable = true;
+                        }
+                    }
+                }
+                if unavailable {
+                    actions.push(CascadeAction::Revoke {
+                        plugin: id,
+                        deactivate: descriptor.provider_unavailable_policy()
+                            == ProviderUnavailablePolicy::Deactivate,
+                    });
+                } else if replaced
+                    && descriptor.provider_replace_policy() == ProviderReplacePolicy::Restart
+                {
+                    actions.push(CascadeAction::Restart { plugin: id });
+                }
+            }
+
+            let mut applied = Vec::new();
+            for action in actions {
+                let record = match plugins.get_mut(&action.plugin()) {
+                    Some(record) => record,
+                    None => continue,
+                };
+                match action {
+                    CascadeAction::Restart { plugin } => {
+                        if record.operation.is_none() {
+                            let descriptor = record.descriptor.clone();
+                            record.operation = Some(OperationSlot::new(
+                                OperationId::allocate(),
+                                OperationKind::Restart,
+                                Generation::allocate(),
+                                descriptor,
+                                record.current.as_ref().map(|current| current.owner),
+                            ));
+                            applied.push(CascadeAction::Restart { plugin });
+                        }
+                    }
+                    CascadeAction::Drain { .. } => {}
+                    CascadeAction::Revoke { plugin, deactivate } => {
+                        let activation = match record.current.take() {
+                            Some(activation) => activation,
+                            None => continue,
+                        };
+                        let descriptor = record.descriptor.clone();
+                        if deactivate {
+                            record.operation = None;
+                            record.state = PluginState::Failed;
+                        } else {
+                            record.operation = Some(OperationSlot::new(
+                                OperationId::allocate(),
+                                OperationKind::Restart,
+                                Generation::allocate(),
+                                descriptor,
+                                None,
+                            ));
+                            record.state = PluginState::Pending;
+                        }
+                        applied.push(CascadeAction::Drain { plugin, activation });
+                    }
+                }
+            }
+            applied
+        };
+
+        let mut progressed = false;
+        for action in actions {
+            if let CascadeAction::Drain { plugin, activation } = action {
+                progressed = true;
+                let _drained = self
+                    .drain_activation(plugin, activation, None, Vec::new())
+                    .await;
+            }
+        }
+        progressed
+    }
+
+    /// Revokes, stops and drains one activation, returning its drain report.
+    async fn drain_activation(
+        &self,
+        plugin: PluginId,
+        activation: CurrentActivation,
+        cancellation: Option<&Cancellation>,
+        mut failures: Vec<KernelError>,
+    ) -> Result<DrainReport, KernelError> {
+        let CurrentActivation {
+            plugin: mut instance,
+            owner,
+            generation,
+            scope,
+            effects,
+            token,
+            events,
+            ..
+        } = activation;
+
+        token.revoke();
+        for subscription in &events {
+            subscription.close();
+        }
+        effects.revoke();
+        scope.close();
+
+        if let Err(error) = instance.stop().await {
+            failures.push(error);
+        }
+
+        match drain_effects(&effects, cancellation).await {
+            DrainOutcome::Completed(mut report) => {
+                for failure in failures {
+                    report.push_failure(failure);
+                }
+                Ok(report)
+            }
+            DrainOutcome::Cancelled { active_leases } => {
+                self.record_pending_drain(PendingDrain {
+                    plugin,
+                    generation,
+                    effects,
+                    failures,
+                });
+                Err(KernelError::drain_cancelled(
+                    plugin,
+                    owner,
+                    generation,
+                    active_leases,
+                ))
             }
         }
     }
@@ -923,6 +1569,76 @@ impl Kernel {
     }
 }
 
+/// How one operation is driven.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DriveMode {
+    /// Wait for dependencies, then load. Used by a caller-driven future.
+    Wait,
+    /// Attempt one load if the dependencies are satisfied, otherwise leave the
+    /// operation pending without waiting. Used by a settle pass.
+    Once,
+}
+
+enum OperationResult {
+    Activated(PluginHandle),
+    Replaced {
+        handle: PluginHandle,
+        previous: CurrentActivation,
+    },
+    Pending,
+}
+
+/// The failure of one publication attempt.
+///
+/// The prepared activation is boxed because it is carried back to the caller
+/// for rollback; keeping it inline would make every `Result` on this path pay
+/// for the state of a whole activation.
+enum CommitFailure {
+    /// A required dependency disappeared before publication. The activation is
+    /// rolled back and the operation returns to pending.
+    Retry(Box<Activation>),
+    /// The operation cannot continue. The activation is rolled back and the
+    /// record fails.
+    Failed(KernelError, Box<Activation>),
+}
+
+impl fmt::Debug for OperationResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Activated(handle) => formatter.debug_tuple("Activated").field(handle).finish(),
+            Self::Replaced { previous, .. } => formatter
+                .debug_struct("Replaced")
+                .field("generation", &previous.generation)
+                .finish(),
+            Self::Pending => formatter.write_str("Pending"),
+        }
+    }
+}
+
+enum CascadeAction {
+    Restart {
+        plugin: PluginId,
+    },
+    Revoke {
+        plugin: PluginId,
+        deactivate: bool,
+    },
+    Drain {
+        plugin: PluginId,
+        activation: CurrentActivation,
+    },
+}
+
+impl CascadeAction {
+    fn plugin(&self) -> PluginId {
+        match self {
+            Self::Restart { plugin } | Self::Revoke { plugin, .. } | Self::Drain { plugin, .. } => {
+                *plugin
+            }
+        }
+    }
+}
+
 impl Default for Kernel {
     fn default() -> Self {
         Self::new()
@@ -949,6 +1665,31 @@ impl fmt::Debug for Kernel {
                 &self.inner.shutdown_complete.load(Ordering::Acquire),
             )
             .finish()
+    }
+}
+
+/// The result of one [`Kernel::settle_pending`] pass.
+#[derive(Debug, Default)]
+pub struct SettlementReport {
+    activated: Vec<PluginHandle>,
+    failed: Vec<(PluginId, KernelError)>,
+    pending: Vec<PendingOperation>,
+}
+
+impl SettlementReport {
+    /// Returns the handles activated by this pass, in completion order.
+    pub fn activated(&self) -> &[PluginHandle] {
+        &self.activated
+    }
+
+    /// Returns the operations that failed, with the failure that stopped them.
+    pub fn failed(&self) -> &[(PluginId, KernelError)] {
+        &self.failed
+    }
+
+    /// Returns the operations that are still pending after the pass.
+    pub fn pending(&self) -> &[PendingOperation] {
+        &self.pending
     }
 }
 
@@ -1023,7 +1764,8 @@ impl PluginHandle {
 /// The result of a successful unload.
 ///
 /// `report` is `Some` when the record owned an effect group. A plugin that
-/// failed before creating effects has nothing to drain and returns `None`.
+/// failed before creating effects, or a cancelled pending operation, has
+/// nothing to drain and returns `None`.
 pub struct UnloadOutcome {
     plugin: PluginId,
     generation: Generation,
@@ -1131,26 +1873,41 @@ impl fmt::Debug for PluginShutdownReport {
     }
 }
 
-type CommitFailure = (KernelError, EffectGroup);
-type ReloadCommit = (
-    PluginHandle,
-    EffectGroup,
-    Option<Scope>,
-    Option<Box<dyn Plugin>>,
-);
-
 struct KernelInner {
     scope: Scope,
+    events: Arc<EventRegistry>,
     commit: Mutex<()>,
     plugins: Mutex<BTreeMap<PluginId, PluginRecord>>,
+    resolved_declarations: Mutex<BTreeSet<ServiceDeclaration>>,
     pending_drains: Mutex<Vec<PendingDrain>>,
     diagnostics: Arc<KernelDiagnosticsInner>,
     shutdown_complete: AtomicBool,
 }
 
+impl KernelInner {
+    fn cancel_all_operations(&self) {
+        let watches = {
+            let mut plugins = lock(&self.plugins);
+            let mut watches = Vec::new();
+            for record in plugins.values_mut() {
+                if let Some(mut operation) = record.operation.take() {
+                    if let Some(watch) = operation.watch.take() {
+                        watches.push(watch);
+                    }
+                }
+            }
+            watches
+        };
+        for watch in watches {
+            watch.cancel();
+        }
+    }
+}
+
 impl Drop for KernelInner {
     fn drop(&mut self) {
         let graceful = self.shutdown_complete.load(Ordering::Acquire);
+        self.cancel_all_operations();
         let mut plugins = lock(&self.plugins);
         let pending_drains = {
             let mut pending = lock(&self.pending_drains);
@@ -1164,18 +1921,17 @@ impl Drop for KernelInner {
         }
 
         for record in plugins.values_mut() {
-            if let Some(effects) = record.effects.take() {
+            if let Some(activation) = record.current.take() {
+                activation.token.revoke();
                 if !graceful {
                     lock(&self.diagnostics.skipped_drains).push(KernelError::drain_skipped(
-                        record.descriptor.id(),
-                        effects.owner(),
-                        effects.generation(),
+                        activation.effects.plugin(),
+                        activation.effects.owner(),
+                        activation.effects.generation(),
                     ));
                 }
-                effects.revoke();
-            }
-            if let Some(scope) = record.scope.take() {
-                scope.close();
+                activation.effects.revoke();
+                activation.scope.close();
             }
         }
 
@@ -1193,6 +1949,10 @@ impl Drop for KernelInner {
         }
 
         plugins.clear();
+        // The provider scope's close hook reaches back into this state through
+        // a `Weak`, so every lock must be released before it runs.
+        drop(plugins);
+        drop(pending_drains);
         self.scope.close();
     }
 }
@@ -1211,27 +1971,6 @@ impl KernelDiagnosticsInner {
     }
 }
 
-struct PluginRecord {
-    descriptor: PluginDescriptor,
-    state: PluginState,
-    generation: Generation,
-    owner: Option<OwnerId>,
-    scope: Option<Scope>,
-    plugin: Option<Box<dyn Plugin>>,
-    effects: Option<EffectGroup>,
-}
-
-impl PluginRecord {
-    fn handle(&self) -> PluginHandle {
-        PluginHandle {
-            plugin: self.descriptor.id(),
-            version: self.descriptor.version(),
-            generation: self.generation,
-            state: self.state,
-        }
-    }
-}
-
 struct PendingDrain {
     plugin: PluginId,
     generation: Generation,
@@ -1246,6 +1985,128 @@ struct ShutdownActivation {
     effects: Option<EffectGroup>,
     plugin_instance: Option<Box<dyn Plugin>>,
     stop_failures: Vec<KernelError>,
+}
+
+struct PluginRecord {
+    factory: Arc<dyn PluginFactory>,
+    descriptor: PluginDescriptor,
+    generation: Generation,
+    current: Option<CurrentActivation>,
+    operation: Option<OperationSlot>,
+    state: PluginState,
+}
+
+impl PluginRecord {
+    fn record_state(&self) -> PluginState {
+        match (&self.current, &self.operation) {
+            (Some(_), _) => PluginState::Active,
+            (None, Some(operation)) => operation.state,
+            (None, None) => self.state,
+        }
+    }
+
+    fn handle(&self) -> PluginHandle {
+        let generation = match &self.current {
+            Some(current) => current.generation,
+            None => self.generation,
+        };
+        PluginHandle {
+            plugin: self.descriptor.id(),
+            version: self.descriptor.version(),
+            generation,
+            state: self.record_state(),
+        }
+    }
+}
+
+struct CurrentActivation {
+    plugin: Box<dyn Plugin>,
+    owner: OwnerId,
+    generation: Generation,
+    scope: Scope,
+    effects: EffectGroup,
+    token: Arc<ActivationToken>,
+    events: Vec<EventSubscription>,
+    providers: BTreeMap<ServiceDeclaration, Generation>,
+}
+
+struct OperationSlot {
+    id: OperationId,
+    kind: OperationKind,
+    generation: Generation,
+    state: PluginState,
+    descriptor: PluginDescriptor,
+    excluded_owner: Option<OwnerId>,
+    driving: bool,
+    waiting: bool,
+    cancelled: bool,
+    watch: Option<Arc<WatchShared>>,
+    missing: Vec<PendingDependency>,
+}
+
+impl OperationSlot {
+    fn new(
+        id: OperationId,
+        kind: OperationKind,
+        generation: Generation,
+        descriptor: PluginDescriptor,
+        excluded_owner: Option<OwnerId>,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            generation,
+            state: PluginState::Pending,
+            descriptor,
+            excluded_owner,
+            driving: false,
+            waiting: false,
+            cancelled: false,
+            watch: None,
+            missing: Vec::new(),
+        }
+    }
+}
+
+fn known_descriptors(
+    plugins: &BTreeMap<PluginId, PluginRecord>,
+) -> BTreeMap<PluginId, PluginDescriptor> {
+    plugins
+        .iter()
+        .map(|(plugin, record)| {
+            let descriptor = record
+                .operation
+                .as_ref()
+                .map(|operation| operation.descriptor.clone())
+                .unwrap_or_else(|| record.descriptor.clone());
+            (*plugin, descriptor)
+        })
+        .collect()
+}
+
+fn required_names(descriptor: &PluginDescriptor) -> BTreeSet<&'static str> {
+    descriptor
+        .requires()
+        .iter()
+        .map(|declaration| declaration.name())
+        .collect()
+}
+
+fn unique_requires(descriptor: &PluginDescriptor) -> Vec<ServiceDeclaration> {
+    let mut unique = BTreeSet::new();
+    unique.extend(descriptor.requires().iter().copied());
+    unique.into_iter().collect()
+}
+
+fn wrap_publication_error(
+    plugin: PluginId,
+    generation: Generation,
+    error: KernelError,
+) -> KernelError {
+    match error {
+        KernelError::PluginLoadFailed { .. } | KernelError::OperationCancelled { .. } => error,
+        other => KernelError::plugin_load_failed(plugin, generation, other, Vec::new()),
+    }
 }
 
 fn stop_only_report(
@@ -1270,17 +2131,6 @@ async fn drain_effects(effects: &EffectGroup, cancellation: Option<&Cancellation
     match cancellation {
         Some(cancellation) => effects.drain_with_cancellation(cancellation).await,
         None => DrainOutcome::Completed(effects.drain().await),
-    }
-}
-
-fn wrap_publication_error(
-    plugin: PluginId,
-    generation: Generation,
-    error: KernelError,
-) -> KernelError {
-    match error {
-        KernelError::PluginLoadFailed { .. } | KernelError::DependencyUnavailable { .. } => error,
-        other => KernelError::plugin_load_failed(plugin, generation, other, Vec::new()),
     }
 }
 

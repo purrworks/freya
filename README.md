@@ -43,9 +43,10 @@ and Clippy with warnings denied.
 
 Early implementation stage. The four Rust crates and verification gates exist. The kernel now
 provides a typed, scoped service registry, service leases, reversible effects, transactional plugin
-activation with per-activation private scopes and declared service publication, cancellable
-unload/reload drains, coordinated shutdown and a minimal `mount` / `unload` / `reload` supervisor.
-Pending dependency scheduling, live events, diagnostics beyond drop-time drain records, the runtime,
+activation with per-activation private scopes and declared service publication, dependency
+scheduling with pending operations and provider-change policies, scoped live events with staged
+subscriptions and handler-lease drain, cancellable unload/reload drains, coordinated shutdown, and a
+`mount` / `unload` / `reload` supervisor with `cancel_pending` and `settle_pending`. The runtime,
 the Lua host and desktop APIs are still being built. The target architecture is in
 [docs/architecture.md](docs/architecture.md).
 

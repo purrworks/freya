@@ -1,17 +1,192 @@
 //! Scope trees, visibility and the scoped typed service registry.
 
 use std::any::TypeId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::task::{Context as TaskContext, Poll, Waker};
 
 use crate::error::KernelError;
 use crate::id::{Generation, OwnerId, ScopeId, ServiceId};
+use crate::plugin::ServiceDeclaration;
 use crate::service::{LeasedService, ServiceEntry, ServiceHandle, ServiceKey};
 
 type ServiceMap = BTreeMap<&'static str, Arc<ServiceEntry>>;
 type BridgeMap = BTreeMap<&'static str, Arc<BridgeEntry>>;
+
+/// The kind of one change to a scope tree's visible service set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServiceChangeKind {
+    /// A service became visible for the first time.
+    Published,
+    /// A visible service was replaced by a new registration.
+    Replaced,
+    /// A visible service was removed.
+    Revoked,
+    /// The scope that owned a service was closed.
+    ScopeClosed,
+}
+
+impl ServiceChangeKind {
+    /// Returns the stable lowercase spelling used in diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Published => "published",
+            Self::Replaced => "replaced",
+            Self::Revoked => "revoked",
+            Self::ScopeClosed => "scope-closed",
+        }
+    }
+}
+
+/// One change to the visible service set of a scope tree.
+///
+/// A change is emitted after the registry mutation has committed and after the
+/// write lock has been released, so a listener that reacts to it may resolve
+/// services immediately. The [`revision`](Self::revision) is monotonic per
+/// scope tree and lets a waiter prove that it has not missed an update between
+/// reading the dependency state and registering its waker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceChange {
+    declaration: Option<ServiceDeclaration>,
+    kind: ServiceChangeKind,
+    scope_id: ScopeId,
+    owner: Option<OwnerId>,
+    generation: Option<Generation>,
+    revision: u64,
+}
+
+impl ServiceChange {
+    /// Returns the changed declaration, or `None` for a scope-wide change.
+    pub const fn declaration(&self) -> Option<ServiceDeclaration> {
+        self.declaration
+    }
+
+    /// Returns the kind of change.
+    pub const fn kind(&self) -> ServiceChangeKind {
+        self.kind
+    }
+
+    /// Returns the scope in which the change happened.
+    pub const fn scope_id(&self) -> ScopeId {
+        self.scope_id
+    }
+
+    /// Returns the activation that owned the registration, when there was one.
+    pub const fn owner(&self) -> Option<OwnerId> {
+        self.owner
+    }
+
+    /// Returns the generation of the registration, when there was one.
+    pub const fn generation(&self) -> Option<Generation> {
+        self.generation
+    }
+
+    /// Returns the monotonic revision this change produced.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// A registration of interest in scope-tree changes.
+///
+/// The kernel registers one watch per waiting operation. The watch is a future
+/// that completes when a matching change is emitted or when it is explicitly
+/// notified, so a waiter never polls and never spins. Dropping the watch
+/// removes it from the index; a watch that is dropped without completing
+/// cannot keep the waiter alive because the index only stores a
+/// [`Weak`] reference.
+pub(crate) struct ScopeWatch {
+    shared: Arc<WatchShared>,
+    index: Arc<ScopeIndex>,
+    id: u64,
+    seen_revision: u64,
+}
+
+impl ScopeWatch {
+    pub(crate) fn shared(&self) -> Arc<WatchShared> {
+        Arc::clone(&self.shared)
+    }
+}
+
+impl Future for ScopeWatch {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let mut inner = mutex_lock(&this.shared.inner);
+        if inner.notified || inner.cancelled {
+            inner.waker = None;
+            return Poll::Ready(());
+        }
+        inner.waker = Some(context.waker().clone());
+        // The revision is read before the dependency state and compared after
+        // the waker is stored, so a change that lands in between makes this
+        // poll ready instead of being lost.
+        if this.index.revision() != this.seen_revision {
+            inner.waker = None;
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for ScopeWatch {
+    fn drop(&mut self) {
+        self.index.remove_watcher(self.id);
+    }
+}
+
+pub(crate) struct WatchShared {
+    inner: Mutex<WatchInner>,
+}
+
+#[derive(Default)]
+struct WatchInner {
+    waker: Option<Waker>,
+    notified: bool,
+    cancelled: bool,
+}
+
+impl WatchShared {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(WatchInner::default()),
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        let waker = {
+            let mut inner = mutex_lock(&self.inner);
+            inner.notified = true;
+            inner.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        let waker = {
+            let mut inner = mutex_lock(&self.inner);
+            inner.cancelled = true;
+            inner.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct WatcherEntry {
+    names: BTreeSet<&'static str>,
+    shared: Weak<WatchShared>,
+}
+
+type CloseHook = Arc<dyn Fn(ScopeId) + Send + Sync>;
 
 /// How a child scope derives visibility from its ancestors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +245,15 @@ pub enum ScopeVisibility {
 /// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound).
 /// Already issued handles remain valid snapshots.
 ///
+/// # Change notification
+///
+/// Every registration, replacement, removal and closure of a scope produces a
+/// [`ServiceChange`] and advances a scope-tree revision once the registry
+/// mutation has committed and its write lock has been released. The kernel uses
+/// that revision plus a scope watch to wake a waiting plugin without polling,
+/// and a host may read [`Scope::revision`] to tell whether anything changed
+/// between two observations.
+///
 /// The registry uses per-scope [`RwLock`]s for service maps and a separate
 /// writer mutex for tree mutations. Resolution takes only short read locks,
 /// clones the entry and releases them before constructing a handle; it never
@@ -117,6 +301,50 @@ impl Scope {
     /// Returns whether this scope has been closed.
     pub fn is_closed(&self) -> bool {
         self.state.is_closed()
+    }
+
+    /// Returns whether this scope is `ancestor` or a structural descendant of
+    /// it.
+    ///
+    /// The walk follows the parent chain regardless of [`ScopeVisibility`]: a
+    /// service-visibility boundary does not change the tree shape, and an
+    /// explicit subtree event subscription is a deliberate choice by the
+    /// subscriber rather than an inherited grant.
+    pub(crate) fn is_within(&self, ancestor: ScopeId) -> bool {
+        let mut cursor = Some(self);
+        while let Some(scope) = cursor {
+            if scope.id() == ancestor {
+                return true;
+            }
+            cursor = scope.state.parent.as_ref();
+        }
+        false
+    }
+
+    /// Returns the current revision of this scope tree.
+    ///
+    /// The revision advances once per visible change and is monotonic within
+    /// one tree. Two equal revisions over the same tree mean that nothing
+    /// changed in between.
+    pub fn revision(&self) -> u64 {
+        self.state.index.revision()
+    }
+
+    pub(crate) fn index(&self) -> &Arc<ScopeIndex> {
+        &self.state.index
+    }
+
+    /// Registers a callback that runs once when this scope closes.
+    ///
+    /// The hook runs after the scope is closed and outside every registry
+    /// lock. It receives the closed scope identity and must not block; the
+    /// kernel uses it to cancel service waiters and to revoke event
+    /// subscriptions anchored at the scope.
+    pub(crate) fn add_close_hook<F>(&self, hook: F)
+    where
+        F: Fn(ScopeId) + Send + Sync + 'static,
+    {
+        self.state.index.add_close_hook(self.id(), Arc::new(hook));
     }
 
     /// Returns the number of child scopes that are still alive.
@@ -218,7 +446,18 @@ impl Scope {
             Generation::allocate(),
         ));
         let handle = entry.handle::<T>()?;
+        let declaration = ServiceDeclaration::new(entry.name, entry.type_id, entry.type_name);
+        let owner = entry.owner_activation;
+        let generation = entry.generation;
         write_lock(&self.state.services).insert(key.name(), entry);
+        drop(_mutation);
+        self.state.index.emit(
+            Some(declaration),
+            ServiceChangeKind::Published,
+            self.id(),
+            Some(owner),
+            Some(generation),
+        );
 
         Ok(handle)
     }
@@ -263,9 +502,21 @@ impl Scope {
             Generation::allocate(),
         ));
         let handle = entry.handle::<T>()?;
-        if let Some(previous) = write_lock(&self.state.services).insert(key.name(), entry) {
+        let declaration = ServiceDeclaration::new(entry.name, entry.type_id, entry.type_name);
+        let owner = entry.owner_activation;
+        let generation = entry.generation;
+        let previous = write_lock(&self.state.services).insert(key.name(), entry);
+        drop(_mutation);
+        if let Some(previous) = previous {
             previous.retire();
         }
+        self.state.index.emit(
+            Some(declaration),
+            ServiceChangeKind::Replaced,
+            self.id(),
+            Some(owner),
+            Some(generation),
+        );
 
         Ok(handle)
     }
@@ -293,8 +544,21 @@ impl Scope {
         self.ensure_open()?;
 
         let _existing = self.local_entry_required::<T>(key)?;
-        if let Some(removed) = write_lock(&self.state.services).remove(key.name()) {
+        let removed = write_lock(&self.state.services).remove(key.name());
+        drop(_mutation);
+        if let Some(removed) = removed {
+            let declaration =
+                ServiceDeclaration::new(removed.name, removed.type_id, removed.type_name);
+            let owner = removed.owner_activation;
+            let generation = removed.generation;
             removed.retire();
+            self.state.index.emit(
+                Some(declaration),
+                ServiceChangeKind::Revoked,
+                self.id(),
+                Some(owner),
+                Some(generation),
+            );
         }
 
         Ok(())
@@ -408,6 +672,7 @@ impl Scope {
             }
         }
 
+        let mut replacements = BTreeSet::new();
         for entry in entries {
             if let Some(existing) = self.visible_entry(entry.name) {
                 if !retire_owners.contains(&existing.owner_activation) {
@@ -417,6 +682,7 @@ impl Scope {
                         existing.owner_id,
                     ));
                 }
+                replacements.insert(entry.name);
             }
         }
 
@@ -432,37 +698,83 @@ impl Scope {
         for entry in entries {
             services.insert(entry.name, Arc::clone(entry));
         }
+        drop(services);
+        drop(_mutation);
+
+        for entry in entries {
+            let declaration = ServiceDeclaration::new(entry.name, entry.type_id, entry.type_name);
+            let kind = if replacements.contains(entry.name) {
+                ServiceChangeKind::Replaced
+            } else {
+                ServiceChangeKind::Published
+            };
+            self.state.index.emit(
+                Some(declaration),
+                kind,
+                self.id(),
+                Some(entry.owner_activation),
+                Some(entry.generation),
+            );
+        }
 
         Ok(())
     }
 
     pub(crate) fn retract_published(&self, entries: &[Arc<ServiceEntry>]) {
-        let mut services = write_lock(&self.state.services);
-        for entry in entries {
-            let matches = services
-                .get(entry.name)
-                .map(|registered| registered.id == entry.id)
-                .unwrap_or(false);
-            if matches {
-                if let Some(removed) = services.remove(entry.name) {
-                    removed.retire();
+        let revoked = {
+            let mut services = write_lock(&self.state.services);
+            let mut revoked = Vec::new();
+            for entry in entries {
+                let matches = services
+                    .get(entry.name)
+                    .map(|registered| registered.id == entry.id)
+                    .unwrap_or(false);
+                if matches {
+                    if let Some(removed) = services.remove(entry.name) {
+                        removed.retire();
+                        revoked.push(removed);
+                    }
                 }
             }
+            revoked
+        };
+        for removed in revoked {
+            self.emit_revocation(&removed);
         }
     }
 
     pub(crate) fn remove_registration(&self, name: &'static str, service: ServiceId) -> bool {
-        let mut services = write_lock(&self.state.services);
-        let matches = services
-            .get(name)
-            .map(|entry| entry.id == service)
-            .unwrap_or(false);
-        if matches {
-            if let Some(removed) = services.remove(name) {
-                removed.retire();
+        let removed = {
+            let mut services = write_lock(&self.state.services);
+            let matches = services
+                .get(name)
+                .map(|entry| entry.id == service)
+                .unwrap_or(false);
+            if matches {
+                services.remove(name)
+            } else {
+                None
             }
+        };
+        match removed {
+            Some(removed) => {
+                removed.retire();
+                self.emit_revocation(&removed);
+                true
+            }
+            None => false,
         }
-        matches
+    }
+
+    fn emit_revocation(&self, removed: &ServiceEntry) {
+        let declaration = ServiceDeclaration::new(removed.name, removed.type_id, removed.type_name);
+        self.state.index.emit(
+            Some(declaration),
+            ServiceChangeKind::Revoked,
+            self.id(),
+            Some(removed.owner_activation),
+            Some(removed.generation),
+        );
     }
 
     pub(crate) fn resolve_declaration(
@@ -595,7 +907,9 @@ impl Scope {
     /// bridges; and removes itself and its descendants from the tree index.
     /// Handles issued before closure remain valid value snapshots.
     ///
-    /// Closing a scope does not close its parent or its siblings.
+    /// Closing a scope does not close its parent or its siblings. Registered
+    /// close hooks run once each, after the scope is closed and outside every
+    /// registry lock, so a hook may read the registry or wake a waiter.
     pub fn close(&self) {
         let children = {
             let _mutation = self.mutation_guard();
@@ -610,6 +924,14 @@ impl Scope {
             let mut children = mutex_lock(&self.state.children);
             std::mem::take(&mut *children)
         };
+
+        let close_hooks = self.state.index.take_close_hooks(self.id());
+        self.state
+            .index
+            .emit(None, ServiceChangeKind::ScopeClosed, self.id(), None, None);
+        for hook in close_hooks {
+            hook(self.id());
+        }
 
         for child in children {
             if let Some(child) = child.upgrade() {
@@ -849,9 +1171,13 @@ struct BridgeEntry {
     type_name: &'static str,
 }
 
-struct ScopeIndex {
+pub(crate) struct ScopeIndex {
     mutation: Mutex<()>,
     scopes: RwLock<BTreeMap<ScopeId, Weak<ScopeState>>>,
+    revision: AtomicU64,
+    next_watcher: AtomicU64,
+    watchers: Mutex<BTreeMap<u64, WatcherEntry>>,
+    close_hooks: Mutex<BTreeMap<ScopeId, Vec<CloseHook>>>,
 }
 
 impl ScopeIndex {
@@ -859,6 +1185,10 @@ impl ScopeIndex {
         Self {
             mutation: Mutex::new(()),
             scopes: RwLock::new(BTreeMap::new()),
+            revision: AtomicU64::new(0),
+            next_watcher: AtomicU64::new(1),
+            watchers: Mutex::new(BTreeMap::new()),
+            close_hooks: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -889,6 +1219,86 @@ impl ScopeIndex {
             .filter(|state| !state.is_closed())
             .map(|state| Scope { state })
             .collect()
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn watch(self: &Arc<Self>, names: BTreeSet<&'static str>) -> ScopeWatch {
+        let id = self.next_watcher.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(WatchShared::new());
+        let mut watchers = mutex_lock(&self.watchers);
+        watchers.retain(|_, entry| entry.shared.strong_count() > 0);
+        watchers.insert(
+            id,
+            WatcherEntry {
+                names,
+                shared: Arc::downgrade(&shared),
+            },
+        );
+        drop(watchers);
+        ScopeWatch {
+            shared,
+            index: Arc::clone(self),
+            id,
+            seen_revision: self.revision(),
+        }
+    }
+
+    fn remove_watcher(&self, id: u64) {
+        let _removed = mutex_lock(&self.watchers).remove(&id);
+    }
+
+    /// Records one change and wakes every watcher interested in it.
+    ///
+    /// The wakers are collected under the watcher lock and woken after it is
+    /// released, so nothing a waker does can re-enter the index lock.
+    fn emit(
+        &self,
+        declaration: Option<ServiceDeclaration>,
+        kind: ServiceChangeKind,
+        scope: ScopeId,
+        owner: Option<OwnerId>,
+        generation: Option<Generation>,
+    ) -> ServiceChange {
+        let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let change = ServiceChange {
+            declaration,
+            kind,
+            scope_id: scope,
+            owner,
+            generation,
+            revision,
+        };
+        let wakers = {
+            let watchers = mutex_lock(&self.watchers);
+            watchers
+                .values()
+                .filter(|entry| match change.declaration {
+                    Some(declaration) => entry.names.contains(declaration.name()),
+                    None => true,
+                })
+                .filter_map(|entry| entry.shared.upgrade())
+                .collect::<Vec<_>>()
+        };
+        for shared in wakers {
+            shared.notify();
+        }
+        change
+    }
+
+    fn add_close_hook(&self, scope: ScopeId, hook: CloseHook) {
+        mutex_lock(&self.close_hooks)
+            .entry(scope)
+            .or_default()
+            .push(hook);
+    }
+
+    fn take_close_hooks(&self, scope: ScopeId) -> Vec<CloseHook> {
+        mutex_lock(&self.close_hooks)
+            .remove(&scope)
+            .unwrap_or_default()
     }
 }
 

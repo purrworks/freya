@@ -3,18 +3,17 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use freya_kernel::{
     Cancellation, DrainReport, Effect, EffectGroup, EffectGroupState, Generation, Kernel,
-    KernelError, KernelErrorCode, OwnerId, Plugin, PluginContext, PluginDescriptor, PluginFuture,
-    PluginId, PluginState, PluginVersion, Scope, ScopeId, ServiceKey,
+    KernelError, KernelErrorCode, OwnerId, Plugin, PluginContext, PluginDescriptor, PluginFactory,
+    PluginFuture, PluginId, PluginState, PluginVersion, Scope, ScopeId, ServiceKey,
 };
 
 const PROVIDED: ServiceKey<u32> = ServiceKey::new("test.plugin.provided");
-const REQUIRED: ServiceKey<u32> = ServiceKey::new("test.plugin.required");
 const OPTIONAL: ServiceKey<u32> = ServiceKey::new("test.plugin.optional");
 const UNDECLARED: ServiceKey<u32> = ServiceKey::new("test.plugin.undeclared");
 const RELOAD_FAILED: ServiceKey<u32> = ServiceKey::new("test.plugin.reload-failed");
@@ -92,21 +91,11 @@ fn poll_ready<F: Future>(future: Pin<&mut F>, context: &mut Context<'_>) -> F::O
     }
 }
 
+type LoadBody = dyn Fn(PluginContext) -> Result<(), KernelError> + Send + Sync;
+
 struct TestPlugin {
     descriptor: PluginDescriptor,
-    load_body: Box<dyn Fn(PluginContext) -> Result<(), KernelError> + Send + Sync>,
-}
-
-impl TestPlugin {
-    fn new<F>(descriptor: PluginDescriptor, load_body: F) -> Self
-    where
-        F: Fn(PluginContext) -> Result<(), KernelError> + Send + Sync + 'static,
-    {
-        Self {
-            descriptor,
-            load_body: Box::new(load_body),
-        }
-    }
+    load_body: Arc<LoadBody>,
 }
 
 impl Plugin for TestPlugin {
@@ -115,17 +104,78 @@ impl Plugin for TestPlugin {
     }
 
     fn load<'a>(&'a mut self, context: PluginContext) -> PluginFuture<'a> {
-        let load_body = &self.load_body;
+        let load_body = Arc::clone(&self.load_body);
         Box::pin(async move { load_body(context) })
     }
 }
 
-fn service_plugin(name: &'static str, version: &'static str, value: u32) -> Box<dyn Plugin> {
+/// A factory that constructs a fresh [`TestPlugin`] for every activation.
+struct TestFactory {
+    descriptor: PluginDescriptor,
+    load_body: Arc<LoadBody>,
+    created: Arc<AtomicUsize>,
+}
+
+impl PluginFactory for TestFactory {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn create(&self) -> Result<Box<dyn Plugin>, KernelError> {
+        self.created.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(TestPlugin {
+            descriptor: self.descriptor.clone(),
+            load_body: Arc::clone(&self.load_body),
+        }))
+    }
+}
+
+fn factory<F>(descriptor: PluginDescriptor, load_body: F) -> Arc<dyn PluginFactory>
+where
+    F: Fn(PluginContext) -> Result<(), KernelError> + Send + Sync + 'static,
+{
+    Arc::new(TestFactory {
+        descriptor,
+        load_body: Arc::new(load_body),
+        created: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+fn factory_creating<F>(descriptor: PluginDescriptor, create: F) -> Arc<dyn PluginFactory>
+where
+    F: Fn() -> Box<dyn Plugin> + Send + Sync + 'static,
+{
+    struct InstanceFactory {
+        descriptor: PluginDescriptor,
+        create: Box<dyn Fn() -> Box<dyn Plugin> + Send + Sync>,
+    }
+
+    impl PluginFactory for InstanceFactory {
+        fn descriptor(&self) -> &PluginDescriptor {
+            &self.descriptor
+        }
+
+        fn create(&self) -> Result<Box<dyn Plugin>, KernelError> {
+            Ok((self.create)())
+        }
+    }
+
+    Arc::new(InstanceFactory {
+        descriptor,
+        create: Box::new(create),
+    })
+}
+
+fn service_factory(
+    name: &'static str,
+    version: &'static str,
+    value: u32,
+) -> Arc<dyn PluginFactory> {
     let descriptor = descriptor(name, version).provide(PROVIDED);
-    Box::new(TestPlugin::new(descriptor, move |context| {
+    factory(descriptor, move |context| {
         let _handle = context.register(PROVIDED, Arc::new(value))?;
         Ok(())
-    }))
+    })
 }
 
 #[test]
@@ -160,6 +210,39 @@ fn new_error_codes_have_stable_spellings() {
         "PROVIDE_NOT_DECLARED"
     );
     assert_eq!(KernelErrorCode::DrainCancelled.as_str(), "DRAIN_CANCELLED");
+    assert_eq!(
+        KernelErrorCode::DependencyCycle.as_str(),
+        "DEPENDENCY_CYCLE"
+    );
+    assert_eq!(KernelErrorCode::SelfDependency.as_str(), "SELF_DEPENDENCY");
+    assert_eq!(
+        KernelErrorCode::OperationCancelled.as_str(),
+        "OPERATION_CANCELLED"
+    );
+    assert_eq!(
+        KernelErrorCode::ReloadAlreadyPending.as_str(),
+        "RELOAD_ALREADY_PENDING"
+    );
+    assert_eq!(
+        KernelErrorCode::EventModeMismatch.as_str(),
+        "EVENT_MODE_MISMATCH"
+    );
+    assert_eq!(
+        KernelErrorCode::EventHandlerFailed.as_str(),
+        "EVENT_HANDLER_FAILED"
+    );
+    assert_eq!(
+        KernelErrorCode::EventReentrancyLimit.as_str(),
+        "EVENT_REENTRANCY_LIMIT"
+    );
+    assert_eq!(
+        KernelErrorCode::EventDispatchCancelled.as_str(),
+        "EVENT_DISPATCH_CANCELLED"
+    );
+    assert_eq!(
+        KernelErrorCode::StaleGeneration.as_str(),
+        "STALE_GENERATION"
+    );
 }
 
 #[test]
@@ -181,7 +264,7 @@ fn illegal_lifecycle_transitions_are_rejected_without_changing_state() {
 #[test]
 fn load_failure_rolls_back_public_services_and_marks_the_plugin_failed() {
     let kernel = Kernel::new();
-    let plugin = TestPlugin::new(
+    let factory = factory(
         descriptor("test.failing", "1.0.0").provide(PROVIDED),
         |context| {
             let _staged = context.register(PROVIDED, Arc::new(7))?;
@@ -192,7 +275,7 @@ fn load_failure_rolls_back_public_services_and_marks_the_plugin_failed() {
         },
     );
 
-    let error = expect_err(ready(kernel.mount(Box::new(plugin))));
+    let error = expect_err(ready(kernel.mount(factory)));
     expect_code(&error, KernelErrorCode::PluginLoadFailed);
     match &error {
         KernelError::PluginLoadFailed {
@@ -219,7 +302,7 @@ fn load_failure_rolls_back_public_services_and_marks_the_plugin_failed() {
 fn registrations_stay_staged_until_the_load_transaction_succeeds() {
     let kernel = Kernel::new();
     let scope = kernel.scope().clone();
-    let plugin = TestPlugin::new(
+    let plugin = factory(
         descriptor("test.staging", "1.0.0").provide(PROVIDED),
         move |context| {
             let _handle = context.register(PROVIDED, Arc::new(61))?;
@@ -231,14 +314,14 @@ fn registrations_stay_staged_until_the_load_transaction_succeeds() {
         },
     );
 
-    expect_ok(ready(kernel.mount(Box::new(plugin))));
+    expect_ok(ready(kernel.mount(plugin)));
     assert_eq!(expect_ok(kernel.resolve(PROVIDED)).value(), &61);
 }
 
 #[test]
 fn a_plugin_that_revokes_its_own_group_during_load_cannot_publish_staged_entries() {
     let kernel = Kernel::new();
-    let plugin = TestPlugin::new(
+    let plugin = factory(
         descriptor("test.self-revoke", "1.0.0").provide(PROVIDED),
         |context| {
             let _handle = context.register(PROVIDED, Arc::new(63))?;
@@ -247,7 +330,7 @@ fn a_plugin_that_revokes_its_own_group_during_load_cannot_publish_staged_entries
         },
     );
 
-    let error = expect_err(ready(kernel.mount(Box::new(plugin))));
+    let error = expect_err(ready(kernel.mount(plugin)));
     expect_code(&error, KernelErrorCode::PluginLoadFailed);
     match &error {
         KernelError::PluginLoadFailed { source, .. } => {
@@ -268,21 +351,21 @@ fn a_plugin_that_revokes_its_own_group_during_load_cannot_publish_staged_entries
 #[test]
 fn undeclared_service_resolution_is_rejected_even_when_visible() {
     let kernel = Kernel::new();
-    let provider = TestPlugin::new(
+    let provider = factory(
         descriptor("test.provider", "1.0.0").provide(UNDECLARED),
         |context| {
             let _handle = context.register(UNDECLARED, Arc::new(9))?;
             Ok(())
         },
     );
-    expect_ok(ready(kernel.mount(Box::new(provider))));
+    expect_ok(ready(kernel.mount(provider)));
 
-    let consumer = TestPlugin::new(descriptor("test.consumer", "1.0.0"), |context| {
+    let consumer = factory(descriptor("test.consumer", "1.0.0"), |context| {
         let _leased = context.resolve(UNDECLARED)?;
         Ok(())
     });
 
-    let error = expect_err(ready(kernel.mount(Box::new(consumer))));
+    let error = expect_err(ready(kernel.mount(consumer)));
     expect_code(&error, KernelErrorCode::PluginLoadFailed);
     match &error {
         KernelError::PluginLoadFailed { source, .. } => {
@@ -298,42 +381,36 @@ fn undeclared_service_resolution_is_rejected_even_when_visible() {
 }
 
 #[test]
-fn missing_required_dependency_fails_mount_while_optional_missing_is_allowed() {
+fn optional_injections_never_gate_activation() {
     let kernel = Kernel::new();
-    let required = TestPlugin::new(
-        descriptor("test.requires", "1.0.0").require(REQUIRED),
-        |_context| Ok(()),
-    );
-    let error = expect_err(ready(kernel.mount(Box::new(required))));
-    expect_code(&error, KernelErrorCode::DependencyUnavailable);
-    assert_eq!(
-        kernel.plugin_state(plugin_id("test.requires")),
-        Some(PluginState::Failed)
-    );
-
-    let optional = TestPlugin::new(
+    let optional = factory(
         descriptor("test.optional", "1.0.0")
             .optional_require(OPTIONAL)
             .provide(PROVIDED),
         |context| {
             let _handle = context.register(PROVIDED, Arc::new(11))?;
+            assert!(
+                context.resolve(OPTIONAL).is_err(),
+                "a missing optional service must stay unresolved at load time"
+            );
             Ok(())
         },
     );
-    let handle = expect_ok(ready(kernel.mount(Box::new(optional))));
+    let handle = expect_ok(ready(kernel.mount(optional)));
     assert_eq!(handle.state(), PluginState::Active);
     assert_eq!(
         expect_ok(kernel.resolve(PROVIDED)).value(),
         &11,
         "optional dependency must not block activation"
     );
+    assert!(kernel.pending_operations().is_empty());
 }
 
 #[test]
 fn unload_revokes_services_and_a_second_unload_is_idempotent() {
     let kernel = Kernel::new();
     let id = plugin_id("test.unload");
-    let handle = expect_ok(ready(kernel.mount(service_plugin(
+    let handle = expect_ok(ready(kernel.mount(service_factory(
         "test.unload",
         "1.0.0",
         21,
@@ -407,13 +484,20 @@ impl Plugin for StoppingPlugin {
 fn unload_revokes_before_calling_the_optional_stop_hook() {
     let kernel = Kernel::new();
     let stopped = Arc::new(AtomicBool::new(false));
-    let plugin = StoppingPlugin {
-        descriptor: descriptor("test.stop", "1.0.0").provide(PROVIDED),
-        scope: kernel.scope().clone(),
-        stopped: Arc::clone(&stopped),
-    };
+    let scope = kernel.scope().clone();
+    let stop_flag = Arc::clone(&stopped);
+    let plugin = factory_creating(
+        descriptor("test.stop", "1.0.0").provide(PROVIDED),
+        move || {
+            Box::new(StoppingPlugin {
+                descriptor: descriptor("test.stop", "1.0.0").provide(PROVIDED),
+                scope: scope.clone(),
+                stopped: Arc::clone(&stop_flag),
+            })
+        },
+    );
 
-    expect_ok(ready(kernel.mount(Box::new(plugin))));
+    expect_ok(ready(kernel.mount(plugin)));
     expect_ok(ready(kernel.unload(plugin_id("test.stop"))));
     assert!(stopped.load(Ordering::SeqCst));
 }
@@ -421,13 +505,13 @@ fn unload_revokes_before_calling_the_optional_stop_hook() {
 #[test]
 fn duplicate_plugin_id_is_rejected_while_the_first_is_mounted() {
     let kernel = Kernel::new();
-    expect_ok(ready(kernel.mount(service_plugin(
+    expect_ok(ready(kernel.mount(service_factory(
         "test.duplicate",
         "1.0.0",
         1,
     ))));
 
-    let duplicate = expect_err(ready(kernel.mount(service_plugin(
+    let duplicate = expect_err(ready(kernel.mount(service_factory(
         "test.duplicate",
         "2.0.0",
         2,
@@ -444,7 +528,11 @@ fn duplicate_plugin_id_is_rejected_while_the_first_is_mounted() {
 fn reload_publishes_a_new_generation_and_old_leases_gate_the_old_drain() {
     let kernel = Kernel::new();
     let id = plugin_id("test.reload");
-    let first = expect_ok(ready(kernel.mount(service_plugin(id.as_str(), "1.0.0", 1))));
+    let first = expect_ok(ready(kernel.mount(service_factory(
+        id.as_str(),
+        "1.0.0",
+        1,
+    ))));
     let old_generation = first.generation();
     let old_handle = expect_ok(kernel.resolve(PROVIDED));
     let old_leased = expect_ok(kernel.resolve_leased(PROVIDED));
@@ -453,7 +541,7 @@ fn reload_publishes_a_new_generation_and_old_leases_gate_the_old_drain() {
     let (old_leased_handle, old_lease) = old_leased.into_parts();
     assert_eq!(old_leased_handle.value(), &1);
 
-    let mut reload = Box::pin(kernel.reload(service_plugin(id.as_str(), "2.0.0", 2)));
+    let mut reload = Box::pin(kernel.reload(service_factory(id.as_str(), "2.0.0", 2)));
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     poll_pending(reload.as_mut(), &mut context);
@@ -494,14 +582,14 @@ fn reload_publishes_a_new_generation_and_old_leases_gate_the_old_drain() {
 fn failed_reload_keeps_the_previous_generation_active() {
     let kernel = Kernel::new();
     let id = plugin_id("test.reload-failure");
-    let first = expect_ok(ready(kernel.mount(service_plugin(
+    let first = expect_ok(ready(kernel.mount(service_factory(
         id.as_str(),
         "1.0.0",
         51,
     ))));
     let old_generation = first.generation();
 
-    let failing = TestPlugin::new(
+    let failing = factory(
         descriptor(id.as_str(), "2.0.0").provide(RELOAD_FAILED),
         |context| {
             let _staged = context.register(RELOAD_FAILED, Arc::new(52))?;
@@ -511,7 +599,7 @@ fn failed_reload_keeps_the_previous_generation_active() {
             })
         },
     );
-    let error = expect_err(ready(kernel.reload(Box::new(failing))));
+    let error = expect_err(ready(kernel.reload(failing)));
     expect_code(&error, KernelErrorCode::PluginLoadFailed);
 
     let current = kernel
@@ -645,7 +733,7 @@ fn leases_do_not_block_synchronous_reads_and_report_the_active_count() {
 fn dropping_the_kernel_revokes_published_services() {
     let kernel = Kernel::new();
     let scope = kernel.scope().clone();
-    expect_ok(ready(kernel.mount(service_plugin(
+    expect_ok(ready(kernel.mount(service_factory(
         "test.drop-kernel",
         "1.0.0",
         41,
@@ -677,24 +765,24 @@ fn captured_scope_id(cell: &Arc<Mutex<Option<PluginContext>>>) -> ScopeId {
     }
 }
 
-fn isolated_plugin(
+fn isolated_factory(
     name: &'static str,
     private_value: u32,
     public_key: ServiceKey<u32>,
     public_value: u32,
     captured: Arc<Mutex<Option<PluginContext>>>,
-) -> Box<dyn Plugin> {
+) -> Arc<dyn PluginFactory> {
     let descriptor = descriptor(name, "1.0.0")
         .optional_require(PRIVATE)
         .optional_require(PUBLIC_B)
         .provide(public_key);
-    Box::new(TestPlugin::new(descriptor, move |context| {
+    factory(descriptor, move |context| {
         let private = context.register_private(PRIVATE, Arc::new(private_value))?;
         assert_eq!(private.value(), &private_value);
         let _public = context.register(public_key, Arc::new(public_value))?;
         *lock_context(&captured) = Some(context);
         Ok(())
-    }))
+    })
 }
 
 fn context_resolve(
@@ -715,14 +803,14 @@ fn plugin_activations_isolate_private_services_and_publish_only_provided_ones() 
     let a_context = Arc::new(Mutex::new(None));
     let b_context = Arc::new(Mutex::new(None));
 
-    expect_ok(ready(kernel.mount(isolated_plugin(
+    expect_ok(ready(kernel.mount(isolated_factory(
         "test.isolation-a",
         11,
         PUBLIC_A,
         1,
         Arc::clone(&a_context),
     ))));
-    expect_ok(ready(kernel.mount(isolated_plugin(
+    expect_ok(ready(kernel.mount(isolated_factory(
         "test.isolation-b",
         22,
         PUBLIC_B,
@@ -787,7 +875,7 @@ fn plugin_activations_isolate_private_services_and_publish_only_provided_ones() 
 #[test]
 fn publishing_an_undeclared_service_rolls_back_the_activation() {
     let kernel = Kernel::new();
-    let failing = TestPlugin::new(
+    let failing = factory(
         descriptor("test.undeclared-publish", "1.0.0").provide(PROVIDED),
         |context| {
             let _staged = context.register(UNDECLARED, Arc::new(3))?;
@@ -795,7 +883,7 @@ fn publishing_an_undeclared_service_rolls_back_the_activation() {
         },
     );
 
-    let error = expect_err(ready(kernel.mount(Box::new(failing))));
+    let error = expect_err(ready(kernel.mount(failing)));
     expect_code(&error, KernelErrorCode::PluginLoadFailed);
     match &error {
         KernelError::PluginLoadFailed { source, .. } => {
@@ -816,14 +904,14 @@ fn publishing_an_undeclared_service_rolls_back_the_activation() {
         KernelErrorCode::ServiceNotFound,
     );
 
-    let consistent = TestPlugin::new(
+    let consistent = factory(
         descriptor("test.declared-publish", "1.0.0").provide(PROVIDED),
         |context| {
             let _published = context.register(PROVIDED, Arc::new(4))?;
             Ok(())
         },
     );
-    let handle = expect_ok(ready(kernel.mount(Box::new(consistent))));
+    let handle = expect_ok(ready(kernel.mount(consistent)));
     assert_eq!(handle.state(), PluginState::Active);
     assert_eq!(expect_ok(kernel.resolve(PROVIDED)).value(), &4);
 }
@@ -831,20 +919,20 @@ fn publishing_an_undeclared_service_rolls_back_the_activation() {
 #[test]
 fn a_conflicting_provider_publication_fails_the_mount_without_touching_the_existing_plugin() {
     let kernel = Kernel::new();
-    let owner = expect_ok(ready(kernel.mount(service_plugin(
+    let owner = expect_ok(ready(kernel.mount(service_factory(
         "test.conflict-owner",
         "1.0.0",
         1,
     ))));
 
-    let failing = TestPlugin::new(
+    let failing = factory(
         descriptor("test.conflict", "1.0.0").provide(PROVIDED),
         |context| {
             let _staged = context.register(PROVIDED, Arc::new(2))?;
             Ok(())
         },
     );
-    let error = expect_err(ready(kernel.mount(Box::new(failing))));
+    let error = expect_err(ready(kernel.mount(failing)));
     expect_code(&error, KernelErrorCode::PluginLoadFailed);
     match &error {
         KernelError::PluginLoadFailed {
@@ -869,14 +957,14 @@ fn a_conflicting_provider_publication_fails_the_mount_without_touching_the_exist
     assert_eq!(current.generation(), owner.generation());
 }
 
-fn cleanup_plugin(
+fn cleanup_factory(
     name: &'static str,
     version: &'static str,
     value: u32,
     cleaned: Arc<AtomicBool>,
-) -> Box<dyn Plugin> {
+) -> Arc<dyn PluginFactory> {
     let descriptor = descriptor(name, version).provide(PROVIDED);
-    Box::new(TestPlugin::new(descriptor, move |context| {
+    factory(descriptor, move |context| {
         let flag = Arc::clone(&cleaned);
         context.effect_group().add(Effect::new(
             "test.cleanup",
@@ -891,7 +979,7 @@ fn cleanup_plugin(
         ))?;
         let _service = context.register(PROVIDED, Arc::new(value))?;
         Ok(())
-    }))
+    })
 }
 
 #[test]
@@ -900,7 +988,7 @@ fn cancelling_a_reload_during_the_old_drain_keeps_the_new_generation_and_records
     let kernel = Kernel::new();
     let id = plugin_id("test.cancel-reload");
     let first_cleaned = Arc::new(AtomicBool::new(false));
-    let first = expect_ok(ready(kernel.mount(cleanup_plugin(
+    let first = expect_ok(ready(kernel.mount(cleanup_factory(
         id.as_str(),
         "1.0.0",
         1,
@@ -912,7 +1000,7 @@ fn cancelling_a_reload_during_the_old_drain_keeps_the_new_generation_and_records
     let cancellation = Cancellation::new();
     let second_cleaned = Arc::new(AtomicBool::new(false));
     let mut reload = Box::pin(kernel.reload_with_cancellation(
-        cleanup_plugin(id.as_str(), "2.0.0", 2, Arc::clone(&second_cleaned)),
+        cleanup_factory(id.as_str(), "2.0.0", 2, Arc::clone(&second_cleaned)),
         Some(&cancellation),
     ));
     let waker = Waker::noop();
@@ -962,7 +1050,7 @@ fn cancelling_an_unload_records_the_pending_drain_and_drain_pending_disposes_the
     let kernel = Kernel::new();
     let id = plugin_id("test.cancel-unload");
     let cleaned = Arc::new(AtomicBool::new(false));
-    expect_ok(ready(kernel.mount(cleanup_plugin(
+    expect_ok(ready(kernel.mount(cleanup_factory(
         id.as_str(),
         "1.0.0",
         5,
@@ -1054,13 +1142,21 @@ fn shutdown_revokes_stops_drains_and_closes_the_scope_and_is_idempotent() {
     let diagnostics = kernel.diagnostics();
     let stopped = Arc::new(AtomicBool::new(false));
     let cleaned = Arc::new(AtomicBool::new(false));
-    let plugin = ShutdownPlugin {
-        descriptor: descriptor("test.shutdown", "1.0.0").provide(PROVIDED),
-        scope: kernel.scope().clone(),
-        stopped: Arc::clone(&stopped),
-        cleaned: Arc::clone(&cleaned),
-    };
-    expect_ok(ready(kernel.mount(Box::new(plugin))));
+    let scope = kernel.scope().clone();
+    let stop_flag = Arc::clone(&stopped);
+    let clean_flag = Arc::clone(&cleaned);
+    let plugin = factory_creating(
+        descriptor("test.shutdown", "1.0.0").provide(PROVIDED),
+        move || {
+            Box::new(ShutdownPlugin {
+                descriptor: descriptor("test.shutdown", "1.0.0").provide(PROVIDED),
+                scope: scope.clone(),
+                stopped: Arc::clone(&stop_flag),
+                cleaned: Arc::clone(&clean_flag),
+            })
+        },
+    );
+    expect_ok(ready(kernel.mount(plugin)));
     assert_eq!(expect_ok(kernel.resolve(PROVIDED)).value(), &5);
 
     let reports = ready(kernel.shutdown());
@@ -1080,6 +1176,7 @@ fn shutdown_revokes_stops_drains_and_closes_the_scope_and_is_idempotent() {
         kernel.scope().resolve(PROVIDED),
         KernelErrorCode::ScopeClosed,
     );
+    assert!(kernel.pending_operations().is_empty());
 
     let second = ready(kernel.shutdown());
     assert!(second.is_empty(), "shutdown must be idempotent");
@@ -1091,7 +1188,7 @@ fn dropping_a_kernel_without_shutdown_records_a_skipped_drain_diagnostic() {
     let kernel = Kernel::new();
     let diagnostics = kernel.diagnostics();
     let scope = kernel.scope().clone();
-    expect_ok(ready(kernel.mount(service_plugin(
+    expect_ok(ready(kernel.mount(service_factory(
         "test.drop-diagnostics",
         "1.0.0",
         41,

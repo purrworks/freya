@@ -316,6 +316,11 @@ impl<T: ?Sized + Send + Sync + 'static> fmt::Debug for LeasedService<T> {
     }
 }
 
+/// A counted lease with a retire flag and a single idle waiter.
+///
+/// The kernel uses the same mechanism for service registrations and for event
+/// handler invocations: both need "reject new acquisitions after revoke" and
+/// "wake me when the last holder is gone" without taking a registry lock.
 #[derive(Debug)]
 pub(crate) struct LeaseState {
     active: AtomicUsize,
@@ -340,7 +345,7 @@ impl LeaseState {
         self.retired.store(true, Ordering::Release);
     }
 
-    fn try_acquire(&self) -> bool {
+    pub(crate) fn try_acquire(&self) -> bool {
         if self.retired.load(Ordering::Acquire) {
             return false;
         }
@@ -352,7 +357,7 @@ impl LeaseState {
         true
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             let waker = lock_waiter(&self.waiter).take();
             if let Some(waker) = waker {

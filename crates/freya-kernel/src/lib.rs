@@ -8,35 +8,58 @@
 //!
 //! The implemented slice provides:
 //!
-//! - kernel-owned [`PluginId`], [`OwnerId`], [`ScopeId`], [`ServiceId`] and
-//!   [`Generation`] identifiers;
+//! - kernel-owned [`PluginId`], [`OwnerId`], [`ScopeId`], [`ServiceId`],
+//!   [`Generation`], [`OperationId`], [`EventId`] and [`SubscriptionId`]
+//!   identifiers;
 //! - a typed, scoped service registry with duplicate rejection, explicit
-//!   replacement, bridges and cascade closure;
+//!   replacement, bridges, cascade closure and a monotonic revision that
+//!   reports every [`ServiceChange`];
 //! - [`ServiceLease`] and [`LeasedService`] so a drain can wait for active
 //!   callers without blocking synchronous reads;
 //! - [`Effect`] and [`EffectGroup`] with synchronous, idempotent revoke,
 //!   asynchronous reverse-order drain and resumable cancellation;
-//! - [`PluginDescriptor`] and the object-safe [`Plugin`] load/stop contract;
+//! - [`PluginDescriptor`], the object-safe [`Plugin`] load/stop contract and
+//!   [`PluginFactory`], which creates a fresh instance for every activation,
+//!   retry, reload and restart;
+//! - dependency scheduling: strong-cycle and self-dependency validation,
+//!   [`PendingOperation`] records with [`PendingReason`] diagnostics, a
+//!   revision-guarded waiter that is woken by any registration in the tree,
+//!   and rollback back to `PENDING` when a dependency disappears during load;
+//! - provider policies: [`ProviderReplacePolicy`] and
+//!   [`ProviderUnavailablePolicy`] decide whether a dependent keeps running,
+//!   restarts, waits or deactivates when its provider changes;
 //! - transactional activation with a private child scope per activation,
 //!   declared-provider publication, staged rollback and atomic `ACTIVE`
 //!   commit;
 //! - the [`PluginState`] lifecycle with explicit illegal-transition errors;
-//! - a minimal [`Kernel`] supervisor with `mount`, cancellable `unload` /
-//!   `reload`, pending-drain recovery and coordinated `shutdown`;
+//! - a [`Kernel`] supervisor with `mount`, cancellable `unload` / `reload`,
+//!   `cancel_pending`, `settle_pending`, pending-drain recovery and
+//!   coordinated `shutdown`;
+//! - typed, scoped live events: [`EventKey`] fixes the name, payload type and
+//!   [`DispatchMode`] of an event, [`EventEnvelope`] carries identity, scope,
+//!   owner, sequence and [`EventTrace`], and `notify`, `transform` and
+//!   `intercept` handlers run sequentially in subscription order;
+//! - subscription ownership: a subscription is staged during load, published
+//!   by the same commit that publishes services, revoked with its effect group
+//!   or by dropping its [`EventSubscription`], and drained through a handler
+//!   lease that never claims cleanup while a handler still runs;
 //! - [`Cancellation`], a waker-based cancellation token that lets a host
 //!   deadline stop a drain wait without polling.
 //!
-//! Pending dependency scheduling, service waiters, live events, diagnostics
-//! beyond drop-time drain records, dependent-plugin restart, drain deadlines
-//! and hot-replacement policies beyond reload are deliberately outside this
-//! slice. A required dependency that is absent fails the mount; it is not
-//! queued. Drain has no timer because the kernel owns no executor; a supervisor
-//! above it supplies a [`Cancellation`] when its own deadline expires.
+//! Live events are not durable events: a handler is not a projection fold and
+//! the kernel never persists a payload. There is no executor, clock or worker
+//! thread here either. [`Kernel::mount`] and [`Kernel::reload`] drive the
+//! operation their caller asked for; [`Kernel::settle_pending`] drives the
+//! dependency-driven restarts that no caller owns. Drain and shutdown have no
+//! timer because the kernel owns no executor; a supervisor above it supplies a
+//! [`Cancellation`] when its own deadline expires.
 
 mod cancel;
 mod context;
+mod dependency;
 mod effect;
 mod error;
+mod event;
 mod id;
 mod kernel;
 mod lifecycle;
@@ -46,16 +69,31 @@ mod service;
 
 pub use cancel::{Cancellation, CancellationWait};
 pub use context::PluginContext;
+pub use dependency::{
+    DependencyStep, OperationKind, PendingDependency, PendingOperation, PendingReason,
+};
 pub use effect::{
     DrainFuture, DrainOutcome, DrainReport, Effect, EffectCleanupFuture, EffectGroup,
     EffectGroupState,
 };
 pub use error::{KernelError, KernelErrorCode};
-pub use id::{Generation, OwnerId, PluginId, ScopeId, ServiceId};
+pub use event::{
+    DispatchMode, EventDiagnostics, EventEnvelope, EventHandlerContext, EventKey, EventPathNode,
+    EventReport, EventSpec, EventSubscription, EventTrace, InterceptDecision,
+    InterceptHandlerFuture, NotifyHandlerFuture, ObserverErrorPolicy, ReentrancyPolicy,
+    SubscriptionScope, TransformHandlerFuture, DEFAULT_MAX_EVENT_DEPTH,
+};
+pub use id::{
+    EventId, Generation, OperationId, OwnerId, PluginId, ScopeId, ServiceId, SubscriptionId,
+};
 pub use kernel::{
-    Kernel, KernelDiagnostics, PluginHandle, PluginShutdownReport, ReloadOutcome, UnloadOutcome,
+    Kernel, KernelDiagnostics, PluginHandle, PluginShutdownReport, ReloadOutcome, SettlementReport,
+    UnloadOutcome,
 };
 pub use lifecycle::PluginState;
-pub use plugin::{Plugin, PluginDescriptor, PluginFuture, PluginVersion, ServiceDeclaration};
-pub use scope::{Scope, ScopeVisibility};
+pub use plugin::{
+    Plugin, PluginDescriptor, PluginFactory, PluginFactoryFn, PluginFuture, PluginVersion,
+    ProviderReplacePolicy, ProviderUnavailablePolicy, ServiceDeclaration,
+};
+pub use scope::{Scope, ScopeVisibility, ServiceChange, ServiceChangeKind};
 pub use service::{LeasedService, ServiceHandle, ServiceKey, ServiceLease};
