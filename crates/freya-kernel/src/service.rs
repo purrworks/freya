@@ -3,12 +3,16 @@
 
 use std::any::{type_name, Any, TypeId};
 use std::fmt;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::sync::{Arc, Weak};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
 
 use crate::error::KernelError;
-use crate::id::{Generation, ScopeId, ServiceId};
+use crate::id::{Generation, OwnerId, ScopeId, ServiceId};
 use crate::scope::ScopeState;
 
 /// A type-safe key for registering and resolving one service.
@@ -92,9 +96,13 @@ impl<T: ?Sized + Send + Sync + 'static> fmt::Debug for ServiceKey<T> {
 /// A handle owns an [`Arc`] snapshot. Replacement, unregistration or closing
 /// the owning scope affects only future resolutions; handles already issued
 /// remain valid and keep their value, [`ServiceId`], [`Generation`] and
-/// owning [`ScopeId`]. This is the intentional boundary for this slice: there
-/// is no lease, drain or generation wait, so the snapshot is the complete
-/// post-resolution guarantee.
+/// owning [`ScopeId`]. A handle is not a lease: it does not keep an old
+/// generation alive for drain purposes. Use [`Scope::resolve_leased`](crate::Scope::resolve_leased)
+/// when the caller must keep the registration protected until it finishes.
+///
+/// [`ServiceHandle::active_lease_count`] reports how many leases currently
+/// protect the same registration, including leases held through
+/// [`LeasedService`].
 ///
 /// Handles are cheap to clone and may be sent to other threads. They do not
 /// keep a lock and do not need to be returned to the scope.
@@ -103,6 +111,8 @@ pub struct ServiceHandle<T: ?Sized + Send + Sync + 'static> {
     service_id: ServiceId,
     generation: Generation,
     scope_id: ScopeId,
+    owner: OwnerId,
+    lease_state: Arc<LeaseState>,
     value: Arc<T>,
 }
 
@@ -130,6 +140,20 @@ impl<T: ?Sized + Send + Sync + 'static> ServiceHandle<T> {
         self.scope_id
     }
 
+    /// Returns the activation that owns the registration.
+    pub const fn owner_id(&self) -> OwnerId {
+        self.owner
+    }
+
+    /// Returns the number of active leases protecting this registration.
+    ///
+    /// The count can be read without taking a lease and without blocking new
+    /// resolutions. A drain for the registration waits until this count
+    /// reaches zero.
+    pub fn active_lease_count(&self) -> usize {
+        self.lease_state.active.load(Ordering::Acquire)
+    }
+
     /// Returns a borrowed reference to the scoped value snapshot.
     pub fn value(&self) -> &T {
         &self.value
@@ -148,6 +172,8 @@ impl<T: ?Sized + Send + Sync + 'static> Clone for ServiceHandle<T> {
             service_id: self.service_id,
             generation: self.generation,
             scope_id: self.scope_id,
+            owner: self.owner,
+            lease_state: Arc::clone(&self.lease_state),
             value: Arc::clone(&self.value),
         }
     }
@@ -169,7 +195,202 @@ impl<T: ?Sized + Send + Sync + 'static> fmt::Debug for ServiceHandle<T> {
             .field("id", &self.service_id)
             .field("generation", &self.generation)
             .field("scope", &self.scope_id)
+            .field("owner", &self.owner)
+            .field("active_leases", &self.active_lease_count())
             .finish_non_exhaustive()
+    }
+}
+
+/// A lease that protects one resolved service registration until it is
+/// dropped.
+///
+/// A lease is acquired by [`Scope::resolve_leased`](crate::Scope::resolve_leased)
+/// and released exactly once, when the lease is dropped. While at least one
+/// lease exists, an effect drain for that registration waits for the count to
+/// reach zero; the registration is already removed from future resolution by
+/// then, so the lease protects the value an existing caller is using rather
+/// than new admission.
+///
+/// A lease does not block synchronous reads. It carries no reference to the
+/// scope registry lock and does not need to be returned explicitly.
+#[derive(Debug)]
+pub struct ServiceLease {
+    name: &'static str,
+    service_id: ServiceId,
+    generation: Generation,
+    scope_id: ScopeId,
+    owner: OwnerId,
+    state: Arc<LeaseState>,
+}
+
+impl ServiceLease {
+    /// Returns the stable name of the leased service.
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Returns the identity of the leased registration.
+    pub const fn id(&self) -> ServiceId {
+        self.service_id
+    }
+
+    /// Returns the generation of the leased registration.
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Returns the scope that owns the leased registration.
+    pub const fn scope_id(&self) -> ScopeId {
+        self.scope_id
+    }
+
+    /// Returns the activation that owns the leased registration.
+    pub const fn owner_id(&self) -> OwnerId {
+        self.owner
+    }
+
+    /// Returns the number of active leases on the registration, including this
+    /// lease.
+    pub fn active_lease_count(&self) -> usize {
+        self.state.active.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ServiceLease {
+    fn drop(&mut self) {
+        self.state.release();
+    }
+}
+
+/// A typed service snapshot together with the lease that protects it.
+///
+/// This is the result of [`Scope::resolve_leased`](crate::Scope::resolve_leased).
+/// The lease is released when this value is dropped; use [`Self::into_parts`]
+/// when the handle and lease need different lifetimes.
+pub struct LeasedService<T: ?Sized + Send + Sync + 'static> {
+    handle: ServiceHandle<T>,
+    lease: ServiceLease,
+}
+
+impl<T: ?Sized + Send + Sync + 'static> LeasedService<T> {
+    pub(crate) fn new(handle: ServiceHandle<T>, lease: ServiceLease) -> Self {
+        Self { handle, lease }
+    }
+
+    /// Returns the borrowed service handle.
+    pub const fn handle(&self) -> &ServiceHandle<T> {
+        &self.handle
+    }
+
+    /// Returns the borrowed lease.
+    pub const fn lease(&self) -> &ServiceLease {
+        &self.lease
+    }
+
+    /// Splits the value into its handle and its lease.
+    pub fn into_parts(self) -> (ServiceHandle<T>, ServiceLease) {
+        (self.handle, self.lease)
+    }
+
+    /// Returns the leased value.
+    pub fn value(&self) -> &T {
+        self.handle.value()
+    }
+}
+
+impl<T: ?Sized + Send + Sync + 'static> Deref for LeasedService<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.handle.value()
+    }
+}
+
+impl<T: ?Sized + Send + Sync + 'static> fmt::Debug for LeasedService<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LeasedService")
+            .field("handle", &self.handle)
+            .field("lease", &self.lease)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LeaseState {
+    active: AtomicUsize,
+    retired: AtomicBool,
+    waiter: Mutex<Option<Waker>>,
+}
+
+impl LeaseState {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            retired: AtomicBool::new(false),
+            waiter: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn try_acquire(&self) -> bool {
+        if self.retired.load(Ordering::Acquire) {
+            return false;
+        }
+        self.active.fetch_add(1, Ordering::AcqRel);
+        if self.retired.load(Ordering::Acquire) {
+            self.release();
+            return false;
+        }
+        true
+    }
+
+    fn release(&self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let waker = lock_waiter(&self.waiter).take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    pub(crate) fn wait(self: &Arc<Self>) -> LeaseWait {
+        LeaseWait {
+            state: Arc::clone(self),
+        }
+    }
+}
+
+pub(crate) struct LeaseWait {
+    state: Arc<LeaseState>,
+}
+
+impl Future for LeaseWait {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        let mut waiter = lock_waiter(&self.state.waiter);
+        if self.state.active_count() == 0 {
+            *waiter = None;
+            Poll::Ready(())
+        } else {
+            *waiter = Some(context.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+fn lock_waiter(waiter: &Mutex<Option<Waker>>) -> std::sync::MutexGuard<'_, Option<Waker>> {
+    match waiter.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -181,7 +402,9 @@ pub(crate) struct ServiceEntry {
     pub(crate) value: Arc<dyn Any + Send + Sync>,
     pub(crate) owner: Weak<ScopeState>,
     pub(crate) owner_id: ScopeId,
+    pub(crate) owner_activation: OwnerId,
     pub(crate) generation: Generation,
+    pub(crate) lease_state: Arc<LeaseState>,
 }
 
 impl ServiceEntry {
@@ -190,6 +413,8 @@ impl ServiceEntry {
         value: Arc<T>,
         owner: Weak<ScopeState>,
         owner_id: ScopeId,
+        owner_activation: OwnerId,
+        generation: Generation,
     ) -> Self
     where
         T: ?Sized + Send + Sync + 'static,
@@ -204,7 +429,9 @@ impl ServiceEntry {
             value: Arc::new(value),
             owner,
             owner_id,
-            generation: Generation::allocate(),
+            owner_activation,
+            generation,
+            lease_state: Arc::new(LeaseState::new()),
         }
     }
 
@@ -226,7 +453,24 @@ impl ServiceEntry {
             service_id: self.id,
             generation: self.generation,
             scope_id: self.owner_id,
+            owner: self.owner_activation,
+            lease_state: Arc::clone(&self.lease_state),
             value,
         })
+    }
+
+    pub(crate) fn lease(&self) -> Option<ServiceLease> {
+        self.lease_state.try_acquire().then(|| ServiceLease {
+            name: self.name,
+            service_id: self.id,
+            generation: self.generation,
+            scope_id: self.owner_id,
+            owner: self.owner_activation,
+            state: Arc::clone(&self.lease_state),
+        })
+    }
+
+    pub(crate) fn retire(&self) {
+        self.lease_state.retire();
     }
 }

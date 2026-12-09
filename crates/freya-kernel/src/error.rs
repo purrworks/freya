@@ -4,7 +4,8 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::id::ScopeId;
+use crate::id::{Generation, OwnerId, PluginId, ScopeId};
+use crate::lifecycle::PluginState;
 
 /// A stable, machine-readable classification for a [`KernelError`].
 ///
@@ -31,6 +32,24 @@ pub enum KernelErrorCode {
     /// The requested scope ID is not part of this scope tree, usually because
     /// the scope has already been closed or belongs to another tree.
     ScopeNotFound,
+    /// A plugin attempted to resolve a service that its descriptor did not
+    /// declare as a required or optional injection.
+    UndeclaredService,
+    /// A required service was not available when a plugin tried to mount.
+    DependencyUnavailable,
+    /// A plugin with the same [`PluginId`] is already mounted or loading.
+    DuplicatePlugin,
+    /// A plugin's load step failed. The original failure is kept as the
+    /// source error and cleanup failures are reported separately.
+    PluginLoadFailed,
+    /// A lifecycle or effect group operation was requested in a state that
+    /// does not permit it.
+    InvalidStateTransition,
+    /// One or more asynchronous effect cleanups failed during drain.
+    EffectDrainFailed,
+    /// A drain was not driven by this caller because another driver already
+    /// owns the cleanup.
+    DrainSkipped,
     /// An internal kernel invariant failed. This code indicates a bug rather
     /// than a caller error.
     InternalStateError,
@@ -46,6 +65,13 @@ impl KernelErrorCode {
             Self::DuplicateService => "DUPLICATE_SERVICE",
             Self::ScopeClosed => "SCOPE_CLOSED",
             Self::ScopeNotFound => "SCOPE_NOT_FOUND",
+            Self::UndeclaredService => "UNDECLARED_SERVICE",
+            Self::DependencyUnavailable => "DEPENDENCY_UNAVAILABLE",
+            Self::DuplicatePlugin => "DUPLICATE_PLUGIN",
+            Self::PluginLoadFailed => "PLUGIN_LOAD_FAILED",
+            Self::InvalidStateTransition => "INVALID_STATE_TRANSITION",
+            Self::EffectDrainFailed => "EFFECT_DRAIN_FAILED",
+            Self::DrainSkipped => "DRAIN_SKIPPED",
             Self::InternalStateError => "INTERNAL_STATE_ERROR",
         }
     }
@@ -116,6 +142,72 @@ pub enum KernelError {
         /// The missing scope ID.
         scope: ScopeId,
     },
+    /// A plugin tried to resolve a service outside its declared injections.
+    UndeclaredService {
+        /// The plugin whose context rejected the resolution.
+        plugin: PluginId,
+        /// The stable service name that was requested.
+        service: &'static str,
+        /// The scope bound to the plugin context.
+        scope: ScopeId,
+    },
+    /// A required service was unavailable when the plugin tried to mount.
+    DependencyUnavailable {
+        /// The plugin whose requirement could not be satisfied.
+        plugin: PluginId,
+        /// The stable name of the missing required service.
+        service: &'static str,
+        /// The scope in which the requirement was checked.
+        scope: ScopeId,
+    },
+    /// A plugin with this identity is already mounted or is currently loading.
+    DuplicatePlugin {
+        /// The plugin identity that is already present.
+        plugin: PluginId,
+    },
+    /// A plugin load failed after the activation transaction had started.
+    PluginLoadFailed {
+        /// The plugin whose load failed.
+        plugin: PluginId,
+        /// The generation that failed to become active.
+        generation: Generation,
+        /// The original load or publication failure.
+        source: Box<KernelError>,
+        /// Cleanup failures collected while rolling back the activation. They
+        /// do not replace the original failure.
+        cleanup: Vec<KernelError>,
+    },
+    /// A plugin lifecycle operation was not legal from the current state.
+    InvalidStateTransition {
+        /// The plugin whose state rejected the operation.
+        plugin: PluginId,
+        /// The state observed before the operation.
+        from: PluginState,
+        /// The state the operation tried to enter.
+        to: PluginState,
+    },
+    /// An effect drain finished with one or more cleanup failures.
+    EffectDrainFailed {
+        /// The plugin that owned the effect group.
+        plugin: PluginId,
+        /// The activation that owned the effect group.
+        owner: OwnerId,
+        /// The generation that owned the effect group.
+        generation: Generation,
+        /// Every cleanup failure, in drain order. Cleanup continued after a
+        /// failure, so this list may contain more than one entry.
+        failures: Vec<KernelError>,
+    },
+    /// A drain was skipped because another caller was already draining the
+    /// same effect group.
+    DrainSkipped {
+        /// The plugin that owned the effect group.
+        plugin: PluginId,
+        /// The activation that owned the effect group.
+        owner: OwnerId,
+        /// The generation that owned the effect group.
+        generation: Generation,
+    },
     /// An internal invariant failed.
     InternalState {
         /// A stable description of the failed invariant.
@@ -133,6 +225,13 @@ impl KernelError {
             Self::DuplicateService { .. } => KernelErrorCode::DuplicateService,
             Self::ScopeClosed { .. } => KernelErrorCode::ScopeClosed,
             Self::ScopeNotFound { .. } => KernelErrorCode::ScopeNotFound,
+            Self::UndeclaredService { .. } => KernelErrorCode::UndeclaredService,
+            Self::DependencyUnavailable { .. } => KernelErrorCode::DependencyUnavailable,
+            Self::DuplicatePlugin { .. } => KernelErrorCode::DuplicatePlugin,
+            Self::PluginLoadFailed { .. } => KernelErrorCode::PluginLoadFailed,
+            Self::InvalidStateTransition { .. } => KernelErrorCode::InvalidStateTransition,
+            Self::EffectDrainFailed { .. } => KernelErrorCode::EffectDrainFailed,
+            Self::DrainSkipped { .. } => KernelErrorCode::DrainSkipped,
             Self::InternalState { .. } => KernelErrorCode::InternalStateError,
         }
     }
@@ -187,6 +286,82 @@ impl KernelError {
         Self::ScopeNotFound { scope }
     }
 
+    pub(crate) const fn undeclared_service(
+        plugin: PluginId,
+        service: &'static str,
+        scope: ScopeId,
+    ) -> Self {
+        Self::UndeclaredService {
+            plugin,
+            service,
+            scope,
+        }
+    }
+
+    pub(crate) const fn dependency_unavailable(
+        plugin: PluginId,
+        service: &'static str,
+        scope: ScopeId,
+    ) -> Self {
+        Self::DependencyUnavailable {
+            plugin,
+            service,
+            scope,
+        }
+    }
+
+    pub(crate) const fn duplicate_plugin(plugin: PluginId) -> Self {
+        Self::DuplicatePlugin { plugin }
+    }
+
+    pub(crate) fn plugin_load_failed(
+        plugin: PluginId,
+        generation: Generation,
+        source: KernelError,
+        cleanup: Vec<KernelError>,
+    ) -> Self {
+        Self::PluginLoadFailed {
+            plugin,
+            generation,
+            source: Box::new(source),
+            cleanup,
+        }
+    }
+
+    pub(crate) const fn invalid_state_transition(
+        plugin: PluginId,
+        from: PluginState,
+        to: PluginState,
+    ) -> Self {
+        Self::InvalidStateTransition { plugin, from, to }
+    }
+
+    pub(crate) fn effect_drain_failed(
+        plugin: PluginId,
+        owner: OwnerId,
+        generation: Generation,
+        failures: Vec<KernelError>,
+    ) -> Self {
+        Self::EffectDrainFailed {
+            plugin,
+            owner,
+            generation,
+            failures,
+        }
+    }
+
+    pub(crate) const fn drain_skipped(
+        plugin: PluginId,
+        owner: OwnerId,
+        generation: Generation,
+    ) -> Self {
+        Self::DrainSkipped {
+            plugin,
+            owner,
+            generation,
+        }
+    }
+
     pub(crate) const fn internal_state(detail: &'static str) -> Self {
         Self::InternalState { detail }
     }
@@ -229,6 +404,57 @@ impl fmt::Display for KernelError {
             ),
             Self::ScopeClosed { scope } => write!(formatter, "scope {scope} is closed"),
             Self::ScopeNotFound { scope } => write!(formatter, "scope {scope} was not found"),
+            Self::UndeclaredService {
+                plugin,
+                service,
+                scope,
+            } => write!(
+                formatter,
+                "{plugin} did not declare service `{service}` for resolution in {scope}"
+            ),
+            Self::DependencyUnavailable {
+                plugin,
+                service,
+                scope,
+            } => write!(
+                formatter,
+                "required service `{service}` for {plugin} is unavailable in {scope}"
+            ),
+            Self::DuplicatePlugin { plugin } => write!(formatter, "{plugin} is already present"),
+            Self::PluginLoadFailed {
+                plugin,
+                generation,
+                source,
+                cleanup,
+            } => write!(
+                formatter,
+                "{plugin} failed to load at {generation} with `{source}` and {} cleanup failure(s)",
+                cleanup.len()
+            ),
+            Self::InvalidStateTransition { plugin, from, to } => write!(
+                formatter,
+                "{plugin} cannot transition from {} to {}",
+                from.as_str(),
+                to.as_str()
+            ),
+            Self::EffectDrainFailed {
+                plugin,
+                owner,
+                generation,
+                failures,
+            } => write!(
+                formatter,
+                "{plugin} activation {owner} at {generation} failed to drain {} cleanup effect(s)",
+                failures.len()
+            ),
+            Self::DrainSkipped {
+                plugin,
+                owner,
+                generation,
+            } => write!(
+                formatter,
+                "drain for {plugin} activation {owner} at {generation} was already owned by another driver"
+            ),
             Self::InternalState { detail } => {
                 write!(formatter, "internal kernel state error: {detail}")
             }
@@ -236,4 +462,11 @@ impl fmt::Display for KernelError {
     }
 }
 
-impl Error for KernelError {}
+impl Error for KernelError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::PluginLoadFailed { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}

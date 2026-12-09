@@ -1,9 +1,11 @@
 //! Kernel-owned identifiers used by services, scopes and generations.
 //!
-//! The identifiers are opaque outside the kernel: callers receive them from
-//! registration and scope operations rather than constructing them. Their
-//! [`Display`](std::fmt::Display) forms are stable, prefixed and intended for
-//! diagnostics.
+//! Most identifiers are opaque outside the kernel: callers receive them from
+//! registration, activation and scope operations rather than constructing
+//! them. [`OwnerId`] and [`Generation`] also expose explicit allocation so a
+//! host can construct an [`EffectGroup`](crate::EffectGroup) without a running
+//! kernel. Their [`Display`](std::fmt::Display) forms are stable, prefixed and
+//! intended for diagnostics.
 //!
 //! Simpler than a new dependency, allocation uses a process-wide atomic
 //! counter. Values therefore remain comparable and unique across every kernel
@@ -16,6 +18,68 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The stable identity of one plugin in a kernel.
+///
+/// A plugin ID is a name chosen by the package that ships the plugin. It is
+/// not allocated by the kernel and does not change across a reload, so it is
+/// the key used for duplicate detection and for routing mount, unload and
+/// reload requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PluginId(&'static str);
+
+impl PluginId {
+    /// Creates a plugin identity from its stable package name.
+    ///
+    /// Names should be unique within a kernel and stable across process
+    /// restarts, for example `"freya.runtime.event_log"`.
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    /// Returns the stable plugin name.
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for PluginId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "plugin:{}", self.0)
+    }
+}
+
+/// The identity of one plugin activation.
+///
+/// A fresh owner is allocated for every load, including a reload. It is
+/// recorded on every registration the activation creates so that publication
+/// and revocation can remove exactly the registrations owned by one
+/// activation rather than matching registrations by name alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OwnerId(u64);
+
+impl OwnerId {
+    /// Allocates a fresh process-wide owner identity.
+    ///
+    /// The kernel allocates owners during activation. This constructor is
+    /// public so hosts and tests can construct an [`EffectGroup`](crate::EffectGroup)
+    /// without a running kernel; two calls never return the same owner.
+    pub fn allocate() -> Self {
+        Self(NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Returns the process-wide numeric form of this owner.
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for OwnerId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "owner:{}", self.0)
+    }
+}
 
 /// The identity of one scope in a scope tree.
 ///
@@ -69,7 +133,13 @@ impl fmt::Display for ServiceId {
 pub struct Generation(u64);
 
 impl Generation {
-    pub(crate) fn allocate() -> Self {
+    /// Allocates a fresh process-wide generation.
+    ///
+    /// The kernel allocates a generation for every mount and reload. Hosts and
+    /// tests may allocate one when constructing an [`EffectGroup`](crate::EffectGroup)
+    /// without a running kernel; equal generations always mean the same
+    /// registration because the counter only moves forward.
+    pub fn allocate() -> Self {
         Self(NEXT_GENERATION.fetch_add(1, Ordering::Relaxed))
     }
 }

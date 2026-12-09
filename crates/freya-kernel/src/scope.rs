@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use crate::error::KernelError;
-use crate::id::ScopeId;
-use crate::service::{ServiceEntry, ServiceHandle, ServiceKey};
+use crate::id::{Generation, OwnerId, ScopeId, ServiceId};
+use crate::service::{LeasedService, ServiceEntry, ServiceHandle, ServiceKey};
 
 type ServiceMap = BTreeMap<&'static str, Arc<ServiceEntry>>;
 type BridgeMap = BTreeMap<&'static str, Arc<BridgeEntry>>;
@@ -198,6 +198,8 @@ impl Scope {
             value,
             Arc::downgrade(&self.state),
             self.id(),
+            OwnerId::allocate(),
+            Generation::allocate(),
         ));
         let handle = entry.handle::<T>()?;
         write_lock(&self.state.services).insert(key.name(), entry);
@@ -241,9 +243,13 @@ impl Scope {
             value,
             Arc::downgrade(&self.state),
             self.id(),
+            OwnerId::allocate(),
+            Generation::allocate(),
         ));
         let handle = entry.handle::<T>()?;
-        let _previous = write_lock(&self.state.services).insert(key.name(), entry);
+        if let Some(previous) = write_lock(&self.state.services).insert(key.name(), entry) {
+            previous.retire();
+        }
 
         Ok(handle)
     }
@@ -271,7 +277,9 @@ impl Scope {
         self.ensure_open()?;
 
         let _existing = self.local_entry_required::<T>(key)?;
-        let _removed = write_lock(&self.state.services).remove(key.name());
+        if let Some(removed) = write_lock(&self.state.services).remove(key.name()) {
+            removed.retire();
+        }
 
         Ok(())
     }
@@ -301,6 +309,201 @@ impl Scope {
     {
         let entry = self.resolve_entry(key)?;
         entry.handle::<T>()
+    }
+
+    /// Resolves `key` and acquires a lease that protects the registration
+    /// until the returned value is dropped.
+    ///
+    /// This has the same visibility and type rules as [`Scope::resolve`], but
+    /// it additionally fails with
+    /// [`KernelErrorCode::ServiceNotFound`](crate::KernelErrorCode::ServiceNotFound)
+    /// when the registration was retired between lookup and lease acquisition.
+    /// A registration is retired when it is replaced, unregistered, revoked by
+    /// an effect group or cleared by scope closure; a concurrent drain then
+    /// waits for every lease that was already acquired.
+    ///
+    /// Acquiring a lease does not block synchronous reads or later
+    /// resolutions. Resolution still takes only short read locks; the lease
+    /// state uses one atomic counter and a waker slot.
+    pub fn resolve_leased<T>(&self, key: ServiceKey<T>) -> Result<LeasedService<T>, KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let entry = self.resolve_entry(key)?;
+        let lease = entry
+            .lease()
+            .ok_or_else(|| KernelError::service_not_found(key.name(), self.id()))?;
+        let handle = entry.handle::<T>()?;
+        Ok(LeasedService::new(handle, lease))
+    }
+
+    /// Returns the number of active leases on a registration owned by this
+    /// exact scope.
+    ///
+    /// `None` means this scope no longer holds a local registration with that
+    /// identity, which is also what an already revoked registration reports.
+    /// Handles and leases that still exist report their own count through
+    /// [`ServiceHandle::active_lease_count`](crate::ServiceHandle::active_lease_count)
+    /// and [`ServiceLease::active_lease_count`](crate::ServiceLease::active_lease_count).
+    pub fn active_lease_count(&self, service: ServiceId) -> Option<usize> {
+        read_lock(&self.state.services)
+            .values()
+            .find(|entry| entry.id == service)
+            .map(|entry| entry.lease_state.active_count())
+    }
+
+    pub(crate) fn stage_service<T>(
+        &self,
+        key: ServiceKey<T>,
+        value: Arc<T>,
+        owner: OwnerId,
+        generation: Generation,
+    ) -> Result<Arc<ServiceEntry>, KernelError>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.ensure_open()?;
+        Ok(Arc::new(ServiceEntry::new(
+            key.name(),
+            value,
+            Arc::downgrade(&self.state),
+            self.id(),
+            owner,
+            generation,
+        )))
+    }
+
+    pub(crate) fn publish_staged(
+        &self,
+        entries: &[Arc<ServiceEntry>],
+        retire_owners: &[OwnerId],
+    ) -> Result<(), KernelError> {
+        let _mutation = self.mutation_guard();
+        self.ensure_open()?;
+
+        let mut staged_names = BTreeMap::new();
+        for entry in entries {
+            if staged_names.insert(entry.name, entry.id).is_some() {
+                return Err(KernelError::duplicate_service(
+                    entry.name,
+                    self.id(),
+                    self.id(),
+                ));
+            }
+        }
+
+        for entry in entries {
+            if let Some(existing) = self.visible_entry(entry.name) {
+                if !retire_owners.contains(&existing.owner_activation) {
+                    return Err(KernelError::duplicate_service(
+                        entry.name,
+                        self.id(),
+                        existing.owner_id,
+                    ));
+                }
+            }
+        }
+
+        let mut services = write_lock(&self.state.services);
+        services.retain(|_, entry| {
+            if retire_owners.contains(&entry.owner_activation) {
+                entry.retire();
+                false
+            } else {
+                true
+            }
+        });
+        for entry in entries {
+            services.insert(entry.name, Arc::clone(entry));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn remove_registration(&self, name: &'static str, service: ServiceId) -> bool {
+        let mut services = write_lock(&self.state.services);
+        let matches = services
+            .get(name)
+            .map(|entry| entry.id == service)
+            .unwrap_or(false);
+        if matches {
+            if let Some(removed) = services.remove(name) {
+                removed.retire();
+            }
+        }
+        matches
+    }
+
+    pub(crate) fn resolve_declaration(
+        &self,
+        name: &'static str,
+        type_id: TypeId,
+        type_name: &'static str,
+        excluded_owner: Option<OwnerId>,
+    ) -> Result<Arc<ServiceEntry>, KernelError> {
+        self.ensure_open()?;
+
+        let mut visible_scopes = Vec::new();
+        let mut cursor = Some(self);
+        while let Some(scope) = cursor {
+            visible_scopes.push(scope.id());
+
+            if let Some(entry) = scope.local_entry(name) {
+                if excluded_owner != Some(entry.owner_activation) {
+                    if entry.type_id == type_id {
+                        return Ok(entry);
+                    }
+                    return Err(KernelError::service_type_mismatch(
+                        name,
+                        type_name,
+                        entry.type_name,
+                        self.id(),
+                    ));
+                }
+            }
+
+            if let Some(bridge) = scope.bridge_entry(name) {
+                if let Some(entry) =
+                    scope.lookup_bridged_declaration(&bridge, name, type_id, type_name)?
+                {
+                    return Ok(entry);
+                }
+            }
+
+            if scope.visibility() == ScopeVisibility::Isolated {
+                break;
+            }
+            cursor = scope.state.parent.as_ref();
+        }
+
+        if let Some(registered_in) = self.find_outside_registration(name, &visible_scopes) {
+            return Err(KernelError::service_outside_scope(
+                name,
+                self.id(),
+                registered_in,
+            ));
+        }
+
+        Err(KernelError::service_not_found(name, self.id()))
+    }
+
+    fn visible_entry(&self, name: &'static str) -> Option<Arc<ServiceEntry>> {
+        let mut cursor = Some(self);
+        while let Some(scope) = cursor {
+            if let Some(entry) = scope.local_entry(name) {
+                return Some(entry);
+            }
+            if let Some(bridge) = scope.bridge_entry(name) {
+                if let Some(entry) = live_bridge_entry(&bridge) {
+                    return Some(entry);
+                }
+            }
+            if scope.visibility() == ScopeVisibility::Isolated {
+                break;
+            }
+            cursor = scope.state.parent.as_ref();
+        }
+        None
     }
 
     /// Explicitly bridges one service from `source` into this scope.
@@ -369,7 +572,7 @@ impl Scope {
                 return;
             }
 
-            clear_map(&self.state.services);
+            retire_map(&self.state.services);
             clear_map(&self.state.bridges);
             self.state.index.remove(self.id());
 
@@ -495,6 +698,39 @@ impl Scope {
             return Err(KernelError::service_type_mismatch(
                 key.name(),
                 key.type_name(),
+                entry.type_name,
+                self.id(),
+            ));
+        }
+
+        Ok(Some(entry))
+    }
+
+    fn lookup_bridged_declaration(
+        &self,
+        bridge: &BridgeEntry,
+        name: &'static str,
+        type_id: TypeId,
+        type_name: &'static str,
+    ) -> Result<Option<Arc<ServiceEntry>>, KernelError> {
+        let entry = match live_bridge_entry(bridge) {
+            Some(entry) => entry,
+            None => return Ok(None),
+        };
+
+        if bridge.type_id != type_id {
+            return Err(KernelError::service_type_mismatch(
+                name,
+                type_name,
+                bridge.type_name,
+                self.id(),
+            ));
+        }
+
+        if entry.type_id != type_id {
+            return Err(KernelError::service_type_mismatch(
+                name,
+                type_name,
                 entry.type_name,
                 self.id(),
             ));
@@ -663,4 +899,12 @@ fn live_bridge_entry(bridge: &BridgeEntry) -> Option<Arc<ServiceEntry>> {
 
 fn clear_map<T>(lock: &RwLock<BTreeMap<&'static str, T>>) {
     write_lock(lock).clear();
+}
+
+fn retire_map(lock: &RwLock<ServiceMap>) {
+    let mut services = write_lock(lock);
+    for entry in services.values() {
+        entry.retire();
+    }
+    services.clear();
 }

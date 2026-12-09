@@ -6,10 +6,11 @@
 </p>
 
 This document describes the architecture freya is being built towards. The workspace and crate
-boundaries exist, and the kernel currently implements the typed, scoped service registry. Plugin
-lifecycle, dependency scheduling, effects, live events, the runtime, the Lua host and desktop
-behaviour are not implemented yet. As code lands, this document must describe the actual tree and
-contracts rather than the plan.
+boundaries exist. The kernel currently implements the typed, scoped service registry, service
+leases, reversible effects, transactional plugin activation and a minimal `mount` / `unload` /
+`reload` supervisor. Pending dependency scheduling, live events, diagnostics, the runtime, the Lua
+host and desktop behaviour are not implemented yet. As code lands, this document must describe the
+actual tree and contracts rather than the plan.
 
 Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit +
 Tauri** form the host and capability foundation. **Lua 5.4** implements both applications and
@@ -90,6 +91,14 @@ Its responsibilities are:
 - Reversible effects with synchronous revocation and asynchronous drain.
 - Generations and leases so replacement does not free a service while an old call still uses it.
 - Scoped live events and deterministic lifecycle diagnostics.
+
+The implemented kernel slice covers service, dependency, lifecycle, activation, effect and
+generation/lease responsibilities, with dependency scheduling limited to mount-time required and
+optional checks. `Plugin::load` receives a restricted `PluginContext`; its service registrations
+stay staged until the whole activation can be published atomically. Replacing a generation keeps old
+handles and leases valid while the old effect group drains in reverse registration order. A missing
+required dependency fails the mount; this slice does not queue `PENDING` plugins or wake waiters.
+Drain has no kernel timer, so the supervisor above the kernel owns timeout policy.
 
 A child scope may represent an app or instance, but those words remain runtime concepts. Scope
 visibility is not a substitute for capability authorization.

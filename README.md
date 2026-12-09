@@ -42,9 +42,10 @@ and Clippy with warnings denied.
 ## Status
 
 Early implementation stage. The four Rust crates and verification gates exist. The kernel now
-provides a typed, scoped service registry; plugin lifecycle, dependency scheduling, effects, live
-events, the runtime, the Lua host and desktop APIs are still being built. The target architecture is
-in [docs/architecture.md](docs/architecture.md).
+provides a typed, scoped service registry, service leases, reversible effects, transactional plugin
+activation and a minimal `mount` / `unload` / `reload` supervisor. Pending dependency scheduling,
+live events, diagnostics, the runtime, the Lua host and desktop APIs are still being built. The
+target architecture is in [docs/architecture.md](docs/architecture.md).
 
 ## License
 
