@@ -7,22 +7,21 @@
 
 > 芙蕾雅（Freyja）的战车由两只猫牵引。harness，取其最古老的本义——挽具。
 
-`freya` 是一个可插拔的 persona agent 桌面应用，构建在
+`freya` 是一个本地 AI 应用平台，构建在
 [purr-kit](https://github.com/purrworks/purr-kit) 之上。它从两个母体各取一个思想：
 
-- 来自 **purr-kit**：模型调用、工具执行、能力收窄和沙箱边界是已经解决的问题。persona 是
-  数据——一条 system 消息和一个技能目录——不需要为它生成或编译任何代码。
+- 来自 **purr-kit**：模型调用、工具执行、能力收窄和沙箱边界是已经解决的问题。应用组合
+  这些能力；Persona 只是 Chat App 使用的数据，不是平台顶层抽象。
 - 来自 **DeepSeek Harness**：一切都是插件。模型适配器、工具来源、会话日志，乃至 agent
   循环本身，都是同一套机制之下的插件，可以从配置中替换。没有一个需要打补丁的特权核心。
 
-桌面外壳使用 **Tauri 2**。受信任的 TypeScript 工作台承载相互隔离的 **TypeScript /
-JavaScript 界面插件**；UI 无关的 Rust runtime 拥有会话，并直接调用插件内核。agent 和
-工具插件使用 **Luau** 编写（经由 `mlua`）：Lua 状态限制脚本能执行什么，purr-kit 的能力
-限制工具能接触什么。界面插件通过 runtime 提供的带版本、带能力检查的 API 调用工具，而
-不是直接进入 Luau。
+桌面外壳使用 **Tauri 2**。受信任的 TypeScript 工作台承载隔离的 App 和插件 UI。Rust
+Kernel 与 Runtime 拥有服务、应用、实例和运行；**Lua 5.4** 同时实现可启动 App 和应用层
+Plugin。一个 Package 可以包含 Lua Host 半部和可选 TypeScript Web 半部，但二者不共享脚本
+Realm，也不能绕过带能力检查的 Runtime API。
 
-一个 persona 就是一份组合清单（bundle manifest）：一个模型、一条 system 消息、一个技能
-目录和一串插件。更换 persona 不需要改动任何 Rust 代码。
+Chat 是第一个参考 App；第二个非聊天 App 用来验证宿主是通用 AI 应用平台，而不是限定
+Persona 的 Harness。
 
 ## 命名
 
@@ -34,11 +33,13 @@ crates.io 上裸名 `freya` 是一个无关的 GUI 库，因此发布的库 crat
 
 先运行 `pnpm install` 安装 JavaScript 工具链，再运行 `make fmt`，使用 `rustfmt` 格式化
 Rust，并使用 Prettier 格式化文档和 Web 源码。运行 `make fmt-check` 可以只检查而不修改
-文件。
+文件。运行 `make ci` 可以执行当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试和禁止
+警告的 Clippy。
 
 ## 状态
 
-设计阶段。目标架构见 [docs/architecture.md](docs/architecture.md)；尚无代码落地。
+Workspace 骨架阶段。四个 Rust crate 和验证门禁已经存在，但尚无功能平台 API。目标架构见
+[docs/architecture.md](docs/architecture.md)。
 
 ## 许可证
 

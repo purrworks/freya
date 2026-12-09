@@ -1,0 +1,12 @@
+[package]
+name = "freya-plugins"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+freya-kernel = { path = "../freya-kernel" }
+
+[lints]
+workspace = true
