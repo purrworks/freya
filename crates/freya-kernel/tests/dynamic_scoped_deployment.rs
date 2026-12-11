@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use freya_kernel::{
@@ -51,6 +51,46 @@ impl PluginFactory for TestFactory {
             load_body: Arc::clone(&self.load_body),
         }))
     }
+}
+
+struct PendingLoadPlugin {
+    descriptor: PluginDescriptor,
+    captured: Arc<Mutex<Option<PluginContext>>>,
+}
+
+impl Plugin for PendingLoadPlugin {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn load<'a>(&'a mut self, context: PluginContext) -> PluginFuture<'a> {
+        *lock(&self.captured) = Some(context);
+        Box::pin(std::future::pending())
+    }
+}
+
+struct PendingLoadFactory {
+    descriptor: PluginDescriptor,
+    captured: Arc<Mutex<Option<PluginContext>>>,
+}
+
+impl PluginFactory for PendingLoadFactory {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn create(&self) -> Result<Box<dyn Plugin>, KernelError> {
+        Ok(Box::new(PendingLoadPlugin {
+            descriptor: self.descriptor.clone(),
+            captured: Arc::clone(&self.captured),
+        }))
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn factory<F>(
@@ -615,6 +655,237 @@ fn closing_a_target_scope_cancels_its_operations_and_isolates_root_and_siblings(
         kernel.plugin_state_in(sibling.id(), &sibling_plugin),
         Some(PluginState::Active)
     );
+}
+
+#[test]
+fn closing_a_parent_reclaims_a_pending_scope_after_its_handle_is_dropped() {
+    let kernel = Kernel::new();
+    let parent = expect_ok(kernel.scope().create_child(ScopeVisibility::Isolated));
+    let target = expect_ok(parent.create_child(ScopeVisibility::Isolated));
+    let target_id = target.id();
+    let sibling = expect_ok(kernel.scope().create_child(ScopeVisibility::Isolated));
+    let root_key = runtime_key("test.dynamic.detached-root.service");
+    let sibling_key = runtime_key("test.dynamic.detached-sibling.service");
+    let root_plugin = PluginId::from_string(String::from("test.dynamic.detached-root"));
+    let sibling_plugin = PluginId::from_string(String::from("test.dynamic.detached-sibling"));
+    expect_ok(ready(
+        kernel.mount(
+            provider(
+                root_plugin.clone(),
+                PluginVersion::from_string(String::from("1.0.0")),
+                root_key.clone(),
+                1,
+            )
+            .0,
+        ),
+    ));
+    expect_ok(ready(
+        kernel.mount_in(
+            sibling.id(),
+            provider(
+                sibling_plugin.clone(),
+                PluginVersion::from_string(String::from("1.0.0")),
+                sibling_key.clone(),
+                2,
+            )
+            .0,
+        ),
+    ));
+
+    let plugin = PluginId::from_string(String::from("test.dynamic.detached-pending"));
+    let (factory, _created) = factory(
+        PluginDescriptor::new(
+            plugin.clone(),
+            PluginVersion::from_string(String::from("1.0.0")),
+        )
+        .require(runtime_key("test.dynamic.detached-pending.missing")),
+        |_context| Ok(()),
+    );
+    let mut mount = Box::pin(kernel.mount_in(target_id, factory));
+    poll_pending(&mut mount);
+
+    drop(mount);
+    drop(target);
+
+    parent.close();
+
+    assert!(
+        kernel.pending_operations().is_empty(),
+        "parent closure must remove the detached target's pending record"
+    );
+    assert_eq!(kernel.plugin_state_in(target_id, &plugin), None);
+    assert_eq!(
+        kernel.plugin_state_in(kernel.scope().id(), &root_plugin),
+        Some(PluginState::Active),
+        "closing the parent must not disturb the root scope"
+    );
+    assert_eq!(
+        kernel.plugin_state_in(sibling.id(), &sibling_plugin),
+        Some(PluginState::Active),
+        "closing the parent must not disturb an unrelated sibling"
+    );
+    assert_eq!(expect_ok(kernel.resolve(root_key)).value(), &1);
+    assert_eq!(expect_ok(sibling.resolve(sibling_key)).value(), &2);
+}
+
+#[test]
+fn dropping_a_target_handle_keeps_its_pending_record_for_parent_cleanup() {
+    let kernel = Kernel::new();
+    let parent = expect_ok(kernel.scope().create_child(ScopeVisibility::Isolated));
+    let target = expect_ok(parent.create_child(ScopeVisibility::Isolated));
+    let target_id = target.id();
+    let plugin = PluginId::from_string(String::from("test.dynamic.owned-target"));
+    let (factory, _created) = factory(
+        PluginDescriptor::new(
+            plugin.clone(),
+            PluginVersion::from_string(String::from("1.0.0")),
+        )
+        .require(runtime_key("test.dynamic.owned-target.missing")),
+        |_context| Ok(()),
+    );
+    let mut mount = Box::pin(kernel.mount_in(target_id, factory));
+    poll_pending(&mut mount);
+    drop(target);
+
+    assert_eq!(
+        expect_ok(kernel.pending_operations_in(target_id)).len(),
+        1,
+        "the record must keep the target scope owned after its external handle is dropped"
+    );
+
+    parent.close();
+    expect_code(
+        &expect_err(poll_ready(&mut mount)),
+        KernelErrorCode::OperationCancelled,
+    );
+    assert!(kernel.pending_operations().is_empty());
+    assert_eq!(kernel.plugin_state_in(target_id, &plugin), None);
+}
+
+#[test]
+fn closing_a_parent_cancels_a_live_mount_future() {
+    let kernel = Kernel::new();
+    let parent = expect_ok(kernel.scope().create_child(ScopeVisibility::Isolated));
+    let target = expect_ok(parent.create_child(ScopeVisibility::Isolated));
+    let target_id = target.id();
+    let plugin = PluginId::from_string(String::from("test.dynamic.live-pending"));
+    let (factory, _created) = factory(
+        PluginDescriptor::new(
+            plugin.clone(),
+            PluginVersion::from_string(String::from("1.0.0")),
+        )
+        .require(runtime_key("test.dynamic.live-pending.missing")),
+        |_context| Ok(()),
+    );
+    let mut mount = Box::pin(kernel.mount_in(target_id, factory));
+    poll_pending(&mut mount);
+
+    parent.close();
+
+    expect_code(
+        &expect_err(poll_ready(&mut mount)),
+        KernelErrorCode::OperationCancelled,
+    );
+    assert!(kernel.pending_operations().is_empty());
+    assert_eq!(kernel.plugin_state_in(target_id, &plugin), None);
+}
+
+#[test]
+fn dropping_a_mount_future_cancels_its_pending_operation() {
+    let kernel = Kernel::new();
+    let target = expect_ok(kernel.scope().create_child(ScopeVisibility::Isolated));
+    let target_id = target.id();
+    let plugin = PluginId::from_string(String::from("test.dynamic.abandoned-pending"));
+    let (factory, _created) = factory(
+        PluginDescriptor::new(
+            plugin.clone(),
+            PluginVersion::from_string(String::from("1.0.0")),
+        )
+        .require(runtime_key("test.dynamic.abandoned-pending.missing")),
+        |_context| Ok(()),
+    );
+    let mut mount = Box::pin(kernel.mount_in(target_id, factory));
+    poll_pending(&mut mount);
+    drop(mount);
+
+    assert!(
+        kernel.pending_operations().is_empty(),
+        "dropping the caller future must cancel its pending operation"
+    );
+    assert_eq!(kernel.plugin_state_in(target_id, &plugin), None);
+}
+
+#[test]
+fn dropping_a_loading_mount_future_removes_the_record_without_late_publication() {
+    let kernel = Kernel::new();
+    let target = expect_ok(kernel.scope().create_child(ScopeVisibility::Isolated));
+    let target_id = target.id();
+    let plugin = PluginId::from_string(String::from("test.dynamic.loading-drop"));
+    let key = runtime_key("test.dynamic.loading-drop.service");
+    let captured = Arc::new(Mutex::new(None));
+    let factory: Arc<dyn PluginFactory> = Arc::new(PendingLoadFactory {
+        descriptor: PluginDescriptor::new(
+            plugin.clone(),
+            PluginVersion::from_string(String::from("1.0.0")),
+        )
+        .provide(key.clone()),
+        captured: Arc::clone(&captured),
+    });
+    let mut mount = Box::pin(kernel.mount_in(target_id, factory));
+    poll_pending(&mut mount);
+    assert_eq!(
+        kernel.plugin_state_in(target_id, &plugin),
+        Some(PluginState::Loading)
+    );
+    drop(mount);
+
+    assert!(kernel.pending_operations().is_empty());
+    assert_eq!(kernel.plugin_state_in(target_id, &plugin), None);
+    let context = expect_some(lock(&captured).take(), "the captured loading context");
+    let _late = expect_ok(context.register(key.clone(), Arc::new(99)));
+    expect_code(
+        &expect_err(target.resolve(key)),
+        KernelErrorCode::ServiceNotFound,
+    );
+}
+
+#[test]
+fn dropping_a_reload_future_keeps_the_current_generation() {
+    let kernel = Kernel::new();
+    let root = kernel.scope().id();
+    let plugin = PluginId::from_string(String::from("test.dynamic.abandoned-reload"));
+    let key = runtime_key("test.dynamic.abandoned-reload.service");
+    let missing = runtime_key("test.dynamic.abandoned-reload.missing");
+    let first = expect_ok(ready(
+        kernel.mount(
+            provider(
+                plugin.clone(),
+                PluginVersion::from_string(String::from("1.0.0")),
+                key,
+                7,
+            )
+            .0,
+        ),
+    ));
+    let (replacement, _created) = factory(
+        PluginDescriptor::new(
+            plugin.clone(),
+            PluginVersion::from_string(String::from("2.0.0")),
+        )
+        .require(missing),
+        |_context| Ok(()),
+    );
+    let mut reload = Box::pin(kernel.reload(replacement));
+    poll_pending(&mut reload);
+    drop(reload);
+
+    assert!(kernel.pending_operations().is_empty());
+    let current = expect_some(
+        kernel.plugin_handle_in(root, &plugin),
+        "the unchanged active generation",
+    );
+    assert_eq!(current.generation(), first.generation());
+    assert_eq!(current.state(), PluginState::Active);
 }
 
 #[test]

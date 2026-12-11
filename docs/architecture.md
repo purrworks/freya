@@ -137,6 +137,11 @@ policies only use the services visible from, and the declarations owned by, the 
 foreign or closed scope returns `SCOPE_NOT_FOUND`, and a scope close cancels its pending operations
 and revokes its activations, services and subscriptions without touching the root or siblings.
 `PendingOperation`, `PluginHandle`, dependency steps and shutdown reports report their target scope.
+A plugin record owns a handle to its target provider scope, so dropping the host's scope handle does
+not detach a pending record from parent close cleanup. A caller that drops a `mount_in` or
+`reload_in` future cancels the operation that future started: a pending mount is removed, a current
+reload generation keeps serving, and a loaded but uncommitted generation cannot publish later. The
+kernel does not claim to interrupt work a plugin started outside its load future.
 
 Live events are typed by name, payload type and dispatch mode together. Notify, transform and
 intercept chains run sequentially in subscription order, so a slow handler is backpressure rather

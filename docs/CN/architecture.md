@@ -123,7 +123,10 @@ Scope；根 Scope 的 `mount`、`reload`、`unload` 与 `cancel_pending` 仍是�
 Pending 原因与 Provider 策略只使用目标 Scope 可见的服务与该 Scope 拥有的声明；外部或已关闭
 Scope 返回 `SCOPE_NOT_FOUND`；Scope 关闭会取消其 Pending Operation，并撤销其 Activation、
 服务与订阅，不影响 Root 或 Sibling。`PendingOperation`、`PluginHandle`、依赖步骤与 Shutdown
-报告都会报告目标 Scope。
+报告都会报告目标 Scope。插件记录持有目标 Provider Scope 的句柄，因此宿主丢弃 Scope 句柄后，
+Pending 记录仍能被父级 Close 找到并清理。调用方丢弃 `mount_in` 或 `reload_in` Future 会取消该
+Future 启动的 Operation：Pending Mount 被移除，Reload 的当前 Generation 继续服务，已加载但
+未提交的 Generation 不会迟到发布。Kernel 不声称能中断插件在 Load Future 之外启动的工作。
 
 实时事件由名称、Payload 类型与分发模式共同确定。Notify、Transform 与 Intercept 链按订阅顺序串行
 执行，慢 Handler 形成背压而不是隐藏任务。订阅默认隔离到精确 Scope，需显式选择 Subtree；关闭

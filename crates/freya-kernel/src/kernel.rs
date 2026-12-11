@@ -308,7 +308,7 @@ impl Kernel {
         let _scope = self.inner.scope.find_scope(target).ok()?;
         lock(&self.inner.plugins)
             .get(&(target, plugin.borrow().clone()))
-            .map(|record| record.handle(target))
+            .map(PluginRecord::handle)
     }
 
     /// Returns a snapshot of the event registry counters.
@@ -421,7 +421,8 @@ impl Kernel {
     ///
     /// This is the convenience entry for a kernel-wide plugin. Use
     /// [`Kernel::mount_in`] to deploy the same plugin identity into a
-    /// child app or instance scope.
+    /// child app or instance scope. Dropping the returned future cancels the
+    /// operation it started, exactly as for [`Kernel::mount_in`].
     pub async fn mount(
         &self,
         factory: Arc<dyn PluginFactory>,
@@ -456,6 +457,13 @@ impl Kernel {
     /// A cancelled pending mount fails with
     /// [`KernelErrorCode::OperationCancelled`](crate::KernelErrorCode::OperationCancelled)
     /// and removes the record.
+    ///
+    /// The record owns a handle to its target provider scope, so dropping the
+    /// caller's scope handle does not detach the record from parent close
+    /// cleanup. Dropping the returned future cancels the operation it owns;
+    /// a pending mount is removed and a load that was already polled cannot
+    /// publish afterwards. The kernel does not claim to interrupt work a
+    /// plugin started outside its load future.
     pub async fn mount_in(
         &self,
         target: ScopeId,
@@ -466,9 +474,10 @@ impl Kernel {
         let plugin_id = factory.descriptor().id();
         let key = (provider.id(), plugin_id.clone());
         let operation = self.begin_operation(&provider, factory, OperationKind::Mount)?;
-        let _result = self
-            .drive_operation(key, operation, DriveMode::Wait)
-            .await?;
+        let mut caller = CallerOperation::new(self, key.clone(), operation);
+        let result = self.drive_operation(key, operation, DriveMode::Wait).await;
+        caller.disarm();
+        let _result = result?;
         let _settled = self.settle_pending().await;
         match self.plugin_handle_in(target, &plugin_id) {
             Some(handle) => Ok(handle),
@@ -502,31 +511,7 @@ impl Kernel {
         P: Borrow<PluginId>,
     {
         let key = (target, plugin.borrow().clone());
-        let (watch, remove_record) = {
-            let _commit = lock(&self.inner.commit);
-            let mut plugins = lock(&self.inner.plugins);
-            match plugins.get_mut(&key) {
-                Some(record) => {
-                    let operation = match record.operation.take() {
-                        Some(operation) => operation,
-                        None => return false,
-                    };
-                    (operation.watch, record.current.is_none())
-                }
-                None => return false,
-            }
-        };
-        if remove_record {
-            let _commit = lock(&self.inner.commit);
-            let mut plugins = lock(&self.inner.plugins);
-            let _removed = plugins.remove(&key);
-        }
-        // Wakers run outside every kernel lock: a waker may schedule an
-        // executor that re-enters the kernel.
-        if let Some(watch) = watch {
-            watch.cancel();
-        }
-        true
+        self.inner.cancel_operation(&key, None)
     }
 
     /// Unloads one plugin from the root provider scope.
@@ -708,6 +693,9 @@ impl Kernel {
     /// [`KernelErrorCode::PluginLoadFailed`](crate::KernelErrorCode::PluginLoadFailed).
     /// A second reload while one is pending fails with
     /// [`KernelErrorCode::ReloadAlreadyPending`](crate::KernelErrorCode::ReloadAlreadyPending).
+    /// Dropping the returned future cancels only the operation it started; a
+    /// current generation stays active and a never-published replacement does
+    /// not publish later.
     pub async fn reload_in(
         &self,
         target: ScopeId,
@@ -747,9 +735,12 @@ impl Kernel {
         let plugin_id = factory.descriptor().id();
         let key = (provider.id(), plugin_id);
         let operation = self.begin_operation(&provider, factory, OperationKind::Reload)?;
+        let mut caller = CallerOperation::new(self, key.clone(), operation);
         let result = self
             .drive_operation(key.clone(), operation, DriveMode::Wait)
-            .await?;
+            .await;
+        caller.disarm();
+        let result = result?;
         let (handle, previous_activation) = match result {
             OperationResult::Replaced { handle, previous } => (handle, previous),
             OperationResult::Activated(_) | OperationResult::Pending => {
@@ -1053,6 +1044,7 @@ impl Kernel {
                 plugins.insert(
                     key,
                     PluginRecord {
+                        provider: provider.clone(),
                         factory,
                         descriptor,
                         generation,
@@ -1101,6 +1093,7 @@ impl Kernel {
                 plugins.insert(
                     key,
                     PluginRecord {
+                        provider: provider.clone(),
                         factory,
                         descriptor: descriptor.clone(),
                         generation,
@@ -1125,7 +1118,7 @@ impl Kernel {
         mode: DriveMode,
     ) -> Result<OperationResult, KernelError> {
         loop {
-            let (descriptor, excluded, strict_scope, factory) = {
+            let (descriptor, excluded, strict_scope, factory, provider) = {
                 let _commit = lock(&self.inner.commit);
                 let mut plugins = lock(&self.inner.plugins);
                 let record = match plugins.get_mut(&key) {
@@ -1153,13 +1146,10 @@ impl Kernel {
                     slot.excluded_owner,
                     strict_scope,
                     Arc::clone(&record.factory),
+                    record.provider.clone(),
                 )
             };
 
-            let provider = match self.inner.scope.find_scope(key.0) {
-                Ok(scope) => scope,
-                Err(_) => return Err(KernelError::operation_cancelled(key.1, operation)),
-            };
             let watch = self.inner.scope.index().watch(required_names(&descriptor));
             let missing =
                 match self.dependency_status(&provider, &descriptor, excluded, !strict_scope) {
@@ -2194,6 +2184,44 @@ impl fmt::Debug for PluginShutdownReport {
 
 type PluginKey = (ScopeId, PluginId);
 
+/// Cancels the caller-owned operation when its future is dropped.
+///
+/// A mount or reload future can be abandoned while its operation waits for a
+/// dependency or while `Plugin::load` is being polled. Without this guard the
+/// record would stay `PENDING` or `LOADING` with no future to drive it. The
+/// guard holds the kernel state directly, so dropping the future runs the
+/// cleanup synchronously; dropping a load future still cannot claim to kill
+/// work a plugin started outside that future.
+struct CallerOperation {
+    inner: Arc<KernelInner>,
+    key: PluginKey,
+    operation: OperationId,
+    armed: bool,
+}
+
+impl CallerOperation {
+    fn new(kernel: &Kernel, key: PluginKey, operation: OperationId) -> Self {
+        Self {
+            inner: Arc::clone(&kernel.inner),
+            key,
+            operation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CallerOperation {
+    fn drop(&mut self) {
+        if self.armed {
+            let _cancelled = self.inner.cancel_operation(&self.key, Some(self.operation));
+        }
+    }
+}
+
 struct KernelInner {
     scope: Scope,
     events: Arc<EventRegistry>,
@@ -2273,6 +2301,47 @@ impl KernelInner {
                 failures: Vec::new(),
             });
         }
+    }
+
+    /// Cancels one recorded operation, optionally requiring a specific
+    /// operation identity.
+    ///
+    /// A caller-driven mount or reload uses this from its RAII guard: dropping
+    /// the future cancels exactly the operation it started, removes a
+    /// never-activated record and wakes any waiter. A missing or already
+    /// completed operation is a no-op.
+    fn cancel_operation(&self, key: &PluginKey, expected: Option<OperationId>) -> bool {
+        let watch = {
+            let _commit = lock(&self.commit);
+            let mut plugins = lock(&self.plugins);
+            let record = match plugins.get_mut(key) {
+                Some(record) => record,
+                None => return false,
+            };
+            let matches = record
+                .operation
+                .as_ref()
+                .map(|operation| expected.map(|id| operation.id == id).unwrap_or(true))
+                .unwrap_or(false);
+            if !matches {
+                return false;
+            }
+            let operation = match record.operation.take() {
+                Some(operation) => operation,
+                None => return false,
+            };
+            let remove_record = record.current.is_none();
+            if remove_record {
+                let _removed = plugins.remove(key);
+            }
+            operation.watch
+        };
+        // Wakers run outside every kernel lock: a waker may schedule an
+        // executor that re-enters the kernel.
+        if let Some(watch) = watch {
+            watch.cancel();
+        }
+        true
     }
 
     fn cancel_all_operations(&self) {
@@ -2380,6 +2449,7 @@ struct ShutdownActivation {
 }
 
 struct PluginRecord {
+    provider: Scope,
     factory: Arc<dyn PluginFactory>,
     descriptor: PluginDescriptor,
     generation: Generation,
@@ -2397,13 +2467,13 @@ impl PluginRecord {
         }
     }
 
-    fn handle(&self, scope_id: ScopeId) -> PluginHandle {
+    fn handle(&self) -> PluginHandle {
         let generation = match &self.current {
             Some(current) => current.generation,
             None => self.generation,
         };
         PluginHandle {
-            scope_id,
+            scope_id: self.provider.id(),
             plugin: self.descriptor.id(),
             version: self.descriptor.version(),
             generation,
