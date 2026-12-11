@@ -45,9 +45,10 @@ Rust 服务和注册机制的受限视图。
 ## 职责边界
 
 ```text
-Tauri 与 TypeScript
-  |-- 桌面窗口和受信任工作台
-  |-- 沙箱化 App 与插件 UI
+前端适配器
+  |-- Tauri 桌面窗口和受信任 TypeScript 工作台
+  |-- 规划中的 TUI 通过直接 Rust 调用渲染
+  |-- 沙箱化桌面 Web UI
   |
   v
 freya-runtime
@@ -435,7 +436,7 @@ Lua table 伪造。
 
 ## App、Instance 与 UI
 
-App 可以包含 Lua Host 半部与可选 TypeScript Web 半部：
+App 可以包含 Lua Host 半部、前端无关的语义 UI 贡献和可选 TypeScript Web 半部：
 
 ```text
 research-app/
@@ -445,12 +446,15 @@ research-app/
 ```
 
 二者共享包身份、版本和逻辑生命周期，但不共享 JavaScript 或 Lua Realm。Web 半部仍在沙箱
-中运行，并使用 Runtime Broker。
+中运行，并在桌面前端使用 Runtime Broker。
 
-Lua App 不操作 DOM。它注册 page、panel、command、tool renderer、设置和审批处理器等描述。
-Broker 给 UI 调用附加不可伪造的 App 和 Instance 身份，并在卸载时撤销。
+Lua App 不操作 DOM 或终端后端。它注册 page、panel、command、tool renderer、设置和审批处理器
+等描述。语义描述是前端无关的；可选 TypeScript Bundle 明确只属于桌面端，TUI 绝不执行它。
+Package 声明支持的前端能力和语义降级。Broker 给 UI 调用附加不可伪造的 App 和 Instance 身份，
+并在卸载时撤销。
 
-通用平台操作使用与 App 无关的 Tauri command：
+通用平台操作在不同前端中都与 App 无关。Tauri 适配器映射为 Command 和 Channel；TUI 直接调用
+同一 Runtime 契约：
 
 ```text
 list_apps
@@ -570,7 +574,8 @@ Host 暴露当前生命周期、等待中的依赖、活跃 generation、任务�
 4. **Service Bridge**：`provide` / `inject`、有作用域 proxy、generation 和依赖重载。
 5. **工具与模型切片**：一个 Lua 工具、一个 Fake Provider 和一个 Lua 默认 Loop。
 6. **App Runtime**：App、Instance、Run、通用 EventLog 和投影。
-7. **Tauri 集成**：通用 App Command、Channel 和 TypeScript Chat UI。
+7. **前端集成**：通用 App 操作和流、Tauri 参考 UI，以及后续 TUI 无需修改 Host 即可消费的
+   前端无关语义 UI 契约。
 8. **Capability 完整化**：CallContext 传播、存储隔离和委托权限。
 9. **第二个参考 App**：Research 或 Automation，证明 Runtime 不依赖聊天。
 10. **Worker Realm**：只有不可信 App 产生真实需求时才实现独立进程隔离。
@@ -585,8 +590,9 @@ Lua Chat App
   -> Fake LLM Provider
   -> Lua 工具
   -> Rust capability 检查
-  -> Tauri Channel
-  -> TypeScript UI
+  -> Runtime Stream
+  -> Tauri 参考 UI
+  -> 后续 TUI 复用同一 Runtime 契约
   -> 卸载插件
   -> 验证工具、事件、任务和 UI 权限全部消失
 ```

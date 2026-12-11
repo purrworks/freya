@@ -11,22 +11,26 @@ leases, reversible effects, transactional plugin activation with per-activation 
 declared service publication, dependency scheduling with pending operations and provider-change
 policies, scoped live events with staged subscriptions and handler-lease drain, cancellable drains
 and coordinated shutdown, plus a `mount` / `unload` / `reload` supervisor with `cancel_pending` and
-`settle_pending`. The runtime, the Lua host and desktop behaviour are not implemented yet. As code
+`settle_pending`. The runtime, the Lua host and frontend adapters are not implemented yet. As code
 lands, this document must describe the actual tree and contracts rather than the plan.
 
-Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit +
-Tauri** form the host and capability foundation. **Lua 5.4** implements both applications and
-application-level plugins. **TypeScript** implements the trusted desktop workspace and sandboxed web
-UI contributions.
+Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit**
+form the UI-independent host and capability foundation. **Lua 5.4** implements both applications and
+application-level plugins. **Tauri 2 + TypeScript** provide one desktop frontend; a planned **TUI**
+provides another. Neither frontend is the platform's privileged composition root.
 
 ## Layering
 
 ```text
-Tauri 2 desktop shell
-  |-- trusted TypeScript workspace and app launcher
-  |-- sandboxed TypeScript / JavaScript app and plugin UI
+Replaceable frontend adapters
+  |-- Tauri 2 desktop
+  |     |-- trusted TypeScript workspace and app launcher
+  |     `-- sandboxed TypeScript / JavaScript web UI
   |
-  | versioned Commands / Channels / Events
+  `-- TUI (planned)
+        `-- terminal rendering through direct Rust calls
+  |
+  | shared RuntimeHandle, versioned DTOs and ordered streams
   v
 freya-runtime
   |-- AppManager / AppInstance / Run
@@ -58,8 +62,9 @@ purr-kit
 
 The central boundary is:
 
-> Rust owns authority, lifecycle and execution; Lua owns application behaviour; TypeScript owns web
-> presentation.
+> Rust owns authority, lifecycle and execution; Lua owns application behaviour; replaceable
+> frontends own presentation. Tauri and TUI consume the same application contract and neither owns
+> app logic.
 
 ## Platform object model
 
@@ -154,13 +159,18 @@ promoted into the bilingual architecture and Lua host documents before implement
 - Installing, launching and stopping apps through host-provided package services.
 - AppInstance and Run supervision, cancellation and deadlines.
 - Generic durable EventLogs and versioned Projections.
-- The UI broker and app-scoped storage namespaces.
+- The presentation broker and app-scoped storage namespaces.
 - Guarded tool dispatch with a full CallContext.
 - Job and Subagent services.
-- Versioned DTOs consumed by Tauri and other future adapters.
+- Versioned DTOs and streams consumed by Tauri, TUI and future adapters.
+
+Every frontend uses the same application-neutral operations: query apps and instances, send app
+commands, subscribe to ordered events, cancel runs and resolve approvals. Runtime DTOs do not
+contain Tauri channels, WebView objects, DOM nodes or terminal-rendering types. Transport
+serialization lives in the frontend adapter.
 
 The runtime drives the kernel and Lua host but does not access Lua state directly. It does not
-implement the default agent loop, prompt policy or app-specific workflows.
+implement the default agent loop, prompt policy, app-specific workflows or frontend layout policy.
 
 ## Lua host
 
@@ -182,7 +192,8 @@ Core responsibilities:
 Trusted host plugins may share a realm for composition. Apps have independent realms by default.
 Effect isolation is not a security boundary between apps.
 
-Lua apps do not access Tauri, the DOM or raw purr-kit objects. They call scoped Host APIs.
+Lua apps do not access Tauri, the DOM, terminal backends or raw purr-kit objects. They call scoped
+Host APIs and frontend-neutral application contracts.
 
 ## Apps and plugins use the same Lua foundation
 
@@ -202,7 +213,26 @@ research-app/
 ```
 
 The halves share package identity, version and logical lifecycle. They do not share a JavaScript or
-Lua realm. The web half uses the sandboxed runtime broker.
+Lua realm. The web half uses the sandboxed runtime broker on the desktop frontend.
+
+## Presentation contract and frontend capabilities
+
+The portable application contract consists of typed app commands, queries, durable events and
+versioned projections. A frontend renders those without knowing how Lua or purr-kit implements them.
+
+UI contributions are split by capability:
+
+- **Semantic contributions** describe pages, panels, commands, tool results, approvals and
+  structured data without HTML, CSS or terminal types. Frontends may provide their own renderer for
+  these shared contributions.
+- **Desktop web contributions** are optional TypeScript bundles. They use the desktop sandbox broker
+  and are not loaded or executed by the TUI.
+- A package declares which frontend capabilities it supports. An unsupported rich UI is reported
+  explicitly or replaced by a documented semantic fallback; the host never pretends that Web code
+  ran in the terminal.
+
+Tauri and TUI share app identity, runtime authorization and lifecycle. They do not create separate
+plugin managers or separate app instances merely because their rendering technology differs.
 
 The default agent loop, prompt assembly, tools and compaction are Lua plugins. Chat is a Lua app.
 Research or Automation is a second reference app used to detect accidental chat-specific host
@@ -226,9 +256,11 @@ Those belong to Freya's guarded runtime pipeline.
 Caller identity is preserved through service calls. A high-privilege callee does not implicitly
 widen a low-privilege caller's grants. Manifest capability requests are not grants.
 
-## Desktop IPC and UI isolation
+## Frontend adapters and isolation
 
-Tauri commands are generic platform operations such as launching apps, sending app commands,
+### Tauri desktop
+
+Tauri commands expose generic platform operations such as launching apps, sending app commands,
 cancelling runs and resolving approvals. Installing an app must not require a new Rust command.
 
 - **Commands** carry request/response operations.
@@ -241,6 +273,14 @@ realm. They receive no Node.js or direct Tauri IPC.
 
 The broker binds message ports to unforgeable package and instance identities, validates schemas and
 revokes authority on unload. Tauri window ACL does not replace app-level runtime authorization.
+
+### Terminal UI
+
+The TUI adapter calls `freya-runtime` directly and renders the same commands, queries, event streams
+and projections. It does not emulate Tauri IPC or execute TypeScript plugin bundles. Semantic UI
+contributions may be shared; unsupported web-only capabilities are reported explicitly. Terminal
+capability and prompt policy belong to the TUI adapter, while app authorization remains in the
+runtime.
 
 ## Durable state and projections
 
@@ -260,8 +300,9 @@ loop.
 ```text
 apps/
   desktop/
-    src/                    trusted TypeScript workspace and UI extension host
-    src-tauri/              freya-desktop: Tauri adapter and composition root
+    src/                    trusted TypeScript workspace and web extension host
+    src-tauri/              freya-desktop: Tauri adapter and desktop composition root
+  tui/                      planned terminal adapter and renderer
 crates/
   freya-kernel/             Context, Scope, Service, Plugin, Effect and live events
   freya-lua-host/           Lua 5.4 Realms, loaders, async bridge and Lua SDK
@@ -301,8 +342,9 @@ artifacts or formatting-gate inputs.
 2. Implement kernel services, scopes, transactional lifecycle and reversible effects.
 3. Implement Lua Realms, App Managed loading, value conversion and the async bridge.
 4. Connect guarded tools and a fake inference provider; run a Lua default loop.
-5. Add AppInstance, Run, EventLog and Projection with a minimal desktop workspace.
-6. Add the complete Lua app/plugin package lifecycle and sandboxed UI broker.
-7. Run Chat and a second non-chat reference app on the unchanged host.
-8. Add Job and Subagent services, hot reload and comprehensive fault/security testing.
-9. Add Worker Sandboxed realms only when untrusted apps justify the process boundary.
+5. Add AppInstance, Run, EventLog, Projection and the frontend-neutral application contract.
+6. Add the Tauri reference adapter, complete Lua app/plugin lifecycle and sandboxed web UI broker.
+7. Run Chat and a second non-chat reference app on the unchanged host and shared semantic UI.
+8. Add the TUI adapter against the unchanged runtime contract, then Job and Subagent services.
+9. Add hot reload, comprehensive fault/security testing and Worker Sandboxed realms only when
+   untrusted apps justify the process boundary.

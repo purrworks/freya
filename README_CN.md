@@ -15,10 +15,11 @@
 - 来自 **DeepSeek Harness**：一切都是插件。模型适配器、工具来源、会话日志，乃至 agent
   循环本身，都是同一套机制之下的插件，可以从配置中替换。没有一个需要打补丁的特权核心。
 
-桌面外壳使用 **Tauri 2**。受信任的 TypeScript 工作台承载隔离的 App 和插件 UI。Rust
-Kernel 与 Runtime 拥有服务、应用、实例和运行；**Lua 5.4** 同时实现可启动 App 和应用层
-Plugin。一个 Package 可以包含 Lua Host 半部和可选 TypeScript Web 半部，但二者不共享脚本
-Realm，也不能绕过带能力检查的 Runtime API。
+展示层是可替换的：**Tauri 2** 桌面适配器承载受信任的 TypeScript 工作台和隔离的 Web UI；
+规划中的 **TUI** 适配器通过直接 Rust 调用复用同一 Runtime。Rust Kernel 与 Runtime 拥有服务、
+应用、实例和运行；**Lua 5.4** 同时实现可启动 App 和应用层 Plugin。一个 Package 可以包含
+Lua Host 半部和可选 TypeScript Web 半部，但二者不共享脚本 Realm，也不能绕过带能力检查的
+Runtime API。Web 专属 UI 是显式桌面能力，不是所有前端都必须满足的要求。
 
 Chat 是第一个参考 App；第二个非聊天 App 用来验证宿主是通用 AI 应用平台，而不是限定
 Persona 的 Harness。

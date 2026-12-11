@@ -17,11 +17,13 @@
   session log and the agent loop itself are plugins behind one mechanism, replaceable from
   configuration. There is no privileged core to patch.
 
-The desktop shell uses **Tauri 2**. A trusted TypeScript workspace hosts isolated app and plugin UI
-contributions. The Rust kernel and runtime own services, apps, instances and runs, while **Lua 5.4**
+Presentation is replaceable. A **Tauri 2** desktop adapter hosts a trusted TypeScript workspace and
+isolated web UI contributions; a planned **TUI** adapter will use the same runtime through direct
+Rust calls. The Rust kernel and runtime own services, apps, instances and runs, while **Lua 5.4**
 implements both launchable apps and application-level plugins. A package may combine a Lua host half
 with an optional TypeScript web half without sharing a script realm or bypassing the
-capability-checked runtime API.
+capability-checked runtime API. Web-only UI is an explicit desktop capability, not a requirement for
+every frontend.
 
 Chat is the first reference app; a second non-chat app validates that the host is a general AI
 application platform rather than a persona-specific harness.

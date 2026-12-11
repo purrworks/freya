@@ -10,21 +10,25 @@
 插件激活、服务声明的发布校验、带 Pending Operation 与 Provider 变化策略的依赖调度、带暂存
 订阅与 Handler Lease Drain 的有作用域实时事件、可取消 Drain 与协同 Shutdown，以及带
 `cancel_pending` 与 `settle_pending` 的 `mount` / `unload` / `reload` Supervisor。Runtime、
-Lua Host 和桌面行为尚未实现。代码继续落地后，本文必须描述真实的目录和契约，而不是继续
+Lua Host 和前端适配器尚未实现。代码继续落地后，本文必须描述真实的目录和契约，而不是继续
 描述计划。
 
-Freya 是本地 AI 应用平台，不是限定 Persona 的 Agent 或 CLI。**Rust + purr-kit + Tauri**
-构成宿主和能力基础；**Lua 5.4** 实现应用与应用层插件；**TypeScript** 实现受信任桌面工作台
-和沙箱化 Web UI。
+Freya 是本地 AI 应用平台，不是限定 Persona 的 Agent 或 CLI。**Rust + purr-kit** 构成 UI 无关
+的宿主和能力基础；**Lua 5.4** 实现应用与应用层插件；**Tauri 2 + TypeScript** 提供一种桌面
+前端；规划中的 **TUI** 提供另一种。任何前端都不是平台特权组合根。
 
 ## 分层
 
 ```text
-Tauri 2 桌面外壳
-  |-- 受信任 TypeScript 工作台与 App Launcher
-  |-- 沙箱化 TypeScript / JavaScript App 和插件 UI
+可替换前端适配器
+  |-- Tauri 2 桌面端
+  |     |-- 受信任 TypeScript 工作台与 App Launcher
+  |     `-- 沙箱化 TypeScript / JavaScript Web UI
   |
-  | 带版本 Commands / Channels / Events
+  `-- TUI（规划中）
+        `-- 通过直接 Rust 调用进行终端渲染
+  |
+  | 共享 RuntimeHandle、带版本 DTO 和有序流
   v
 freya-runtime
   |-- AppManager / AppInstance / Run
@@ -56,7 +60,8 @@ purr-kit
 
 核心边界：
 
-> Rust 拥有权限、生命周期和执行；Lua 拥有应用行为；TypeScript 拥有 Web 展示。
+> Rust 拥有权限、生命周期和执行；Lua 拥有应用行为；可替换前端拥有展示。Tauri 与 TUI 消费
+> 同一应用契约，任何前端都不拥有 App 逻辑。
 
 ## 平台对象模型
 
@@ -137,13 +142,17 @@ Capability 授权。
 - 通过 Host Package Service 安装、启动和停止 App。
 - AppInstance 与 Run 监督、取消和 deadline。
 - 通用持久 EventLog 和带版本 Projection。
-- UI Broker 和 App 私有存储命名空间。
+- Presentation Broker 和 App 私有存储命名空间。
 - 携带完整 CallContext 的 Guarded Tool Dispatcher。
 - Job 与 Subagent 服务。
-- 供 Tauri 和未来适配器使用的带版本 DTO。
+- 供 Tauri、TUI 和未来适配器使用的带版本 DTO 与流。
+
+所有前端使用同一套应用无关操作：查询 App 与 Instance、发送 App Command、订阅有序事件、取消
+Run 和处理审批。Runtime DTO 不包含 Tauri Channel、WebView 对象、DOM Node 或终端渲染类型。
+传输序列化由前端适配器负责。
 
 Runtime 驱动 Kernel 和 Lua Host，但不直接访问 Lua State，也不实现默认 Agent Loop、Prompt
-策略或 App 专属工作流。
+策略、App 专属工作流或前端布局策略。
 
 ## Lua Host
 
@@ -163,7 +172,8 @@ Runtime 驱动 Kernel 和 Lua Host，但不直接访问 Lua State，也不实现
 受信任 Host 插件可以共享 Realm 进行组合；App 默认使用独立 Realm。Effect 隔离不是 App 间
 安全边界。
 
-Lua App 不访问 Tauri、DOM 或裸 purr-kit 对象，只调用有作用域的 Host API。
+Lua App 不访问 Tauri、DOM、终端后端或裸 purr-kit 对象，只调用有作用域的 Host API 和前端无关
+的应用契约。
 
 ## App 与 Plugin 共用 Lua 基础
 
@@ -181,8 +191,24 @@ research-app/
   `-- web/index.tsx
 ```
 
-两个半部共享包身份、版本和逻辑生命周期，但不共享 JavaScript 或 Lua Realm。Web 半部使用
-沙箱化 Runtime Broker。
+两个半部共享包身份、版本和逻辑生命周期，但不共享 JavaScript 或 Lua Realm。Web 半部在桌面
+前端使用沙箱化 Runtime Broker。
+
+## 展示契约与前端能力
+
+可移植应用契约由带类型 App Command、查询、持久事件和带版本 Projection 组成。前端渲染这些
+契约，不需要了解 Lua 或 purr-kit 的实现。
+
+UI 贡献按能力分开：
+
+- **语义贡献**描述页面、面板、命令、工具结果、审批和结构化数据，不包含 HTML、CSS 或终端
+  类型。前端可以为这些共享贡献提供自己的渲染器。
+- **桌面 Web 贡献**是可选 TypeScript Bundle，使用桌面沙箱 Broker，TUI 不加载或执行它们。
+- Package 显式声明支持哪些前端能力。不支持的富 UI 必须明确报告，或使用有文档的语义降级；
+  Host 不能假装 Web 代码已经在终端执行。
+
+Tauri 与 TUI 共享 App 身份、Runtime 授权和生命周期，不会因为渲染技术不同就建立第二套插件
+管理器或额外创建 App Instance。
 
 默认 Agent Loop、Prompt 组装、工具和 Compaction 是 Lua Plugin；Chat 是 Lua App。Research 或
 Automation 是第二个参考 App，用于发现 Host 中意外隐藏的聊天假设。
@@ -204,9 +230,11 @@ Freya Guarded Runtime Pipeline。
 服务调用保留调用者身份。高权限被调用方不会隐式扩大低权限调用者授权；Manifest 中的
 Capability 请求不等于授权。
 
-## 桌面 IPC 与 UI 隔离
+## 前端适配器与隔离
 
-Tauri Command 是启动 App、发送 App 命令、取消 Run 和处理审批等通用平台操作。安装 App 不应
+### Tauri 桌面端
+
+Tauri Command 暴露启动 App、发送 App 命令、取消 Run 和处理审批等通用平台操作。安装 App 不应
 要求新增 Rust Command。
 
 - **Commands** 承载请求—响应操作。
@@ -218,6 +246,12 @@ WebView 中，绝不进入受信任工作台的 JavaScript Realm，也没有 Nod
 
 Broker 把消息 Port 绑定到不可伪造的 Package/Instance 身份，校验 Schema，并在卸载时撤销权限。
 Tauri Window ACL 不能替代 Runtime 的 App 级授权。
+
+### 终端 UI
+
+TUI 适配器直接调用 `freya-runtime`，渲染相同的命令、查询、事件流和 Projection，不模拟
+Tauri IPC，也不执行 TypeScript 插件 Bundle。语义 UI 贡献可以共享；Web 专属能力不受支持时
+必须明确报告。终端能力与 Prompt 策略属于 TUI 适配器，App 授权仍由 Runtime 负责。
 
 ## 持久状态与 Projection
 
@@ -235,8 +269,9 @@ EventLog 保存完整消息、工具结果和工作流迁移等语义事实。�
 ```text
 apps/
   desktop/
-    src/                    受信任 TypeScript 工作台和 UI 扩展宿主
-    src-tauri/              freya-desktop：Tauri 适配器与组合根
+    src/                    受信任 TypeScript 工作台和 Web 扩展宿主
+    src-tauri/              freya-desktop：Tauri 适配器与桌面组合根
+  tui/                      规划中的终端适配器与渲染器
 crates/
   freya-kernel/             Context、Scope、Service、Plugin、Effect 和实时事件
   freya-lua-host/           Lua 5.4 Realm、加载器、异步桥和 Lua SDK
@@ -274,8 +309,8 @@ make ci
 2. 实现 Kernel Service、Scope、事务生命周期和可逆 Effect。
 3. 实现 Lua Realm、App Managed 加载、值转换和异步桥。
 4. 接入 Guarded Tool 和 Fake Inference Provider，运行 Lua 默认 Loop。
-5. 增加 AppInstance、Run、EventLog、Projection 和最小桌面工作台。
-6. 完成 Lua App/Plugin Package 生命周期和沙箱 UI Broker。
-7. 在不修改 Host 的情况下运行 Chat 和第二个非聊天参考 App。
-8. 增加 Job、Subagent、热重载以及完整故障与安全测试。
-9. 只有不可信 App 产生真实需求时才增加 Worker Sandboxed Realm。
+5. 增加 AppInstance、Run、EventLog、Projection 和前端无关应用契约。
+6. 增加 Tauri 参考适配器，完成 Lua App/Plugin 生命周期和沙箱 Web UI Broker。
+7. 在不修改 Host 和共享语义 UI 的情况下运行 Chat 与第二个非聊天参考 App。
+8. 在不修改 Runtime 契约的情况下增加 TUI 适配器，然后加入 Job 与 Subagent 服务。
+9. 增加热重载、完整故障与安全测试；只有不可信 App 产生真实需求时才增加 Worker Sandboxed Realm。
