@@ -150,9 +150,30 @@ fn assert_dependencies(crate_name: &str, expected: &[&str]) {
 fn workspace_crates_use_only_the_permitted_dependency_directions() {
     assert_workspace_members();
     assert_dependencies("freya-kernel", &[]);
-    assert_dependencies("freya-lua-host", &["freya-kernel"]);
-    assert_dependencies("freya-runtime", &["freya-kernel", "freya-lua-host"]);
-    assert_dependencies("freya-plugins", &["freya-kernel"]);
+    assert_dependencies(
+        "freya-lua-host",
+        &[
+            "async-trait",
+            "freya-kernel",
+            "mlua",
+            "purr-kit",
+            "serde_json",
+        ],
+    );
+    assert_dependencies(
+        "freya-runtime",
+        &[
+            "freya-kernel",
+            "freya-lua-host",
+            "freya-plugins",
+            "purr-kit",
+            "serde_json",
+        ],
+    );
+    assert_dependencies(
+        "freya-plugins",
+        &["async-trait", "freya-kernel", "purr-kit"],
+    );
 }
 
 #[test]

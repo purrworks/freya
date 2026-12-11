@@ -5,8 +5,11 @@
   <a href="lua-host.md">简体中文</a>
 </p>
 
-状态：目标设计。`freya-lua-host` Crate 边界已经存在，但本文描述的 Lua Host API 与行为尚未
-实现。
+状态：目标设计，并已落地第一条切片。App Managed Realm、有界 Lua 包加载、`HostValue`、窄范围的
+`freya.context` / `freya.events` / `freya.tools` / `freya.llm` / `freya.app` SDK、服务与 Notify
+注册、purr-kit 工具列出以及指令/内存限制已实现。Host Trusted 与 Worker Sandboxed 模式、通用
+模块加载器、Coroutine/Stream 异步续体、存储/网络/进程 Capability、UI、Projection、Job、
+Subagent 以及目标 SDK 的其余部分尚未实现。Runtime 与架构文档精确描述已实现的垂直切片。
 
 本文定义 `freya-lua-host`：Rust 权限体系与 Lua 应用行为之间的边界。上层应用架构仍见
 [architecture.md](architecture.md)。

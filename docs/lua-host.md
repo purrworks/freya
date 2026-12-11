@@ -5,8 +5,13 @@
   <a href="CN/lua-host.md">简体中文</a>
 </p>
 
-Status: target design. The `freya-lua-host` crate boundary exists, but none of the Lua host APIs or
-behaviour in this document is implemented yet.
+Status: target design with an implemented first slice. App Managed realms, bounded Lua package
+loading, `HostValue`, the narrow `freya.context` / `freya.events` / `freya.tools` / `freya.llm` /
+`freya.app` SDK, service and notify registration, purr-kit tool listing and instruction/memory
+limits exist. Host Trusted and Worker Sandboxed modes, the general module loader, coroutine/stream
+async continuations, storage/network/process capabilities, UI, projections, jobs, subagents and the
+rest of the target SDK are not implemented. The runtime and architecture documents describe the
+implemented vertical slice precisely.
 
 This document owns the design of `freya-lua-host`: the boundary between Rust's authority and Lua's
 application behaviour. The higher-level application architecture remains in

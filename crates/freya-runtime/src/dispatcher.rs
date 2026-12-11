@@ -1,0 +1,216 @@
+//! The runtime implementation of the Lua host capability seam.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+
+use freya_kernel::Cancellation;
+use freya_lua_host::{
+    CallContext, HostDispatcher, HostLlmRequest, HostLlmResponse, HostToolCall, HostValue,
+    LuaHostError, LuaHostErrorCode,
+};
+use purr_kit::inference::{FinishReason, ModelRef, ModelRequest};
+use purr_kit::message::{Content, Message, Part, ToolArguments, ToolName};
+use purr_kit::tool::CapSet;
+
+use crate::runtime::{AppInstance, RuntimeState};
+
+/// One runtime capability dispatcher shared by every Lua realm.
+pub(crate) struct RuntimeDispatcher {
+    pub(crate) state: Arc<RuntimeState>,
+}
+
+impl HostDispatcher for RuntimeDispatcher {
+    fn generate(
+        &self,
+        request: HostLlmRequest,
+        context: &CallContext,
+    ) -> Result<HostLlmResponse, LuaHostError> {
+        let instance: Arc<AppInstance> = self.state.running_instance(context)?;
+        if context.is_cancelled() {
+            return Err(cancelled("the model call was cancelled before dispatch"));
+        }
+
+        let model = match request.model {
+            Some(model) => Some(ModelRef::new(model).map_err(|error| {
+                LuaHostError::new(
+                    LuaHostErrorCode::ValueInvalid,
+                    format!("the requested model reference is invalid: {error}"),
+                )
+            })?),
+            None => None,
+        };
+        let mut messages = Vec::new();
+        if let Some(system) = request.system {
+            messages.push(Message::system(system));
+        }
+        messages.push(Message::user(request.prompt));
+        let model_request = ModelRequest {
+            model,
+            messages: messages.into(),
+            max_output_tokens: request.max_output_tokens,
+            ..ModelRequest::default()
+        };
+
+        let generated = block_on_cancellable(
+            self.state.provider.generate(model_request),
+            context.cancellation(),
+        )?;
+        let response = generated.map_err(|error| {
+            LuaHostError::new(
+                LuaHostErrorCode::HostFailed,
+                format!("the model provider failed: {error}"),
+            )
+        })?;
+        if context.is_cancelled() {
+            return Err(cancelled("the model result arrived after cancellation"));
+        }
+        if instance.is_stopped() {
+            return Err(LuaHostError::new(
+                LuaHostErrorCode::RealmClosed,
+                "the app instance stopped while the model call was running",
+            ));
+        }
+
+        let mut tool_calls = Vec::new();
+        for part in &response.message.content.0 {
+            if let Part::ToolCall { call } = part {
+                let arguments =
+                    HostValue::from_json_str(call.arguments.raw(), &self.state.value_limits)?;
+                tool_calls.push(HostToolCall {
+                    id: call.id.clone(),
+                    name: call.name.as_str().to_owned(),
+                    arguments,
+                });
+            }
+        }
+
+        Ok(HostLlmResponse {
+            text: response.message.content.as_text(),
+            model: response.model.as_str().to_owned(),
+            finish: finish_name(response.finish).to_owned(),
+            tool_calls,
+        })
+    }
+
+    fn invoke_tool(
+        &self,
+        name: &str,
+        arguments: &HostValue,
+        context: &CallContext,
+    ) -> Result<HostValue, LuaHostError> {
+        let instance: Arc<AppInstance> = self.state.running_instance(context)?;
+        if context.is_cancelled() {
+            return Err(cancelled("the tool call was cancelled before dispatch"));
+        }
+        let name = ToolName::new(name).map_err(|error| {
+            LuaHostError::new(
+                LuaHostErrorCode::ValueInvalid,
+                format!("the tool name is invalid: {error}"),
+            )
+        })?;
+        let json = arguments.to_json();
+        if !json.is_object() {
+            return Err(LuaHostError::new(
+                LuaHostErrorCode::ValueInvalid,
+                "tool arguments must be an object",
+            ));
+        }
+        let text = serde_json::to_string(&json).map_err(|error| {
+            LuaHostError::new(
+                LuaHostErrorCode::ValueInvalid,
+                format!("tool arguments are not valid JSON: {error}"),
+            )
+        })?;
+        let arguments = ToolArguments::new(&text).map_err(|error| {
+            LuaHostError::new(
+                LuaHostErrorCode::ValueInvalid,
+                format!("tool arguments are invalid: {error}"),
+            )
+        })?;
+        let capabilities = CapSet::new();
+        let content = block_on_cancellable(
+            instance
+                .registry()
+                .call(&name, &capabilities.view(), &arguments),
+            context.cancellation(),
+        )?;
+        let content = content.map_err(|error| {
+            LuaHostError::new(
+                LuaHostErrorCode::HostFailed,
+                format!("the tool call failed: {error}"),
+            )
+        })?;
+        if context.is_cancelled() {
+            return Err(cancelled("the tool result arrived after cancellation"));
+        }
+        if instance.is_stopped() {
+            return Err(LuaHostError::new(
+                LuaHostErrorCode::RealmClosed,
+                "the app instance stopped while the tool call was running",
+            ));
+        }
+        Ok(content_to_value(&content, &self.state.value_limits))
+    }
+}
+
+fn content_to_value(content: &Content, limits: &freya_lua_host::ValueLimits) -> HostValue {
+    let text = content.as_text();
+    match HostValue::from_json_str(&text, limits) {
+        Ok(value) => value,
+        Err(_) => HostValue::String(text),
+    }
+}
+
+fn finish_name(finish: FinishReason) -> &'static str {
+    match finish {
+        FinishReason::Stop => "stop",
+        FinishReason::Length => "length",
+        FinishReason::ToolCalls => "tool_calls",
+        FinishReason::ContentFilter => "content_filter",
+        FinishReason::Error => "error",
+    }
+}
+
+fn cancelled(message: &'static str) -> LuaHostError {
+    LuaHostError::new(LuaHostErrorCode::Cancelled, message)
+}
+
+/// Drives one host future while observing the caller's cancellation token.
+///
+/// The thread parks until a waker fires; it never polls in a loop. A future
+/// that cannot be cancelled blocks this one calling realm thread only, not the
+/// host or another realm.
+pub(crate) fn block_on_cancellable<F>(
+    future: F,
+    cancellation: &Cancellation,
+) -> Result<F::Output, LuaHostError>
+where
+    F: Future,
+{
+    let mut future = Box::pin(future);
+    let mut wait = Box::pin(cancellation.cancelled());
+    loop {
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut context = Context::from_waker(&waker);
+        if let Poll::Ready(()) = wait.as_mut().poll(&mut context) {
+            return Err(cancelled("the host operation was cancelled"));
+        }
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return Ok(output);
+        }
+        std::thread::park();
+    }
+}
+
+struct ThreadWaker(std::thread::Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}

@@ -39,17 +39,31 @@ Rust，并使用 Prettier 格式化文档和 Web 源码。运行 `make fmt-check
 
 ## 状态
 
-早期实现阶段。四个 Rust crate 和验证门禁已经存在。Kernel 现在提供类型化、带作用域的
-服务注册表、服务 Lease、可逆 Effect、事务化插件激活（每次激活在目标 Provider Scope 下拥有
-私有子 Scope，只发布 Descriptor 声明的服务）、带 Pending Operation 与 Provider 变化策略的
-依赖调度、带暂存订阅与 Handler Lease Drain 的带作用域实时事件、可取消的 unload/reload Drain、
-并发 Drain 共享最终报告、可取消 `drain_pending` / `settle_pending` 且可恢复的 Shutdown、插件
-回调与事件 Handler 的 Panic 隔离、由 Kernel 在 Handler 返回后执行的 Owner Unload 请求、运行时
-可创建的插件/服务/事件名称、统一只读的 `Kernel::snapshot`（Scope、服务、插件 Generation、
-Pending Operation、Drain、事件与 Shutdown 状态），以及可部署到树中任意存活 Provider Scope、
-同时保留根 Scope 便捷入口的 `mount` / `unload` / `reload` Supervisor。Runtime、Lua Host 和
-桌面 API 仍在构建中。
-目标架构见 [docs/architecture.md](docs/architecture.md)。
+早期实现阶段。四个 Rust crate 和验证门禁已经存在。Kernel 提供类型化、带作用域的服务注册表、
+服务 Lease、可逆 Effect、事务化插件激活（每次激活在目标 Provider Scope 下拥有私有子 Scope，
+只发布 Descriptor 声明的服务）、带 Pending Operation 与 Provider 变化策略的依赖调度、带作用域
+实时事件、可取消且可恢复的 Drain 与 Shutdown、Panic 隔离、运行时名称、统一只读
+`Kernel::snapshot`，以及可部署到任意存活 Provider Scope 的 `mount` / `unload` / `reload`
+Supervisor。
+
+第一条垂直切片已经把真实 Lua 5.4 包接入 Kernel 与 purr-kit：
+
+- `freya-lua-host` 为每次插件激活在独立线程上拥有一个 App Managed Realm，使用有界命令队列、
+  显式标准库白名单、指令与内存限制，以及有界的 `HostValue` 转换。运行时命名的 `LuaPackage`
+  作为 Kernel 插件挂载，可以注册服务、Notify Handler、App Command 和 purr-kit 工具；Lua 代码
+  可以调用注入的 `llm.generate` 与 `tools.invoke`。`LuaToolSource` 把 Lua 工具暴露给 purr-kit
+  Registry，并在激活撤销时移除它们。
+- `freya-plugins` 提供确定性的 `ScriptedGenerator`，实现 purr-kit 真实的 `Generator` 与
+  `Stream` trait。
+- `freya-runtime` 拥有 `Runtime` / `RuntimeHandle`、`AppInstanceId`、`RunId` 和 `CallContext`
+  传播。它在一个 Kernel Scope 中启动 App 包和私有 Plugin 包，运行可取消的 Lua 命令，通过
+  purr-kit `Provider` 调用模型、通过每个 Instance 的 purr-kit `Registry` 调用工具，发布实时
+  Run 完成事件，并在 Instance 停止时移除服务、工具和订阅。
+
+EventLog、Projection、Jobs、Subagent、Guarded Tool Dispatcher、Host Trusted 与 Worker Sandboxed
+信任模式、通用包 Manifest/模块加载器、LuaRocks、Profile 系统、Tauri/TUI 适配器、远程 UI 和完整
+Lua SDK 仍是后续里程碑。目标架构见 [docs/architecture.md](docs/architecture.md)，Lua Host 契约
+见 [docs/lua-host.md](docs/lua-host.md)。
 
 ## 许可证
 

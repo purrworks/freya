@@ -5,15 +5,17 @@
   <a href="CN/architecture.md">简体中文</a>
 </p>
 
-This document describes the architecture freya is being built towards. The workspace and crate
-boundaries exist. The kernel currently implements the typed, scoped service registry, service
-leases, reversible effects, transactional plugin activation with per-activation private scopes,
-declared service publication, dependency scheduling with pending operations and provider-change
-policies, scoped live events with staged subscriptions and handler-lease drain, cancellable and
-resumable drains and shutdown, panic isolation for plugin callbacks and event handlers, plus a
-`mount` / `unload` / `reload` supervisor with `cancel_pending` and `settle_pending`. The runtime,
-the Lua host and frontend adapters are not implemented yet. As code lands, this document must
-describe the actual tree and contracts rather than the plan.
+This document describes the architecture freya is being built towards and the vertical slice that
+exists. The kernel implements the typed, scoped service registry, service leases, reversible
+effects, transactional plugin activation with per-activation private scopes, declared service
+publication, dependency scheduling with pending operations and provider-change policies, scoped live
+events, cancellable and resumable drains and shutdown, panic isolation, and a `mount` / `unload` /
+`reload` supervisor with `cancel_pending` and `settle_pending`. `freya-lua-host` runs App Managed
+Lua 5.4 packages on bounded owner threads and exposes a narrow Lua SDK. `freya-runtime` starts app
+instances and runs, dispatches model and tool calls through purr-kit and removes the instance's
+registrations when it stops. Frontend adapters, durable event logs, projections, jobs, subagents,
+worker sandboxes and the general package/profile system are not implemented. As code lands, this
+document must describe the actual tree and contracts rather than the plan.
 
 Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit**
 form the UI-independent host and capability foundation. **Lua 5.4** implements both applications and
@@ -198,46 +200,75 @@ promoted into the bilingual architecture and Lua host documents before implement
 
 ## Runtime
 
-`freya-runtime` owns application use cases and execution identity:
+`freya-runtime` is the UI-independent composition root and execution supervisor. The implemented
+slice owns:
 
-- Installing, launching and stopping apps through host-provided package services.
-- AppInstance and Run supervision, cancellation and deadlines.
-- Generic durable EventLogs and versioned Projections.
-- The presentation broker and app-scoped storage namespaces.
-- Guarded tool dispatch with a full CallContext.
-- Job and Subagent services.
-- Versioned DTOs and streams consumed by Tauri, TUI and future adapters.
+- `Runtime` and the cloneable `RuntimeHandle`.
+- `AppInstanceId` and `RunId` identities, distinct from kernel plugin and scope identities.
+- `RuntimeHandle::start_app`, which creates one `Inherit` child scope under the kernel root and
+  mounts the app package and its private plugin packages, ordering providers before dependents.
+- `RuntimeHandle::start_run` and `run`, which invoke a Lua app command with a `CallContext` carrying
+  the app, instance, run, plugin and cancellation identity.
+- `RuntimeHandle::cancel_run` and `RunHandle::wait`; dropping a run handle or its wait future
+  cancels the run and discards a late Lua result.
+- `RuntimeHandle::stop_app`, which cancels the instance's active runs, unloads packages in reverse
+  order, closes the app scope, drains revoked effects, refreshes the instance's purr-kit registry
+  and reports whether tools remained.
+- `call_service`, `invoke_tool`, `tool_definitions`, `emit` and `app_runtime` entries used by the
+  vertical slice and by tests.
 
-Every frontend uses the same application-neutral operations: query apps and instances, send app
-commands, subscribe to ordered events, cancel runs and resolve approvals. Runtime DTOs do not
-contain Tauri channels, WebView objects, DOM nodes or terminal-rendering types. Transport
-serialization lives in the frontend adapter.
+Each app instance owns a purr-kit `Registry` backed by a `LuaToolSource` for that instance. The
+runtime implements `HostDispatcher`: `llm.generate` builds a real purr-kit `ModelRequest` and calls
+the injected `Provider`, while `tools.invoke` builds real `ToolArguments` and calls that instance's
+registry with an empty capability set. Both operations check the caller's identity, require a live
+instance and observe cancellation before and after dispatch. Model and tool calls run on the calling
+realm's owner thread through a parking wait, so no host or other realm is blocked.
 
-The runtime drives the kernel and Lua host but does not access Lua state directly. It does not
-implement the default agent loop, prompt policy, app-specific workflows or frontend layout policy.
+A successful run publishes one `freya.run.completed` live event in the instance scope. This is not
+an event log: token deltas, message records, projections, jobs, subagents, presentation broker
+authorization, app storage and approval handling remain later milestones. The runtime does not
+implement the default agent loop or app-specific workflows.
 
 ## Lua host
 
-`freya-lua-host` owns the Lua 5.4 execution bridge. Its complete semantic design is in
-[lua-host.md](lua-host.md).
+`freya-lua-host` owns the Lua 5.4 execution bridge. Its full target semantics are in
+[lua-host.md](lua-host.md); the implemented slice is App Managed only.
 
-Core responsibilities:
+Each plugin activation gets one Lua realm on a dedicated owner thread. Commands arrive through a
+bounded `std::sync::mpsc` queue and complete through a notification slot; no caller touches the Lua
+state and no async future spins while waiting. The realm loads an explicit standard-library
+whitelist (table, string, math, utf8 and coroutine), removes `io`, `os`, `debug`, `package`,
+`require`, bytecode/text loaders and `dofile`/`loadfile`, and enforces a memory limit plus an
+instruction hook. Instruction or memory exhaustion terminates that realm and leaves other realms
+usable.
 
-- One owner and bounded scheduler per Lua Realm.
-- Package-local module loading and generation-scoped module caches.
-- Host Trusted, App Managed and Worker Sandboxed trust modes.
-- Rust-owned registration and callback cleanup.
-- Checked same-realm and cross-realm service calls.
-- Cancellable async host functions and bounded stream handles.
-- HostValue conversion, schemas, resource limits and diagnostics.
-- Lua SDK bindings for context, apps, events, tools, models, storage, projections, UI, jobs and
-  subagents.
+`HostValue` is the only value model crossing the boundary: null, bool, integer, finite float, UTF-8
+string, sequential array and string-keyed map, with depth, item and string-size limits. Cycles,
+mixed or sparse tables, functions, userdata, threads and non-finite numbers are rejected.
 
-Trusted host plugins may share a realm for composition. Apps have independent realms by default.
-Effect isolation is not a security boundary between apps.
+A runtime-constructed `LuaPackage` carries the package id, version, entry source or file path, and
+declared provided or required service names. `LuaPluginFactory` turns it into a kernel
+`PluginFactory`; `Plugin::load` starts the realm, evaluates the entry and publishes what the entry
+registered. The narrow Lua SDK provides:
 
-Lua apps do not access Tauri, the DOM, terminal backends or raw purr-kit objects. They call scoped
-Host APIs and frontend-neutral application contracts.
+- `freya.context.register_service(name, callback)`.
+- `freya.events.on(name, callback)` with a `HostValue` payload and event identity metadata.
+- `freya.tools.register(definition, callback)` and `freya.tools.invoke(name, arguments)`.
+- `freya.llm.generate(request)`.
+- `freya.app.command(name, callback)`.
+
+Lua services are published as `ServiceKey<dyn LuaService>` and called with an injected
+`CallContext`; notify handlers subscribe to the app scope subtree; app commands are invoked by the
+runtime. `LuaTool` implements purr-kit's `Tool` with an empty `needs` list and `LuaToolSource`
+implements `Source`, so `Registry::refresh` lists and removes Lua tools with their activation. Each
+realm owns its callback registry. Unload or scope close revokes the effect group, stops new calls,
+refreshes the tool source and closes the realm; Lua errors become structured `LuaHostError` values
+with stable codes.
+
+Not implemented in this slice: Host Trusted and Worker Sandboxed trust modes, a general manifest
+parser, a package-local module loader and cache, Lua coroutines/streams and async continuations,
+storage/network/process capabilities, UI contributions, projections, jobs, subagents, approval
+handlers and the rest of the target SDK.
 
 ## Apps and plugins use the same Lua foundation
 
@@ -295,7 +326,14 @@ Two tool paths must remain distinct:
   whitelist. Source and direct-binding semantics are never mixed.
 
 purr-kit's basic Tool execution does not carry Freya AppInstance, Run, UI streaming or CallContext.
-Those belong to Freya's guarded runtime pipeline.
+Those belong to Freya's guarded runtime pipeline. The implemented slice keeps that distinction:
+`ScriptedGenerator` implements the real `Generator` and `Stream` traits, `LuaToolSource` lists
+capability-free Lua tools, and the runtime dispatches tool calls only after checking the caller's
+instance and cancellation.
+
+The full guarded dispatcher that validates schemas, tool-call permissions, UI progress and durable
+results is not implemented. The runtime currently applies identity, liveness and cancellation checks
+and delegates execution to purr-kit's registry.
 
 Caller identity is preserved through service calls. A high-privilege callee does not implicitly
 widen a low-privilege caller's grants. Manifest capability requests are not grants.
@@ -384,9 +422,14 @@ artifacts or formatting-gate inputs.
 
 1. Establish the workspace, toolchain, dependency directions and verification gates.
 2. Implement kernel services, scopes, transactional lifecycle and reversible effects.
-3. Implement Lua Realms, App Managed loading, value conversion and the async bridge.
-4. Connect guarded tools and a fake inference provider; run a Lua default loop.
+3. Implement Lua Realms, App Managed loading, value conversion and the async bridge. (App Managed
+   realm, loading and value conversion are implemented; coroutine/stream async continuations are
+   not.)
+4. Connect guarded tools and a fake inference provider; run a Lua default loop. (A scripted
+   provider, Lua tools, a Lua app command and runtime dispatch are implemented; the guarded
+   dispatcher and default loop are not.)
 5. Add AppInstance, Run, EventLog, Projection and the frontend-neutral application contract.
+   (AppInstance, Run and cancellation are implemented; EventLog and Projection are not.)
 6. Add the Tauri reference adapter, complete Lua app/plugin lifecycle and sandboxed web UI broker.
 7. Run Chat and a second non-chat reference app on the unchanged host and shared semantic UI.
 8. Add the TUI adapter against the unchanged runtime contract, then Job and Subagent services.
