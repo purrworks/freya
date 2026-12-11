@@ -38,6 +38,10 @@
 //!   provider scope, declared-provider publication, staged rollback and atomic
 //!   `ACTIVE` commit;
 //! - the [`PluginState`] lifecycle with explicit illegal-transition errors;
+//! - [`KernelSnapshot`], a unified read-only diagnostics view of the scope
+//!   tree, its services, plugin records, pending operations, pending drains,
+//!   live subscriptions and the shutdown phase, captured under one commit
+//!   boundary and safe to keep after the kernel moves on;
 //! - a [`Kernel`] supervisor with root-scope `mount`, `unload` and `reload`
 //!   conveniences plus target-scope `mount_in`, `unload_in`, `reload_in` and
 //!   `cancel_pending_in`, cancellable and resumable drains, `settle_pending`,
@@ -72,6 +76,7 @@
 mod cancel;
 mod context;
 mod dependency;
+mod diagnostics;
 mod effect;
 mod error;
 mod event;
@@ -87,6 +92,12 @@ pub use cancel::{Cancellation, CancellationWait};
 pub use context::PluginContext;
 pub use dependency::{
     DependencyStep, OperationKind, PendingDependency, PendingOperation, PendingReason,
+};
+pub use diagnostics::{
+    CurrentGenerationSnapshot, EventSnapshot, EventSubscriptionSnapshot, KernelSnapshot,
+    OperationSnapshot, PendingDrainOrigin, PendingDrainSnapshot, PluginBlockReason, PluginSnapshot,
+    RequirementSnapshot, RequirementStatus, ScopeSnapshot, ServiceSnapshot, ShutdownSnapshot,
+    ShutdownStage,
 };
 pub use effect::{
     DrainFuture, DrainOutcome, DrainReport, Effect, EffectCleanupFuture, EffectGroup,

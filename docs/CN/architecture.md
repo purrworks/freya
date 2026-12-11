@@ -156,6 +156,15 @@ Kernel 不拥有 Executor，因此 `mount` 与 `reload` 驱动调用者请求的
 `settle_pending` 驱动剩余 Restart。Drain 与 Shutdown 都没有 Kernel 定时器，超时策略由上层
 Supervisor 负责。Cancellation Token 支持多个并发 Waiter，各自注册并移除自己的 Waker。
 
+`Kernel::snapshot` 返回一个只读的 `KernelSnapshot`：Scope 树及每个 Scope 拥有的服务、
+每个 `(Scope, Plugin)` 记录的当前 Generation 与 Pending Operation、每个仍在等待 Drain 的已撤销
+EffectGroup、实时事件订阅和 Shutdown 阶段。采集期间持有 Kernel Commit 锁读取插件记录，因此同一
+记录只会贡献一个 Generation 与它的 Pending Operation，不会混合不同 Generation。返回值拥有全部
+数据，不持有 Kernel 锁、插件记录、服务值、事件 Payload 或 Panic Payload，因此 Kernel 继续
+Mount、Reload、Unload 时快照仍然可读。Pending Operation 报告缺失声明及其 `PendingReason`；
+Pending Drain 报告来源、尚未执行的清理和阻塞它的活跃 Lease 数，Supervisor 因此能解释
+Pending、Drain 或 Shutdown 为何等待。
+
 子 Scope 可以表示 App 或 Instance，但这些词汇仍属于 Runtime。Scope 可见性不能替代
 Capability 授权。
 

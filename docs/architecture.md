@@ -179,6 +179,17 @@ restarts. Both drain and shutdown have no kernel timer, so the supervisor above 
 timeout policy. A cancellation token supports several concurrent waiters, each registering and
 removing its own waker.
 
+`Kernel::snapshot` returns one read-only `KernelSnapshot`: the scope tree with the services each
+scope owns, every `(scope, plugin)` record with its current generation and pending operation, every
+revoked effect group still waiting for a drain, the live event subscriptions and the shutdown phase.
+The capture holds the kernel commit lock while it reads plugin records, so one record contributes a
+single generation and its pending operation, never a mixture of generations. The returned value owns
+its data and holds no kernel lock, plugin record, service value, event payload or panic payload, so
+it stays readable while the kernel continues to mount, reload and unload. A pending operation
+reports the missing declarations with their `PendingReason`; a pending drain reports its origin, the
+cleanups that have not run and the active lease count that blocks it, which is what a supervisor
+needs to explain why a pending, drain or shutdown is waiting.
+
 A child scope may represent an app or instance, but those words remain runtime concepts. Scope
 visibility is not a substitute for capability authorization.
 

@@ -50,10 +50,11 @@ scheduling with pending operations and provider-change policies, scoped live eve
 subscriptions and handler-lease drain, cancellable unload/reload drains, shared concurrent drain
 reports, a resumable shutdown that also cancels `drain_pending` and `settle_pending`, panic
 isolation for plugin callbacks and event handlers, kernel-executed handler owner-unload requests,
-runtime-owned plugin, service and event names, and a `mount` / `unload` / `reload` supervisor that
-can target any live provider scope in its tree while keeping root-scope convenience entry points.
-The runtime, the Lua host and desktop APIs are still being built. The target architecture is in
-[docs/architecture.md](docs/architecture.md).
+runtime-owned plugin, service and event names, a unified read-only `Kernel::snapshot` of scopes,
+services, plugin generations, pending operations, drains, events and shutdown state, and a `mount` /
+`unload` / `reload` supervisor that can target any live provider scope in its tree while keeping
+root-scope convenience entry points. The runtime, the Lua host and desktop APIs are still being
+built. The target architecture is in [docs/architecture.md](docs/architecture.md).
 
 ## License
 

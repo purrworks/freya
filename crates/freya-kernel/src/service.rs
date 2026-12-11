@@ -373,6 +373,10 @@ impl LeaseState {
         self.retired.store(true, Ordering::Release);
     }
 
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
     pub(crate) fn try_acquire(&self) -> bool {
         if self.retired.load(Ordering::Acquire) {
             return false;

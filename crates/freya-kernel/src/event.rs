@@ -1107,6 +1107,11 @@ impl EventRegistration {
         self.event.name.as_str()
     }
 
+    /// Returns the stable event name as the shared kernel identity.
+    pub(crate) fn event(&self) -> &KernelName {
+        &self.event.name
+    }
+
     /// Returns the dispatch mode.
     pub(crate) const fn mode(&self) -> DispatchMode {
         self.mode
@@ -1519,6 +1524,16 @@ impl EventRegistry {
             }
         }
         let _removed = mutex_lock(&self.hooked).remove(&scope);
+    }
+
+    /// Returns every stored registration, including a closed subscription
+    /// whose handler still runs.
+    ///
+    /// The caller receives shared registration handles only for the duration
+    /// of a diagnostics read; a handler is never invoked and a payload is
+    /// never read.
+    pub(crate) fn registrations(&self) -> Vec<Arc<EventRegistration>> {
+        read_lock(&self.all).values().cloned().collect()
     }
 
     /// Returns a snapshot of the registry counters.

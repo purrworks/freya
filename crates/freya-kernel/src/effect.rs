@@ -594,6 +594,12 @@ impl EffectGroup {
         }
     }
 
+    /// Returns how many cleanups have not run yet, including an in-flight one.
+    pub(crate) fn pending_cleanup_count(&self) -> usize {
+        let drain_state = lock(&self.inner.drain_state);
+        drain_state.effects.len() + usize::from(drain_state.in_flight.is_some())
+    }
+
     pub(crate) fn pending_lease_count(&self) -> usize {
         let drain_state = lock(&self.inner.drain_state);
         let pending = drain_state

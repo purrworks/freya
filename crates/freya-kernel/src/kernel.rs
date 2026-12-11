@@ -117,6 +117,7 @@ use crate::cancel::Cancellation;
 use crate::dependency::{
     validate_strong_graph, OperationKind, PendingDependency, PendingOperation, PendingReason,
 };
+use crate::diagnostics::KernelSnapshot;
 use crate::effect::{DrainOutcome, DrainReport, EffectGroup};
 use crate::error::{KernelError, PanicStage};
 use crate::event::{
@@ -363,6 +364,29 @@ impl Kernel {
     /// Returns a snapshot of the event registry counters.
     pub fn event_diagnostics(&self) -> EventDiagnostics {
         self.inner.events.diagnostics()
+    }
+
+    /// Returns one consistent, read-only diagnostics snapshot.
+    ///
+    /// The snapshot combines the scope tree and its services, every plugin
+    /// record with its current generation and pending operation, every revoked
+    /// effect group still waiting for a drain, the event registry and the
+    /// shutdown phase. Plugin records and operations are captured under the
+    /// kernel's commit lock, so a record never contributes two generations to
+    /// one snapshot.
+    ///
+    /// The returned value owns its data: it holds no kernel lock, no plugin
+    /// record and no service or event payload, and it stays readable while the
+    /// kernel continues to mount, reload and unload. The capture never runs
+    /// plugin code, an event handler or an effect cleanup.
+    ///
+    /// This entry does not replace the narrower diagnostics entries:
+    /// [`Kernel::pending_operations`], [`Kernel::plugin_handle`],
+    /// [`Kernel::plugin_state`], [`Kernel::event_diagnostics`],
+    /// [`Kernel::pending_drain_count`] and [`Kernel::diagnostics`] keep their
+    /// existing contracts.
+    pub fn snapshot(&self) -> KernelSnapshot {
+        KernelSnapshot::capture(&self.inner)
     }
 
     /// Subscribes a notify handler at `target` scope.
@@ -1357,6 +1381,7 @@ impl Kernel {
                         generation,
                         effects,
                         failures: stop_failures,
+                        origin: PendingDrainOrigin::Cancelled,
                     });
                     return Err(KernelError::drain_cancelled(
                         plugin,
@@ -1950,13 +1975,13 @@ impl Kernel {
                     crate::KernelErrorCode::ServiceNotFound => {
                         missing.push(PendingDependency::new(
                             declaration.clone(),
-                            self.pending_reason(plugins, provider, declaration),
+                            self.inner.pending_reason(plugins, provider, &declaration),
                         ))
                     }
                     crate::KernelErrorCode::ServiceOutsideScope if outside_scope_is_missing => {
                         missing.push(PendingDependency::new(
                             declaration.clone(),
-                            self.pending_reason(plugins, provider, declaration),
+                            self.inner.pending_reason(plugins, provider, &declaration),
                         ))
                     }
                     _ => return Err(error),
@@ -1993,38 +2018,6 @@ impl Kernel {
             }
         }
         Ok(missing)
-    }
-
-    fn pending_reason(
-        &self,
-        plugins: &BTreeMap<PluginKey, PluginRecord>,
-        provider: &Scope,
-        declaration: ServiceDeclaration,
-    ) -> PendingReason {
-        if lock(&self.inner.resolved_declarations)
-            .get(&provider.id())
-            .map(|resolved| resolved.contains(&declaration))
-            .unwrap_or(false)
-        {
-            return PendingReason::ProviderRevoked;
-        }
-        let visible = provider.visible_scope_ids();
-        let declared = plugins.iter().any(|((scope, _), record)| {
-            if !visible.contains(scope) {
-                return false;
-            }
-            let descriptor = record
-                .operation
-                .as_ref()
-                .map(|operation| &operation.descriptor)
-                .unwrap_or(&record.descriptor);
-            descriptor.provides().contains(&declaration)
-        });
-        if declared {
-            PendingReason::ProviderNotActive
-        } else {
-            PendingReason::ProviderNotMounted
-        }
     }
 
     fn release_operation(
@@ -2297,6 +2290,7 @@ impl Kernel {
                     generation,
                     effects,
                     failures,
+                    origin: PendingDrainOrigin::Cancelled,
                 });
                 Err(KernelError::drain_cancelled(
                     key.1,
@@ -2674,7 +2668,7 @@ impl fmt::Debug for PluginShutdownReport {
     }
 }
 
-type PluginKey = (ScopeId, PluginId);
+pub(crate) type PluginKey = (ScopeId, PluginId);
 
 /// Cancels the caller-owned operation when its future is dropped.
 ///
@@ -2714,7 +2708,7 @@ impl Drop for CallerOperation {
     }
 }
 
-struct KernelInner {
+pub(crate) struct KernelInner {
     scope: Scope,
     events: Arc<EventRegistry>,
     commit: Mutex<()>,
@@ -2730,6 +2724,79 @@ struct KernelInner {
 }
 
 impl KernelInner {
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub(crate) fn events(&self) -> &EventRegistry {
+        &self.events
+    }
+
+    pub(crate) fn commit_guard(&self) -> MutexGuard<'_, ()> {
+        lock(&self.commit)
+    }
+
+    pub(crate) fn plugins_guard(&self) -> MutexGuard<'_, BTreeMap<PluginKey, PluginRecord>> {
+        lock(&self.plugins)
+    }
+
+    pub(crate) fn pending_drains_guard(&self) -> MutexGuard<'_, Vec<PendingDrain>> {
+        lock(&self.pending_drains)
+    }
+
+    pub(crate) fn shutdown_started(&self) -> bool {
+        self.shutdown_started.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn shutdown_phase(&self) -> (ShutdownPhase, usize, bool) {
+        let state = lock(&self.shutdown);
+        (state.phase, state.waiters.len(), state.work.is_some())
+    }
+
+    pub(crate) fn dropped_without_shutdown(&self) -> bool {
+        self.diagnostics.dropped_without_shutdown()
+    }
+
+    pub(crate) fn skipped_drains(&self) -> Vec<KernelError> {
+        self.diagnostics.skipped_drains()
+    }
+
+    /// Classifies a declaration that the provider scope does not resolve.
+    ///
+    /// This is the one place the kernel decides whether a missing dependency
+    /// was never mounted, is declared but not active, or existed before and
+    /// was revoked. The pending-operation views and the diagnostics snapshot
+    /// share it so the two cannot disagree.
+    pub(crate) fn pending_reason(
+        &self,
+        plugins: &BTreeMap<PluginKey, PluginRecord>,
+        provider: &Scope,
+        declaration: &ServiceDeclaration,
+    ) -> PendingReason {
+        if lock(&self.resolved_declarations)
+            .get(&provider.id())
+            .map(|resolved| resolved.contains(declaration))
+            .unwrap_or(false)
+        {
+            return PendingReason::ProviderRevoked;
+        }
+        let visible = provider.visible_scope_ids();
+        let declared = plugins.iter().any(|((scope, _), record)| {
+            if !visible.contains(scope) {
+                return false;
+            }
+            record
+                .operation_descriptor()
+                .provides()
+                .contains(declaration)
+        });
+        if declared {
+            PendingReason::ProviderNotActive
+        } else {
+            PendingReason::ProviderNotMounted
+        }
+    }
+
     /// Cancels records owned by `target` and synchronously revokes their
     /// activations.
     ///
@@ -2794,6 +2861,7 @@ impl KernelInner {
                 generation: effects.generation(),
                 effects,
                 failures: Vec::new(),
+                origin: PendingDrainOrigin::ScopeClosed,
             });
         }
     }
@@ -2944,6 +3012,14 @@ impl KernelDiagnosticsInner {
             skipped_drains: Mutex::new(Vec::new()),
         }
     }
+
+    pub(crate) fn dropped_without_shutdown(&self) -> bool {
+        self.dropped_without_shutdown.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn skipped_drains(&self) -> Vec<KernelError> {
+        lock(&self.skipped_drains).clone()
+    }
 }
 
 /// Restores a settle-driven operation to `PENDING` when its future is dropped
@@ -3013,6 +3089,7 @@ impl Drop for DrainActivationGuard {
                 generation: self.generation,
                 effects: self.effects.clone(),
                 failures: self.failures.clone(),
+                origin: PendingDrainOrigin::Cancelled,
             });
         }
     }
@@ -3077,12 +3154,48 @@ impl Drop for ShutdownDriver {
     }
 }
 
-struct PendingDrain {
+/// Why a revoked effect group is still recorded in the kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingDrainOrigin {
+    /// A drain was cancelled, or the future that drove it was dropped.
+    Cancelled,
+    /// A synchronous scope close revoked the activation and could not await.
+    ScopeClosed,
+}
+
+pub(crate) struct PendingDrain {
     scope_id: ScopeId,
     plugin: PluginId,
     generation: Generation,
     effects: EffectGroup,
     failures: Vec<KernelError>,
+    origin: PendingDrainOrigin,
+}
+
+impl PendingDrain {
+    pub(crate) const fn scope_id(&self) -> ScopeId {
+        self.scope_id
+    }
+
+    pub(crate) fn plugin(&self) -> &PluginId {
+        &self.plugin
+    }
+
+    pub(crate) const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub(crate) const fn effects(&self) -> &EffectGroup {
+        &self.effects
+    }
+
+    pub(crate) fn failures(&self) -> &[KernelError] {
+        &self.failures
+    }
+
+    pub(crate) const fn origin(&self) -> PendingDrainOrigin {
+        self.origin
+    }
 }
 
 struct ShutdownActivation {
@@ -3098,7 +3211,7 @@ struct ShutdownActivation {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ShutdownPhase {
+pub(crate) enum ShutdownPhase {
     #[default]
     Idle,
     Running,
@@ -3106,7 +3219,7 @@ enum ShutdownPhase {
 }
 
 #[derive(Default)]
-struct ShutdownState {
+pub(crate) struct ShutdownState {
     phase: ShutdownPhase,
     work: Option<ShutdownWork>,
     waiters: BTreeMap<u64, Waker>,
@@ -3260,7 +3373,7 @@ async fn run_stop(
     }
 }
 
-struct PluginRecord {
+pub(crate) struct PluginRecord {
     provider: Scope,
     factory: Arc<dyn PluginFactory>,
     descriptor: PluginDescriptor,
@@ -3271,12 +3384,50 @@ struct PluginRecord {
 }
 
 impl PluginRecord {
-    fn record_state(&self) -> PluginState {
+    pub(crate) fn record_state(&self) -> PluginState {
         match (&self.current, &self.operation) {
             (Some(_), _) => PluginState::Active,
             (None, Some(operation)) => operation.state,
             (None, None) => self.state,
         }
+    }
+
+    pub(crate) fn scope_id(&self) -> ScopeId {
+        self.provider.id()
+    }
+
+    pub(crate) fn provider(&self) -> &Scope {
+        &self.provider
+    }
+
+    pub(crate) fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    /// Returns the descriptor the kernel currently evaluates for dependencies.
+    pub(crate) fn operation_descriptor(&self) -> &PluginDescriptor {
+        self.operation
+            .as_ref()
+            .map(|operation| &operation.descriptor)
+            .unwrap_or(&self.descriptor)
+    }
+
+    pub(crate) fn stored_state(&self) -> PluginState {
+        self.state
+    }
+
+    pub(crate) fn current_activation(&self) -> Option<&CurrentActivation> {
+        self.current.as_ref()
+    }
+
+    pub(crate) fn operation_slot(&self) -> Option<&OperationSlot> {
+        self.operation.as_ref()
+    }
+
+    pub(crate) fn private_scope_id(&self) -> Option<ScopeId> {
+        self.current
+            .as_ref()
+            .map(|current| current.private_scope_id())
     }
 
     fn handle(&self) -> PluginHandle {
@@ -3294,7 +3445,25 @@ impl PluginRecord {
     }
 }
 
-struct CurrentActivation {
+impl CurrentActivation {
+    pub(crate) const fn owner(&self) -> OwnerId {
+        self.owner
+    }
+
+    pub(crate) const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub(crate) fn effects(&self) -> &EffectGroup {
+        &self.effects
+    }
+
+    pub(crate) fn private_scope_id(&self) -> ScopeId {
+        self.scope.id()
+    }
+}
+
+pub(crate) struct CurrentActivation {
     plugin: Box<dyn Plugin>,
     owner: OwnerId,
     generation: Generation,
@@ -3305,7 +3474,7 @@ struct CurrentActivation {
     providers: BTreeMap<ServiceDeclaration, Generation>,
 }
 
-struct OperationSlot {
+pub(crate) struct OperationSlot {
     id: OperationId,
     kind: OperationKind,
     generation: Generation,
@@ -3321,6 +3490,30 @@ struct OperationSlot {
 }
 
 impl OperationSlot {
+    pub(crate) const fn id(&self) -> OperationId {
+        self.id
+    }
+
+    pub(crate) const fn kind(&self) -> OperationKind {
+        self.kind
+    }
+
+    pub(crate) const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub(crate) const fn state(&self) -> PluginState {
+        self.state
+    }
+
+    pub(crate) fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    pub(crate) fn missing(&self) -> &[PendingDependency] {
+        &self.missing
+    }
+
     fn new(
         id: OperationId,
         kind: OperationKind,
@@ -3414,7 +3607,7 @@ async fn drain_effects(effects: &EffectGroup, cancellation: Option<&Cancellation
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),

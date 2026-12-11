@@ -334,6 +334,23 @@ impl Scope {
         &self.state.index
     }
 
+    /// Returns every live scope in this tree, ordered by identity.
+    ///
+    /// Closed scopes are removed from the index and are not returned. The
+    /// diagnostics snapshot includes the root separately so a closed root is
+    /// still reported.
+    pub(crate) fn live_scopes(&self) -> Vec<Self> {
+        self.state.index.live_scopes()
+    }
+
+    /// Returns the registrations this scope owns locally.
+    ///
+    /// The entries are shared values; the caller must not hold them past the
+    /// diagnostics read. Inherited and bridged services are not included.
+    pub(crate) fn local_services(&self) -> Vec<Arc<ServiceEntry>> {
+        read_lock(&self.state.services).values().cloned().collect()
+    }
+
     /// Returns this scope and the ancestors whose services it can inherit.
     ///
     /// The walk stops after an isolated scope, which is exactly the visibility
