@@ -47,7 +47,9 @@ Early implementation stage. The four Rust crates and verification gates exist. T
 provides a typed, scoped service registry, service leases, reversible effects, transactional plugin
 activation with per-activation private scopes and declared service publication, dependency
 scheduling with pending operations and provider-change policies, scoped live events with staged
-subscriptions and handler-lease drain, cancellable unload/reload drains, coordinated shutdown,
+subscriptions and handler-lease drain, cancellable unload/reload drains, shared concurrent drain
+reports, a resumable shutdown that also cancels `drain_pending` and `settle_pending`, panic
+isolation for plugin callbacks and event handlers, kernel-executed handler owner-unload requests,
 runtime-owned plugin, service and event names, and a `mount` / `unload` / `reload` supervisor that
 can target any live provider scope in its tree while keeping root-scope convenience entry points.
 The runtime, the Lua host and desktop APIs are still being built. The target architecture is in

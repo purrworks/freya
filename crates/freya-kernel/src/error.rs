@@ -79,6 +79,18 @@ pub enum KernelErrorCode {
     InvalidStateTransition,
     /// One or more asynchronous effect cleanups failed during drain.
     EffectDrainFailed,
+    /// Plugin code panicked while the kernel was calling it.
+    ///
+    /// The panic payload is never copied into the error: it may contain
+    /// sensitive data. Only the plugin identity, generation and lifecycle
+    /// stage are reported.
+    PluginPanicked,
+    /// An event handler panicked during dispatch.
+    ///
+    /// The panic payload is never copied into the error. A notify chain
+    /// applies its [`ObserverErrorPolicy`](crate::ObserverErrorPolicy); a
+    /// transform or intercept chain stops and fails closed.
+    EventHandlerPanicked,
     /// A cancellable reload or unload drain stopped because its cancellation
     /// token was signalled while registrations still had active leases.
     ///
@@ -86,8 +98,13 @@ pub enum KernelErrorCode {
     /// rather than a kernel deadline. The error carries the still-active
     /// lease count.
     DrainCancelled,
-    /// A drain was not driven by this caller because another driver already
-    /// owns the cleanup.
+    /// A drain was not driven by this caller.
+    ///
+    /// Concurrent drains now wait for the driver and share its report, so this
+    /// code is no longer returned for them. It remains the stable
+    /// classification of the `Drop` safety net, which revokes remaining
+    /// groups synchronously and records one diagnostic per group instead of
+    /// running asynchronous cleanup.
     DrainSkipped,
     /// An internal kernel invariant failed. This code indicates a bug rather
     /// than a caller error.
@@ -120,6 +137,8 @@ impl KernelErrorCode {
             Self::PluginLoadFailed => "PLUGIN_LOAD_FAILED",
             Self::InvalidStateTransition => "INVALID_STATE_TRANSITION",
             Self::EffectDrainFailed => "EFFECT_DRAIN_FAILED",
+            Self::PluginPanicked => "PLUGIN_PANICKED",
+            Self::EventHandlerPanicked => "EVENT_HANDLER_PANICKED",
             Self::DrainCancelled => "DRAIN_CANCELLED",
             Self::DrainSkipped => "DRAIN_SKIPPED",
             Self::InternalStateError => "INTERNAL_STATE_ERROR",
@@ -128,6 +147,37 @@ impl KernelErrorCode {
 }
 
 impl fmt::Display for KernelErrorCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The lifecycle stage in which plugin code panicked.
+///
+/// The stage is stable diagnostic vocabulary. It deliberately does not carry
+/// the panic payload or a backtrace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PanicStage {
+    /// [`PluginFactory::create`](crate::PluginFactory::create) panicked.
+    Create,
+    /// [`Plugin::load`](crate::Plugin::load) panicked.
+    Load,
+    /// [`Plugin::stop`](crate::Plugin::stop) panicked.
+    Stop,
+}
+
+impl PanicStage {
+    /// Returns the stable lowercase spelling used in diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Load => "load",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+impl fmt::Display for PanicStage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -321,6 +371,28 @@ pub enum KernelError {
         /// The state the operation tried to enter.
         to: PluginState,
     },
+    /// Plugin code panicked while the kernel called it.
+    ///
+    /// The panic payload is deliberately absent: it can contain caller data
+    /// that must not appear in a log or an adapter response.
+    PluginPanicked {
+        /// The plugin whose code panicked.
+        plugin: PluginId,
+        /// The generation the plugin was loading, stopping or being created for.
+        generation: Generation,
+        /// The lifecycle stage that panicked.
+        stage: PanicStage,
+    },
+    /// An event handler panicked during dispatch.
+    ///
+    /// The panic payload is deliberately absent, as for
+    /// [`KernelError::PluginPanicked`].
+    EventHandlerPanicked {
+        /// The stable event name.
+        event: KernelName,
+        /// The subscription sequence of the panicking handler.
+        subscription: u64,
+    },
     /// An effect drain finished with one or more cleanup failures.
     EffectDrainFailed {
         /// The plugin that owned the effect group.
@@ -392,6 +464,8 @@ impl KernelError {
             Self::PluginLoadFailed { .. } => KernelErrorCode::PluginLoadFailed,
             Self::InvalidStateTransition { .. } => KernelErrorCode::InvalidStateTransition,
             Self::EffectDrainFailed { .. } => KernelErrorCode::EffectDrainFailed,
+            Self::PluginPanicked { .. } => KernelErrorCode::PluginPanicked,
+            Self::EventHandlerPanicked { .. } => KernelErrorCode::EventHandlerPanicked,
             Self::DrainCancelled { .. } => KernelErrorCode::DrainCancelled,
             Self::DrainSkipped { .. } => KernelErrorCode::DrainSkipped,
             Self::InternalState { .. } => KernelErrorCode::InternalStateError,
@@ -573,6 +647,25 @@ impl KernelError {
         to: PluginState,
     ) -> Self {
         Self::InvalidStateTransition { plugin, from, to }
+    }
+
+    pub(crate) fn plugin_panicked(
+        plugin: PluginId,
+        generation: Generation,
+        stage: PanicStage,
+    ) -> Self {
+        Self::PluginPanicked {
+            plugin,
+            generation,
+            stage,
+        }
+    }
+
+    pub(crate) fn event_handler_panicked(event: impl Into<KernelName>, subscription: u64) -> Self {
+        Self::EventHandlerPanicked {
+            event: event.into(),
+            subscription,
+        }
     }
 
     pub(crate) fn effect_drain_failed(
@@ -765,6 +858,22 @@ impl fmt::Display for KernelError {
                 formatter,
                 "{plugin} activation {owner} at {generation} failed to drain {} cleanup effect(s)",
                 failures.len()
+            ),
+            Self::PluginPanicked {
+                plugin,
+                generation,
+                stage,
+            } => write!(
+                formatter,
+                "{plugin} panicked during {} at {generation}",
+                stage.as_str()
+            ),
+            Self::EventHandlerPanicked {
+                event,
+                subscription,
+            } => write!(
+                formatter,
+                "handler {subscription} for event `{event}` panicked"
             ),
             Self::DrainCancelled {
                 plugin,

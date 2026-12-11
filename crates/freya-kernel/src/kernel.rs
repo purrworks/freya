@@ -55,12 +55,47 @@
 //! pending drains. [`Kernel::drain_pending`] finishes them once the leases are
 //! released.
 //!
-//! [`Kernel::shutdown`] cancels every pending operation, wakes every waiter,
-//! then revokes, stops, drains and closes the provider scope. It is idempotent.
-//! `Drop` is only a synchronous safety net; it revokes remaining groups and
-//! records a
+//! The recovery entries are cancellable as well:
+//! [`Kernel::drain_pending_with_cancellation`],
+//! [`Kernel::settle_pending_with_cancellation`] and
+//! [`Kernel::shutdown_with_cancellation`]. A cancelled recovery keeps the
+//! remaining revoked groups, returns
+//! [`KernelErrorCode::DrainCancelled`](crate::KernelErrorCode::DrainCancelled)
+//! with the live lease count and lets a later call resume from the same
+//! position. No cleanup callback is skipped or run twice.
+//!
+//! [`Kernel::shutdown`] stops new mounts, subscriptions and emits, cancels
+//! every pending operation, wakes every waiter, then revokes, stops, drains and
+//! closes the provider scope. A second call waits while the first is still
+//! stopping or draining; it returns an empty report only after shutdown really
+//! completed. A cancelled shutdown keeps its remaining activations in the
+//! kernel and can be resumed by another shutdown or finished by
+//! [`Kernel::drain_pending`]. `Drop` is only a synchronous safety net; it
+//! revokes remaining groups and records a
 //! [`KernelErrorCode::DrainSkipped`](crate::KernelErrorCode::DrainSkipped)
 //! diagnostic per group, exposed through [`Kernel::diagnostics`].
+//!
+//! # Panic isolation
+//!
+//! [`PluginFactory::create`](crate::PluginFactory::create),
+//! [`Plugin::load`](crate::Plugin::load), [`Plugin::stop`](crate::Plugin::stop)
+//! and every event handler run inside [`std::panic::catch_unwind`]. A panic
+//! becomes [`KernelErrorCode::PluginPanicked`](crate::KernelErrorCode::PluginPanicked)
+//! or [`KernelErrorCode::EventHandlerPanicked`](crate::KernelErrorCode::EventHandlerPanicked);
+//! the payload is discarded, so it cannot leak caller data into an error or a
+//! diagnostic. A failed load and a failed reload keep the transactional
+//! guarantees above; a failed stop is recorded and drain continues; a
+//! transform or intercept panic stops the chain and fails closed.
+//!
+//! # Handler-requested unload
+//!
+//! A handler that unloads its own owner synchronously would wait for the
+//! handler lease it still holds and deadlock. The supported path
+//! is [`EventHandlerContext::request_owner_unload`], which only queues the
+//! request; [`Kernel::emit`] and [`Kernel::settle_pending`] perform the unload
+//! after the dispatch returns and the handler lease is released. Calling
+//! [`Kernel::unload`] on the caller's own active owner from inside a handler is
+//! explicitly unsupported.
 //!
 //! # Drain deadlines
 //!
@@ -70,21 +105,24 @@
 //! result rather than inventing a clock.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 
 use crate::cancel::Cancellation;
 use crate::dependency::{
     validate_strong_graph, OperationKind, PendingDependency, PendingOperation, PendingReason,
 };
 use crate::effect::{DrainOutcome, DrainReport, EffectGroup};
-use crate::error::KernelError;
+use crate::error::{KernelError, PanicStage};
 use crate::event::{
     Emitter, EventDiagnostics, EventEnvelope, EventHandlerContext, EventKey, EventRegistry,
-    EventReport, EventSubscription, InterceptHandlerFuture, NotifyHandlerFuture, SubscriptionScope,
-    TransformHandlerFuture,
+    EventReport, EventSubscription, HandlerLiveness, HandlerUnloadRequest, InterceptHandlerFuture,
+    NotifyHandlerFuture, SubscriptionScope, TransformHandlerFuture,
 };
 use crate::id::{Generation, KernelName, OperationId, OwnerId, PluginId, ScopeId};
 use crate::lifecycle::{self, Activation, ActivationToken, PluginState};
@@ -94,6 +132,7 @@ use crate::plugin::{
 };
 use crate::scope::{Scope, WatchShared};
 use crate::service::{LeasedService, ServiceHandle, ServiceKey};
+use crate::unwind::catch_sync;
 
 /// The number of reconciliation rounds one settle pass may run.
 ///
@@ -119,6 +158,13 @@ const MAX_SETTLE_ROUNDS: usize = 64;
 /// `DRAIN_SKIPPED` diagnostic per revoked group. `Drop` cannot await, so stop
 /// hooks and asynchronous drain are not run on this path. Hosts that need
 /// those phases call [`Kernel::shutdown`] before dropping the kernel.
+///
+/// A kernel handle is not a general-purpose reentrancy escape hatch: plugin
+/// and handler code runs inside the kernel's call, and blocking that call on
+/// an unload of its own activation can deadlock on the lease it still holds.
+/// Event handlers must use
+/// [`EventHandlerContext::request_owner_unload`](crate::EventHandlerContext::request_owner_unload)
+/// instead.
 pub struct Kernel {
     inner: Arc<KernelInner>,
 }
@@ -137,6 +183,9 @@ impl Kernel {
             pending_drains: Mutex::new(Vec::new()),
             diagnostics: Arc::new(KernelDiagnosticsInner::new()),
             shutdown_complete: AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown: Mutex::new(ShutdownState::default()),
+            shutdown_next_waiter: AtomicU64::new(1),
         });
 
         let weak = Arc::downgrade(&inner);
@@ -332,9 +381,16 @@ impl Kernel {
         F: Fn(EventEnvelope<T>, EventHandlerContext) -> NotifyHandlerFuture + Send + Sync + 'static,
     {
         let scope = self.event_scope(target)?;
-        self.inner
-            .events
-            .subscribe_notify(key, &scope, target, None, None, true, handler)
+        self.inner.events.subscribe_notify(
+            key,
+            &scope,
+            target,
+            None,
+            None,
+            true,
+            HandlerLiveness::host(),
+            handler,
+        )
     }
 
     /// Subscribes a transform handler at `target` scope.
@@ -352,9 +408,16 @@ impl Kernel {
             + 'static,
     {
         let scope = self.event_scope(target)?;
-        self.inner
-            .events
-            .subscribe_transform(key, &scope, target, None, None, true, handler)
+        self.inner.events.subscribe_transform(
+            key,
+            &scope,
+            target,
+            None,
+            None,
+            true,
+            HandlerLiveness::host(),
+            handler,
+        )
     }
 
     /// Subscribes an intercept handler at `target` scope.
@@ -372,9 +435,16 @@ impl Kernel {
             + 'static,
     {
         let scope = self.event_scope(target)?;
-        self.inner
-            .events
-            .subscribe_intercept(key, &scope, target, None, None, true, handler)
+        self.inner.events.subscribe_intercept(
+            key,
+            &scope,
+            target,
+            None,
+            None,
+            true,
+            HandlerLiveness::host(),
+            handler,
+        )
     }
 
     /// Emits a host event in `target` scope.
@@ -401,7 +471,8 @@ impl Kernel {
         cancellation: Option<&Cancellation>,
     ) -> Result<EventReport<T>, KernelError> {
         let scope = self.inner.scope.find_scope(target)?;
-        self.inner
+        let result = self
+            .inner
             .events
             .dispatch(
                 key,
@@ -410,7 +481,9 @@ impl Kernel {
                 None,
                 cancellation.cloned(),
             )
-            .await
+            .await;
+        self.run_handler_unload_requests().await;
+        result
     }
 
     fn event_scope(&self, target: SubscriptionScope) -> Result<Scope, KernelError> {
@@ -516,7 +589,11 @@ impl Kernel {
 
     /// Unloads one plugin from the root provider scope.
     ///
-    /// A convenience wrapper over [`Kernel::unload_in`].
+    /// A convenience wrapper over [`Kernel::unload_in`]. It has the same
+    /// reentrancy rule: a handler must not unload the activation it belongs to
+    /// synchronously; it requests that through
+    /// [`EventHandlerContext::request_owner_unload`](crate::EventHandlerContext::request_owner_unload)
+    /// instead.
     pub async fn unload<P>(&self, plugin: P) -> Result<Option<UnloadOutcome>, KernelError>
     where
         P: Borrow<PluginId>,
@@ -538,6 +615,15 @@ impl Kernel {
     /// Unloading an absent or already disposed plugin is idempotent and
     /// returns `Ok(None)`. A foreign or closed target scope returns
     /// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound).
+    ///
+    /// # Reentrancy
+    ///
+    /// Calling this for the activation whose event handler is currently
+    /// running is not supported. The drain waits for the handler lease that
+    /// the caller still holds, so the only possible outcome is a self-deadlock.
+    /// A handler must call
+    /// [`EventHandlerContext::request_owner_unload`](crate::EventHandlerContext::request_owner_unload)
+    /// and let the kernel run this operation after the lease is released.
     pub async fn unload_in<P>(
         &self,
         target: ScopeId,
@@ -552,6 +638,9 @@ impl Kernel {
 
     /// Unloads one plugin from the root provider scope with an optional
     /// cancellation signal.
+    ///
+    /// A handler must not call this for its own activation synchronously; see
+    /// [`Kernel::unload_in`] for the supported request path.
     pub async fn unload_with_cancellation<P>(
         &self,
         plugin: P,
@@ -775,10 +864,56 @@ impl Kernel {
     /// through [`Scope::register`] calls this to let waiting dependents finish.
     /// A caller-driven [`Kernel::mount`] or [`Kernel::reload`] already settles
     /// on its own.
+    /// Drives every operation that became ready.
+    ///
+    /// The pass first reconciles the active plugins against the current
+    /// services: a required provider that disappeared pends or deactivates its
+    /// dependents according to their descriptor, and a compatible replacement
+    /// restarts them only when they asked for it. It then drives every pending
+    /// operation that has no caller, creating the dependent generation with
+    /// [`PluginFactory::create`]. Operations that are still missing a required
+    /// service stay pending and are reported in the result.
+    ///
+    /// The kernel has no executor, so a host that registers a service directly
+    /// through [`Scope::register`] calls this to let waiting dependents finish.
+    /// A caller-driven [`Kernel::mount`] or [`Kernel::reload`] already settles
+    /// on its own.
+    ///
+    /// A dependency cascade that has to drain a revoked activation is
+    /// cancellable with [`Kernel::settle_pending_with_cancellation`]. This
+    /// convenience entry has no token, so its drain wait completes when the
+    /// last lease is released.
     pub async fn settle_pending(&self) -> SettlementReport {
+        // Without a cancellation token no drain can report cancellation.
+        self.settle_pending_inner(None).await.unwrap_or_default()
+    }
+
+    /// Drives ready operations until completion or cancellation.
+    ///
+    /// Cancellation is observed while a dependency cascade drains a revoked
+    /// activation. The cancelled group and the operations that already
+    /// completed cleaning up stay recorded; the return value is
+    /// [`KernelErrorCode::DrainCancelled`](crate::KernelErrorCode::DrainCancelled)
+    /// with the live lease count of the group that stopped. A later
+    /// [`Kernel::drain_pending`] or settle call resumes the remaining cleanup.
+    /// Every other failure is reported in the returned
+    /// [`SettlementReport::failed`] list, exactly as for
+    /// [`Kernel::settle_pending`].
+    pub async fn settle_pending_with_cancellation(
+        &self,
+        cancellation: &Cancellation,
+    ) -> Result<SettlementReport, KernelError> {
+        self.settle_pending_inner(Some(cancellation)).await
+    }
+
+    async fn settle_pending_inner(
+        &self,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<SettlementReport, KernelError> {
+        self.run_handler_unload_requests().await;
         let mut report = SettlementReport::default();
         for _ in 0..MAX_SETTLE_ROUNDS {
-            let revoked = self.reconcile().await;
+            let revoked = self.reconcile(cancellation).await?;
             let candidates = {
                 let plugins = lock(&self.inner.plugins);
                 plugins
@@ -794,18 +929,25 @@ impl Kernel {
             };
             let mut progressed = revoked;
             for (key, operation) in candidates {
-                match self
+                let mut guard = SettledOperationGuard {
+                    inner: Arc::clone(&self.inner),
+                    key: key.clone(),
+                    operation,
+                    armed: true,
+                };
+                let driven = self
                     .drive_operation(key.clone(), operation, DriveMode::Once)
-                    .await
-                {
+                    .await;
+                guard.disarm();
+                match driven {
                     Ok(OperationResult::Activated(handle)) => {
                         report.activated.push(handle);
                         progressed = true;
                     }
                     Ok(OperationResult::Replaced { handle, previous }) => {
                         let _drained = self
-                            .drain_activation(key.clone(), previous, None, Vec::new())
-                            .await;
+                            .drain_activation(key.clone(), previous, cancellation, Vec::new())
+                            .await?;
                         report.activated.push(handle);
                         progressed = true;
                     }
@@ -822,7 +964,7 @@ impl Kernel {
             }
         }
         report.pending = self.pending_operations();
-        report
+        Ok(report)
     }
 
     /// Finishes every effect group that a cancelled reload, unload,
@@ -840,41 +982,186 @@ impl Kernel {
     /// kernel does not add a timeout: a lease that is never released keeps the
     /// method waiting, and the host decides how to handle that condition.
     pub async fn drain_pending(&self) -> Vec<DrainReport> {
+        // Without a cancellation token no drain can report cancellation.
+        self.drain_pending_inner(None).await.unwrap_or_default()
+    }
+
+    /// Finishes every pending effect group until completion or cancellation.
+    ///
+    /// Cancellation is checked while a group waits for leases. A cancelled
+    /// call returns
+    /// [`KernelErrorCode::DrainCancelled`](crate::KernelErrorCode::DrainCancelled)
+    /// with the live lease count of the group that stopped and restores that
+    /// group, plus every group it had not reached yet, to the pending list. No
+    /// cleanup callback is lost and a later call resumes from the same position.
+    pub async fn drain_pending_with_cancellation(
+        &self,
+        cancellation: &Cancellation,
+    ) -> Result<Vec<DrainReport>, KernelError> {
+        self.drain_pending_inner(Some(cancellation)).await
+    }
+
+    async fn drain_pending_inner(
+        &self,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<Vec<DrainReport>, KernelError> {
+        self.run_handler_unload_requests().await;
         let pending = {
             let mut pending = lock(&self.inner.pending_drains);
             std::mem::take(&mut *pending)
         };
 
-        let mut reports = Vec::with_capacity(pending.len());
-        for entry in pending {
-            let mut report = entry.effects.drain().await;
-            for failure in entry.failures {
-                report.push_failure(failure);
+        let mut batch = PendingDrainBatch {
+            inner: Arc::clone(&self.inner),
+            entries: VecDeque::from(pending),
+        };
+        let mut reports = Vec::with_capacity(batch.entries.len());
+        while let Some(entry) = batch.entries.front() {
+            match drain_effects(&entry.effects, cancellation).await {
+                DrainOutcome::Completed(mut report) => {
+                    let Some(entry) = batch.entries.pop_front() else {
+                        return Err(KernelError::internal_state(
+                            "a pending drain disappeared while it was draining",
+                        ));
+                    };
+                    for failure in entry.failures {
+                        report.push_failure(failure);
+                    }
+                    self.finish_pending_unload(entry.scope_id, entry.plugin, entry.generation);
+                    reports.push(report);
+                }
+                DrainOutcome::Cancelled { active_leases } => {
+                    return Err(KernelError::drain_cancelled(
+                        entry.plugin.clone(),
+                        entry.effects.owner(),
+                        entry.generation,
+                        active_leases,
+                    ));
+                }
             }
-            self.finish_pending_unload(entry.scope_id, entry.plugin, entry.generation);
-            reports.push(report);
         }
-        reports
+        Ok(reports)
     }
 
     /// Shuts the kernel down and returns one report per activation.
     ///
-    /// The sequence is: cancel every pending operation and wake its waiter,
-    /// revoke every remaining effect group, close every plugin's private scope,
-    /// run every stop hook, drain every group and every pending drain, close
-    /// the provider scope and mark the kernel complete. The call is idempotent;
-    /// a second call returns an empty vector and does not error.
+    /// The sequence is: stop accepting new operations and events, cancel every
+    /// pending operation and wake its waiter, revoke every remaining effect
+    /// group, close every plugin's private scope, run every stop hook, drain
+    /// every group and every pending drain, close the provider scope and mark
+    /// the kernel complete.
+    ///
+    /// The call is repeatable. A second call returns an empty vector only when
+    /// shutdown has actually completed. While another caller is still stopping
+    /// or draining, a concurrent call waits for that caller instead of
+    /// reporting completion. A cancelled shutdown leaves the remaining work in
+    /// the kernel; [`Kernel::shutdown`], [`Kernel::shutdown_with_cancellation`]
+    /// or [`Kernel::drain_pending`] can finish it later. Cancellation can
+    /// interrupt a stop hook, in which case a later shutdown runs that hook
+    /// again with the same instance.
     ///
     /// A plugin that failed before it created effects has no drain report and
-    /// reports `None`. A shutdown does not impose a drain deadline; a host that
-    /// needs one should unload with a [`Cancellation`] first and then call
-    /// [`Kernel::drain_pending`] or this method.
+    /// reports `None`.
     pub async fn shutdown(&self) -> Vec<PluginShutdownReport> {
-        if self.inner.shutdown_complete.load(Ordering::Acquire) {
-            return Vec::new();
+        // Without a cancellation token no drain or stop can be cancelled.
+        self.shutdown_inner(None).await.unwrap_or_default()
+    }
+
+    /// Shuts the kernel down until completion or cancellation.
+    ///
+    /// Cancellation is observed before a stop hook, while a stop hook runs and
+    /// while an effect group waits for leases. A cancelled call returns
+    /// [`KernelErrorCode::DrainCancelled`](crate::KernelErrorCode::DrainCancelled)
+    /// with the live lease count of the activation that stopped, restores every
+    /// not-yet-drained activation and pending drain in the kernel, and lets
+    /// [`Kernel::drain_pending`] finish groups that were handed to it. New
+    /// mounts and emits keep failing after a cancellation because shutdown has
+    /// begun.
+    pub async fn shutdown_with_cancellation(
+        &self,
+        cancellation: &Cancellation,
+    ) -> Result<Vec<PluginShutdownReport>, KernelError> {
+        self.shutdown_inner(Some(cancellation)).await
+    }
+
+    async fn shutdown_inner(
+        &self,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<Vec<PluginShutdownReport>, KernelError> {
+        loop {
+            let role = {
+                let mut state = lock(&self.inner.shutdown);
+                match state.phase {
+                    ShutdownPhase::Complete => return Ok(Vec::new()),
+                    ShutdownPhase::Running => {
+                        let id = self
+                            .inner
+                            .shutdown_next_waiter
+                            .fetch_add(1, Ordering::Relaxed);
+                        ShutdownRole::Wait(ShutdownWait {
+                            inner: Arc::clone(&self.inner),
+                            id,
+                        })
+                    }
+                    ShutdownPhase::Idle => {
+                        state.phase = ShutdownPhase::Running;
+                        // Close the door before releasing the phase lock so a
+                        // concurrent mount cannot slip in between "shutdown
+                        // began" and the work extraction.
+                        self.inner.shutdown_started.store(true, Ordering::Release);
+                        self.inner.events.begin_shutdown();
+                        ShutdownRole::Drive
+                    }
+                }
+            };
+
+            let work = match role {
+                ShutdownRole::Wait(wait) => {
+                    wait.await;
+                    continue;
+                }
+                ShutdownRole::Drive => self.prepare_shutdown(),
+            };
+            let mut driver = ShutdownDriver {
+                inner: Arc::clone(&self.inner),
+                work: Some(work),
+            };
+
+            let outcome = match driver.work_mut() {
+                Some(work) => self.run_shutdown_work(work, cancellation).await,
+                // The driver owns the work until it either completes or
+                // restores it; this branch is unreachable.
+                None => Ok(()),
+            };
+
+            match outcome {
+                Ok(()) => {
+                    self.inner.scope.close();
+                    let reports = driver.complete();
+                    self.inner.shutdown_complete.store(true, Ordering::Release);
+                    return Ok(reports);
+                }
+                Err(error) => {
+                    driver.restore();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Takes the kernel's shutdown work, or resumes the work an earlier
+    /// cancelled call stored.
+    fn prepare_shutdown(&self) -> ShutdownWork {
+        if let Some(mut work) = lock(&self.inner.shutdown).work.take() {
+            // A cancelled call returns its not-yet-drained groups to the
+            // pending list so that `drain_pending` can finish them. A resumed
+            // shutdown takes them back before finishing the scope.
+            let mut pending = lock(&self.inner.pending_drains);
+            work.pending.extend(std::mem::take(&mut *pending));
+            return work;
         }
 
-        let (records, pending_drains) = {
+        let (records, pending) = {
             let _commit = lock(&self.inner.commit);
             self.inner.cancel_all_operations();
             let mut plugins = lock(&self.inner.plugins);
@@ -882,7 +1169,7 @@ impl Kernel {
             (std::mem::take(&mut *plugins), std::mem::take(&mut *pending))
         };
 
-        let pending_keys = pending_drains
+        let pending_keys = pending
             .iter()
             .map(|entry| (entry.scope_id, entry.plugin.clone(), entry.generation))
             .collect::<BTreeSet<_>>();
@@ -907,6 +1194,8 @@ impl Kernel {
             if effects.is_none() && plugin_instance.is_none() {
                 continue;
             }
+            let covered_by_pending =
+                effects.is_none() && pending_keys.contains(&(scope_id, plugin.clone(), generation));
             activations.push(ShutdownActivation {
                 scope_id,
                 plugin,
@@ -915,68 +1204,231 @@ impl Kernel {
                 effects,
                 plugin_instance,
                 stop_failures: Vec::new(),
+                stopped: false,
+                covered_by_pending,
             });
         }
 
-        for activation in &mut activations {
-            if let Some(instance) = activation.plugin_instance.as_mut() {
-                if let Err(error) = instance.stop().await {
-                    activation.stop_failures.push(error);
+        ShutdownWork {
+            activations,
+            pending: VecDeque::from(pending),
+            reports: Vec::new(),
+            next_stop: 0,
+            next_drain: 0,
+        }
+    }
+
+    async fn run_shutdown_work(
+        &self,
+        work: &mut ShutdownWork,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<(), KernelError> {
+        while work.next_stop < work.activations.len() {
+            let index = work.next_stop;
+            let (stopped, plugin_id, generation, owner) = {
+                let activation = &work.activations[index];
+                (
+                    activation.stopped,
+                    activation.plugin.clone(),
+                    activation.generation,
+                    activation.owner,
+                )
+            };
+            if stopped {
+                work.next_stop += 1;
+                continue;
+            }
+            let active_leases = work.activations[index]
+                .effects
+                .as_ref()
+                .map(EffectGroup::pending_lease_count)
+                .unwrap_or(0);
+            if cancellation
+                .map(Cancellation::is_cancelled)
+                .unwrap_or(false)
+            {
+                if let Some(owner) = owner {
+                    return Err(KernelError::drain_cancelled(
+                        plugin_id,
+                        owner,
+                        generation,
+                        active_leases,
+                    ));
+                }
+                work.next_stop = work.activations.len();
+                break;
+            }
+
+            if work.activations[index].plugin_instance.is_none() {
+                work.activations[index].stopped = true;
+                work.next_stop += 1;
+                continue;
+            }
+            let outcome = stop_plugin_in_slot(
+                &mut work.activations[index].plugin_instance,
+                &plugin_id,
+                generation,
+                cancellation,
+            )
+            .await;
+            match outcome {
+                PluginStop::Completed(result) => {
+                    if let Err(error) = result {
+                        work.activations[index].stop_failures.push(error);
+                    }
+                    work.activations[index].stopped = true;
+                    work.next_stop += 1;
+                }
+                PluginStop::Panicked(error) => {
+                    work.activations[index].stop_failures.push(error);
+                    work.activations[index].stopped = true;
+                    work.next_stop += 1;
+                }
+                PluginStop::Cancelled => {
+                    let Some(owner) = owner else {
+                        // A record without a current activation has no stop
+                        // hook to cancel; leave it for the drain phase.
+                        work.activations[index].stopped = true;
+                        work.next_stop += 1;
+                        continue;
+                    };
+                    return Err(KernelError::drain_cancelled(
+                        plugin_id,
+                        owner,
+                        generation,
+                        active_leases,
+                    ));
                 }
             }
         }
 
-        let mut reports = Vec::with_capacity(activations.len() + pending_drains.len());
-        for activation in activations {
-            let covered_by_pending = activation.effects.is_none()
-                && pending_keys.contains(&(
-                    activation.scope_id,
-                    activation.plugin.clone(),
-                    activation.generation,
-                ));
-            if covered_by_pending {
+        while work.next_drain < work.activations.len() {
+            let index = work.next_drain;
+            if work.activations[index].covered_by_pending {
+                work.next_drain += 1;
                 continue;
             }
-
-            let report = match activation.effects {
-                Some(effects) => {
-                    let mut report = effects.drain().await;
-                    for failure in activation.stop_failures {
-                        report.push_failure(failure);
-                    }
-                    Some(report)
-                }
-                None => stop_only_report(
+            let (scope_id, plugin, owner, generation) = {
+                let activation = &work.activations[index];
+                (
+                    activation.scope_id,
                     activation.plugin.clone(),
                     activation.owner,
                     activation.generation,
-                    activation.stop_failures,
-                ),
+                )
             };
-            reports.push(PluginShutdownReport {
-                scope_id: activation.scope_id,
-                plugin: activation.plugin,
-                generation: activation.generation,
-                report,
-            });
-        }
-
-        for entry in pending_drains {
-            let mut report = entry.effects.drain().await;
-            for failure in entry.failures {
-                report.push_failure(failure);
+            let effects = work.activations[index].effects.take();
+            let stop_failures = std::mem::take(&mut work.activations[index].stop_failures);
+            let Some(effects) = effects else {
+                let report = stop_only_report(plugin.clone(), owner, generation, stop_failures);
+                work.reports.push(PluginShutdownReport {
+                    scope_id,
+                    plugin,
+                    generation,
+                    report,
+                });
+                work.next_drain += 1;
+                continue;
+            };
+            let owner = owner.unwrap_or_else(|| effects.owner());
+            match drain_effects(&effects, cancellation).await {
+                DrainOutcome::Completed(mut report) => {
+                    for failure in stop_failures {
+                        report.push_failure(failure);
+                    }
+                    work.reports.push(PluginShutdownReport {
+                        scope_id,
+                        plugin,
+                        generation,
+                        report: Some(report),
+                    });
+                    work.next_drain += 1;
+                }
+                DrainOutcome::Cancelled { active_leases } => {
+                    // Hand the resumable group to the pending list so that
+                    // `drain_pending` can finish it even if the host never
+                    // calls shutdown again.
+                    work.activations[index].effects = None;
+                    work.activations[index].stop_failures = Vec::new();
+                    work.activations[index].covered_by_pending = true;
+                    work.pending.push_front(PendingDrain {
+                        scope_id,
+                        plugin: plugin.clone(),
+                        generation,
+                        effects,
+                        failures: stop_failures,
+                    });
+                    return Err(KernelError::drain_cancelled(
+                        plugin,
+                        owner,
+                        generation,
+                        active_leases,
+                    ));
+                }
             }
-            reports.push(PluginShutdownReport {
-                scope_id: entry.scope_id,
-                plugin: entry.plugin,
-                generation: entry.generation,
-                report: Some(report),
-            });
         }
 
-        self.inner.scope.close();
-        self.inner.shutdown_complete.store(true, Ordering::Release);
-        reports
+        while let Some(entry) = work.pending.pop_front() {
+            match drain_effects(&entry.effects, cancellation).await {
+                DrainOutcome::Completed(mut report) => {
+                    for failure in entry.failures {
+                        report.push_failure(failure);
+                    }
+                    work.reports.push(PluginShutdownReport {
+                        scope_id: entry.scope_id,
+                        plugin: entry.plugin,
+                        generation: entry.generation,
+                        report: Some(report),
+                    });
+                }
+                DrainOutcome::Cancelled { active_leases } => {
+                    let error = KernelError::drain_cancelled(
+                        entry.plugin.clone(),
+                        entry.effects.owner(),
+                        entry.generation,
+                        active_leases,
+                    );
+                    work.pending.push_front(entry);
+                    return Err(error);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Applies every owner-unload request queued by an event handler.
+    ///
+    /// Requests are executed after the dispatch that queued them returns, so
+    /// the handler lease is already released and the unload drain cannot wait
+    /// for the handler itself.
+    async fn run_handler_unload_requests(&self) {
+        let requests = self.inner.events.take_unload_requests();
+        if self.inner.shutdown_started.load(Ordering::Acquire) {
+            return;
+        }
+        for request in requests {
+            if let Some((scope, plugin)) = self.unload_request_target(&request) {
+                // A requested unload settles again, so the call is boxed to
+                // keep the future type finite. The request set was taken
+                // before the call, so the nested settle sees no request and
+                // cannot recurse into another unload.
+                let _outcome =
+                    Box::pin(self.unload_in_with_cancellation(scope, plugin, None)).await;
+            }
+        }
+    }
+
+    fn unload_request_target(&self, request: &HandlerUnloadRequest) -> Option<(ScopeId, PluginId)> {
+        let plugins = lock(&self.inner.plugins);
+        plugins.iter().find_map(|((scope, plugin), record)| {
+            let matches = record.current.as_ref().is_some_and(|current| {
+                current.owner == request.owner()
+                    && current.generation == request.generation()
+                    && plugin == &request.plugin()
+            });
+            matches.then_some((*scope, plugin.clone()))
+        })
     }
 
     /// Resolves a target provider scope in this kernel's scope tree.
@@ -1031,7 +1483,7 @@ impl Kernel {
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
 
-        if self.inner.shutdown_complete.load(Ordering::Acquire) {
+        if self.inner.shutdown_started.load(Ordering::Acquire) {
             return Err(KernelError::scope_closed(self.inner.scope.id()));
         }
         if provider.is_closed() {
@@ -1226,9 +1678,15 @@ impl Kernel {
                 slot.missing.clear();
             }
 
-            let instance = match factory.create() {
-                Ok(instance) => instance,
-                Err(error) => {
+            let instance = match catch_sync(|| factory.create()) {
+                Ok(Ok(instance)) => instance,
+                Ok(Err(error)) => {
+                    self.fail_operation(key.clone(), operation, &error);
+                    return Err(error);
+                }
+                Err(_payload) => {
+                    let error =
+                        KernelError::plugin_panicked(key.1.clone(), generation, PanicStage::Create);
                     self.fail_operation(key.clone(), operation, &error);
                     return Err(error);
                 }
@@ -1285,6 +1743,13 @@ impl Kernel {
         };
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
+
+        if self.inner.shutdown_started.load(Ordering::Acquire) {
+            return Err(CommitFailure::Failed(
+                KernelError::operation_cancelled(key.1, operation),
+                Box::new(activation),
+            ));
+        }
 
         let (descriptor, excluded, version) = {
             let record = match plugins.get_mut(&key) {
@@ -1622,7 +2087,9 @@ impl Kernel {
         token.revoke();
         effects.revoke();
         scope.close();
-        let _stopped = plugin.stop().await;
+        let plugin_id = effects.plugin();
+        let generation = effects.generation();
+        let _stopped = stop_plugin(&mut plugin, &plugin_id, generation, None).await;
         let _report = effects.drain().await;
     }
 
@@ -1637,7 +2104,9 @@ impl Kernel {
         token.revoke();
         effects.revoke();
         scope.close();
-        let _stopped = plugin.stop().await;
+        let plugin_id = effects.plugin();
+        let generation = effects.generation();
+        let _stopped = stop_plugin(&mut plugin, &plugin_id, generation, None).await;
         lifecycle::rollback(&effects, source).await
     }
 
@@ -1647,8 +2116,9 @@ impl Kernel {
     /// Returns whether an activation was revoked, which counts as progress for
     /// a settle pass. A service or declaration change in another isolated
     /// scope is not visible here and therefore neither satisfies nor restarts
-    /// this record.
-    async fn reconcile(&self) -> bool {
+    /// this record. A cancelled cascade drain is returned to the caller after
+    /// the revoked group was recorded in the pending drains.
+    async fn reconcile(&self, cancellation: Option<&Cancellation>) -> Result<bool, KernelError> {
         let actions = {
             let _commit = lock(&self.inner.commit);
             let mut plugins = lock(&self.inner.plugins);
@@ -1754,11 +2224,11 @@ impl Kernel {
             if let CascadeAction::Drain { key, activation } = action {
                 progressed = true;
                 let _drained = self
-                    .drain_activation(key, activation, None, Vec::new())
-                    .await;
+                    .drain_activation(key, activation, cancellation, Vec::new())
+                    .await?;
             }
         }
-        progressed
+        Ok(progressed)
     }
 
     /// Revokes, stops and drains one activation, returning its drain report.
@@ -1787,18 +2257,40 @@ impl Kernel {
         effects.revoke();
         scope.close();
 
-        if let Err(error) = instance.stop().await {
-            failures.push(error);
-        }
+        // The guard owns a handle to the revoked group before the stop hook
+        // runs, so dropping the caller future during stop still leaves the
+        // group recoverable through `drain_pending`.
+        let mut guard = DrainActivationGuard {
+            inner: Arc::clone(&self.inner),
+            scope_id: key.0,
+            plugin: key.1.clone(),
+            generation,
+            effects: effects.clone(),
+            failures: failures.clone(),
+            armed: true,
+        };
 
+        let plugin_id = effects.plugin();
+        match stop_plugin(&mut instance, &plugin_id, generation, None).await {
+            PluginStop::Completed(Ok(())) => {}
+            PluginStop::Completed(Err(error)) | PluginStop::Panicked(error) => {
+                guard.failures.push(error.clone());
+                failures.push(error);
+            }
+            // The unload and cascade drains observe cancellation at the drain
+            // wait, not at the stop hook, so this outcome is unreachable here.
+            PluginStop::Cancelled => {}
+        }
         match drain_effects(&effects, cancellation).await {
             DrainOutcome::Completed(mut report) => {
+                guard.disarm();
                 for failure in failures {
                     report.push_failure(failure);
                 }
                 Ok(report)
             }
             DrainOutcome::Cancelled { active_leases } => {
+                guard.disarm();
                 self.record_pending_drain(PendingDrain {
                     scope_id: key.0,
                     plugin: key.1.clone(),
@@ -2232,6 +2724,9 @@ struct KernelInner {
     pending_drains: Mutex<Vec<PendingDrain>>,
     diagnostics: Arc<KernelDiagnosticsInner>,
     shutdown_complete: AtomicBool,
+    shutdown_started: AtomicBool,
+    shutdown: Mutex<ShutdownState>,
+    shutdown_next_waiter: AtomicU64,
 }
 
 impl KernelInner {
@@ -2344,6 +2839,27 @@ impl KernelInner {
         true
     }
 
+    /// Returns one background operation to the pending state after its
+    /// settle future was dropped.
+    fn reset_operation_drive(&self, key: &PluginKey, operation: OperationId) {
+        let _commit = lock(&self.commit);
+        let mut plugins = lock(&self.plugins);
+        let record = match plugins.get_mut(key) {
+            Some(record) => record,
+            None => return,
+        };
+        let slot = match record.operation.as_mut() {
+            Some(slot) if slot.id == operation && !slot.cancelled => slot,
+            _ => return,
+        };
+        slot.driving = false;
+        slot.waiting = false;
+        slot.watch = None;
+        if slot.state == PluginState::Loading {
+            slot.state = PluginState::Pending;
+        }
+    }
+
     fn cancel_all_operations(&self) {
         let watches = {
             let mut plugins = lock(&self.plugins);
@@ -2430,6 +2946,137 @@ impl KernelDiagnosticsInner {
     }
 }
 
+/// Restores a settle-driven operation to `PENDING` when its future is dropped
+/// before it reaches a terminal outcome.
+struct SettledOperationGuard {
+    inner: Arc<KernelInner>,
+    key: PluginKey,
+    operation: OperationId,
+    armed: bool,
+}
+
+impl SettledOperationGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SettledOperationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.reset_operation_drive(&self.key, self.operation);
+        }
+    }
+}
+
+/// Owns the entries a `drain_pending` call took from the kernel.
+///
+/// Dropping the call before every entry completed puts the remaining groups
+/// back, so a cancelled or abandoned recovery never loses a cleanup.
+struct PendingDrainBatch {
+    inner: Arc<KernelInner>,
+    entries: VecDeque<PendingDrain>,
+}
+
+impl Drop for PendingDrainBatch {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let mut pending = lock(&self.inner.pending_drains);
+            pending.extend(std::mem::take(&mut self.entries));
+        }
+    }
+}
+
+/// Keeps a revoked activation's effect group recoverable while its drain runs.
+struct DrainActivationGuard {
+    inner: Arc<KernelInner>,
+    scope_id: ScopeId,
+    plugin: PluginId,
+    generation: Generation,
+    effects: EffectGroup,
+    failures: Vec<KernelError>,
+    armed: bool,
+}
+
+impl DrainActivationGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DrainActivationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(&self.inner.pending_drains).push(PendingDrain {
+                scope_id: self.scope_id,
+                plugin: self.plugin.clone(),
+                generation: self.generation,
+                effects: self.effects.clone(),
+                failures: self.failures.clone(),
+            });
+        }
+    }
+}
+
+/// Owns the shutdown work while this caller is the driver.
+///
+/// Dropping the shutdown future stops the current await and restores the work
+/// and the idle phase, so another caller can resume instead of waiting on a
+/// driver that no longer exists.
+struct ShutdownDriver {
+    inner: Arc<KernelInner>,
+    work: Option<ShutdownWork>,
+}
+
+impl ShutdownDriver {
+    fn work_mut(&mut self) -> Option<&mut ShutdownWork> {
+        self.work.as_mut()
+    }
+
+    fn complete(&mut self) -> Vec<PluginShutdownReport> {
+        let Some(mut work) = self.work.take() else {
+            return Vec::new();
+        };
+        let reports = std::mem::take(&mut work.reports);
+        let wakers = {
+            let mut state = lock(&self.inner.shutdown);
+            state.work = None;
+            state.phase = ShutdownPhase::Complete;
+            take_shutdown_waiters(&mut state)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        reports
+    }
+
+    fn restore(&mut self) {
+        let Some(mut work) = self.work.take() else {
+            return;
+        };
+        for entry in std::mem::take(&mut work.pending) {
+            lock(&self.inner.pending_drains).push(entry);
+        }
+        let wakers = {
+            let mut state = lock(&self.inner.shutdown);
+            state.work = Some(work);
+            state.phase = ShutdownPhase::Idle;
+            take_shutdown_waiters(&mut state)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for ShutdownDriver {
+    fn drop(&mut self) {
+        if self.work.is_some() {
+            self.restore();
+        }
+    }
+}
+
 struct PendingDrain {
     scope_id: ScopeId,
     plugin: PluginId,
@@ -2446,6 +3093,171 @@ struct ShutdownActivation {
     effects: Option<EffectGroup>,
     plugin_instance: Option<Box<dyn Plugin>>,
     stop_failures: Vec<KernelError>,
+    stopped: bool,
+    covered_by_pending: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ShutdownPhase {
+    #[default]
+    Idle,
+    Running,
+    Complete,
+}
+
+#[derive(Default)]
+struct ShutdownState {
+    phase: ShutdownPhase,
+    work: Option<ShutdownWork>,
+    waiters: BTreeMap<u64, Waker>,
+}
+
+struct ShutdownWork {
+    activations: Vec<ShutdownActivation>,
+    pending: VecDeque<PendingDrain>,
+    reports: Vec<PluginShutdownReport>,
+    next_stop: usize,
+    next_drain: usize,
+}
+
+enum ShutdownRole {
+    Drive,
+    Wait(ShutdownWait),
+}
+
+/// A waker registration for a caller waiting on another shutdown driver.
+struct ShutdownWait {
+    inner: Arc<KernelInner>,
+    id: u64,
+}
+
+impl Future for ShutdownWait {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let mut state = lock(&this.inner.shutdown);
+        if state.phase != ShutdownPhase::Running {
+            let _removed = state.waiters.remove(&this.id);
+            return Poll::Ready(());
+        }
+        let _previous = state.waiters.insert(this.id, context.waker().clone());
+        if state.phase != ShutdownPhase::Running {
+            let _removed = state.waiters.remove(&this.id);
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for ShutdownWait {
+    fn drop(&mut self) {
+        let _removed = lock(&self.inner.shutdown).waiters.remove(&self.id);
+    }
+}
+
+fn take_shutdown_waiters(state: &mut ShutdownState) -> Vec<Waker> {
+    std::mem::take(&mut state.waiters).into_values().collect()
+}
+
+enum PluginStop {
+    Completed(Result<(), KernelError>),
+    Panicked(KernelError),
+    Cancelled,
+}
+
+/// Runs one stop hook with panic isolation and optional cancellation.
+///
+/// A cancellation drops the stop future; the plugin instance is left borrowed
+/// only for the duration of this call, so a resumed shutdown can run the hook
+/// again.
+/// Keeps a plugin instance in its shutdown slot while its stop hook runs.
+struct StopInstanceGuard<'a> {
+    slot: &'a mut Option<Box<dyn Plugin>>,
+    instance: Option<Box<dyn Plugin>>,
+}
+
+impl Drop for StopInstanceGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(instance) = self.instance.take() {
+            *self.slot = Some(instance);
+        }
+    }
+}
+
+async fn stop_plugin(
+    plugin: &mut Box<dyn Plugin>,
+    plugin_id: &PluginId,
+    generation: Generation,
+    cancellation: Option<&Cancellation>,
+) -> PluginStop {
+    run_stop(plugin, plugin_id, generation, cancellation).await
+}
+
+/// Runs one stop hook from an option slot without losing the instance when the
+/// caller drops the future.
+async fn stop_plugin_in_slot(
+    slot: &mut Option<Box<dyn Plugin>>,
+    plugin_id: &PluginId,
+    generation: Generation,
+    cancellation: Option<&Cancellation>,
+) -> PluginStop {
+    let instance = match slot.take() {
+        Some(instance) => instance,
+        None => return PluginStop::Completed(Ok(())),
+    };
+    let mut guard = StopInstanceGuard {
+        slot,
+        instance: Some(instance),
+    };
+    let Some(plugin) = guard.instance.as_mut() else {
+        return PluginStop::Completed(Ok(()));
+    };
+    run_stop(plugin, plugin_id, generation, cancellation).await
+}
+
+async fn run_stop(
+    plugin: &mut Box<dyn Plugin>,
+    plugin_id: &PluginId,
+    generation: Generation,
+    cancellation: Option<&Cancellation>,
+) -> PluginStop {
+    let future = match catch_sync(|| plugin.stop()) {
+        Ok(future) => future,
+        Err(_payload) => {
+            return PluginStop::Panicked(KernelError::plugin_panicked(
+                plugin_id.clone(),
+                generation,
+                PanicStage::Stop,
+            ))
+        }
+    };
+    let mut future = crate::unwind::CatchUnwind::new(future);
+    let mut wait = cancellation.map(Cancellation::cancelled);
+    let outcome = std::future::poll_fn(|context| {
+        if let Poll::Ready(result) = Pin::new(&mut future).poll(context) {
+            return Poll::Ready(Some(result));
+        }
+        if let Some(wait) = wait.as_mut() {
+            if let Poll::Ready(()) = Pin::new(wait).poll(context) {
+                return Poll::Ready(None);
+            }
+        }
+        Poll::Pending
+    })
+    .await;
+
+    match outcome {
+        Some(Ok(Ok(()))) => PluginStop::Completed(Ok(())),
+        Some(Ok(Err(error))) => PluginStop::Completed(Err(error)),
+        Some(Err(_payload)) => PluginStop::Panicked(KernelError::plugin_panicked(
+            plugin_id.clone(),
+            generation,
+            PanicStage::Stop,
+        )),
+        None => PluginStop::Cancelled,
+    }
 }
 
 struct PluginRecord {

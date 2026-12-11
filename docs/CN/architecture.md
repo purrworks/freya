@@ -8,8 +8,9 @@
 本文描述 freya 正在朝之构建的架构。Workspace 和 Crate 边界已经存在。Kernel 目前实现了
 类型化、带作用域的服务注册表、服务 Lease、可逆 Effect、带每次激活私有子 Scope 的事务化
 插件激活、服务声明的发布校验、带 Pending Operation 与 Provider 变化策略的依赖调度、带暂存
-订阅与 Handler Lease Drain 的有作用域实时事件、可取消 Drain 与协同 Shutdown，以及带
-`cancel_pending` 与 `settle_pending` 的 `mount` / `unload` / `reload` Supervisor。Runtime、
+订阅与 Handler Lease Drain 的有作用域实时事件、可取消且可恢复的 Drain 与 Shutdown、插件回调
+与事件 Handler 的 Panic 隔离，以及带 `cancel_pending` 与 `settle_pending` 的
+`mount` / `unload` / `reload` Supervisor。Runtime、
 Lua Host 和前端适配器尚未实现。代码继续落地后，本文必须描述真实的目录和契约，而不是继续
 描述计划。
 
@@ -135,16 +136,25 @@ Drop 撤销，并通过 Handler Lease Drain，运行中的 Handler 未完成时�
 Owner、Generation、序号与 Trace 随 Envelope 传递，重入与嵌套深度按 Key 设上限，取消在 Handler
 之间生效且不声称能中断正在运行的 Handler。
 
-替换 Generation 时，旧句柄与 Lease 保持有效，旧 EffectGroup 按注册逆序 Drain。unload/reload 接受
-可选 Cancellation；被取消的 Drain 会把已 Revoke 的 Group 留在 Kernel 的 Pending Drain 中，以
-`DRAIN_CANCELLED` 报告仍存活的 Lease 数，`drain_pending` 在 Lease 释放后完成清理。`shutdown` 先
-取消 Pending Operation，再依次 Revoke、Stop、Drain 并关闭 Provider Scope；`Drop` 只 Revoke 并记录
-`DRAIN_SKIPPED` 诊断。
+替换 Generation 时，旧句柄与 Lease 保持有效，旧 EffectGroup 按注册逆序 Drain。同一个 Group 的
+多个并发 Drain 中只有一者驱动清理，其余等待并拿到相同的最终报告，每个清理回调只执行一次。
+unload/reload、`drain_pending`、`settle_pending` 与 `shutdown` 接受可选 Cancellation；被取消的
+Drain 会把已 Revoke 的 Group 留在 Kernel 的 Pending Drain 中，以 `DRAIN_CANCELLED` 报告仍存活的
+Lease 数，后续 Drain 或 Shutdown 在 Lease 释放后完成清理。被取消的 Shutdown 可恢复，并继续拒绝
+新的 Mount 与 Emit；前一次 Shutdown 尚未 Stop/Drain 完成时，第二次调用会等待而不是假报完成。
+`Drop` 只 Revoke 并记录 `DRAIN_SKIPPED` 诊断。
+
+Plugin Factory、Load/Stop Hook 与事件 Handler 都经 `catch_unwind` 调用。Panic 会变成
+`PLUGIN_PANICKED` 或 `EVENT_HANDLER_PANICKED`，且不会把 Payload 复制进错误：Load Panic 回滚并
+标记 `FAILED`，Reload Panic 保留旧 Generation，Stop Panic 被记录后继续 Drain，Transform 或
+Intercept Panic 停止链并 Fail Closed。Handler 需要卸载自身激活时，通过
+`EventHandlerContext` 提交请求，Kernel 在分发返回、Handler Lease 释放后执行 Unload；在 Handler
+中同步卸载自己的 Owner 会等待该 Lease，因此不受支持。
 
 Kernel 不拥有 Executor，因此 `mount` 与 `reload` 驱动调用者请求的 Operation，并顺带推进因此就绪
 的其余 Operation；宿主直接修改服务或在 Kernel 调用之外观察到 Provider 恢复时，调用
 `settle_pending` 驱动剩余 Restart。Drain 与 Shutdown 都没有 Kernel 定时器，超时策略由上层
-Supervisor 负责。
+Supervisor 负责。Cancellation Token 支持多个并发 Waiter，各自注册并移除自己的 Waker。
 
 子 Scope 可以表示 App 或 Instance，但这些词汇仍属于 Runtime。Scope 可见性不能替代
 Capability 授权。

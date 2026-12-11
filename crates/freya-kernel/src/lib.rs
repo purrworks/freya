@@ -21,7 +21,8 @@
 //! - [`ServiceLease`] and [`LeasedService`] so a drain can wait for active
 //!   callers without blocking synchronous reads;
 //! - [`Effect`] and [`EffectGroup`] with synchronous, idempotent revoke,
-//!   asynchronous reverse-order drain and resumable cancellation;
+//!   asynchronous reverse-order drain, resumable cancellation and concurrent
+//!   drains that share one final report;
 //! - [`PluginDescriptor`], the object-safe [`Plugin`] load/stop contract and
 //!   [`PluginFactory`], which creates a fresh instance for every activation,
 //!   retry, reload and restart;
@@ -39,8 +40,14 @@
 //! - the [`PluginState`] lifecycle with explicit illegal-transition errors;
 //! - a [`Kernel`] supervisor with root-scope `mount`, `unload` and `reload`
 //!   conveniences plus target-scope `mount_in`, `unload_in`, `reload_in` and
-//!   `cancel_pending_in`, cancellable drains, `settle_pending`, pending-drain
-//!   recovery and coordinated `shutdown`;
+//!   `cancel_pending_in`, cancellable and resumable drains, `settle_pending`,
+//!   pending-drain recovery and a repeatable `shutdown` that blocks new
+//!   operations and waits for another incomplete shutdown;
+//! - panic isolation for plugin factories, load and stop hooks and event
+//!   handlers, reported as [`KernelErrorCode::PluginPanicked`] or
+//!   [`KernelErrorCode::EventHandlerPanicked`] without retaining the payload,
+//!   and a handler-requested owner unload that runs after the handler lease is
+//!   released;
 //! - typed, scoped live events: [`EventKey`] fixes the name, payload type and
 //!   [`DispatchMode`] of an event, [`EventEnvelope`] carries identity, scope,
 //!   owner, sequence and [`EventTrace`], and `notify`, `transform` and
@@ -49,8 +56,9 @@
 //!   by the same commit that publishes services, revoked with its effect group
 //!   or by dropping its [`EventSubscription`], and drained through a handler
 //!   lease that never claims cleanup while a handler still runs;
-//! - [`Cancellation`], a waker-based cancellation token that lets a host
-//!   deadline stop a drain wait without polling.
+//! - [`Cancellation`], a waker-based cancellation token with one cleanable
+//!   registration per concurrent waiter, so a host deadline can stop a drain
+//!   wait without polling.
 //!
 //! Live events are not durable events: a handler is not a projection fold and
 //! the kernel never persists a payload. There is no executor, clock or worker
@@ -73,6 +81,7 @@ mod lifecycle;
 mod plugin;
 mod scope;
 mod service;
+mod unwind;
 
 pub use cancel::{Cancellation, CancellationWait};
 pub use context::PluginContext;
@@ -83,7 +92,7 @@ pub use effect::{
     DrainFuture, DrainOutcome, DrainReport, Effect, EffectCleanupFuture, EffectGroup,
     EffectGroupState,
 };
-pub use error::{KernelError, KernelErrorCode};
+pub use error::{KernelError, KernelErrorCode, PanicStage};
 pub use event::{
     DispatchMode, EventDiagnostics, EventEnvelope, EventHandlerContext, EventKey, EventPathNode,
     EventReport, EventSpec, EventSubscription, EventTrace, InterceptDecision,

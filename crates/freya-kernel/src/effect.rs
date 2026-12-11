@@ -22,6 +22,12 @@
 //! continues from that point. This is what lets the kernel record a pending
 //! drain and finish it once the last lease is released.
 //!
+//! Several drains may observe the same group concurrently. Exactly one of them
+//! drives the cleanup callbacks; the others wait for that driver to finish and
+//! then return an identical final [`DrainReport`]. If the driver is cancelled,
+//! one of the waiting participants takes over. A concurrent call therefore
+//! never reports an unfinished group as clean and never runs a cleanup twice.
+//!
 //! Drop is a safety net, not a substitute for drain. When the last handle to a
 //! group is dropped without an explicit drain, the group still performs
 //! synchronous revoke so registrations cannot remain silently visible.
@@ -31,11 +37,12 @@
 //! supervisor above the kernel owns the clock and cancels a
 //! [`Cancellation`](crate::Cancellation) when its deadline expires.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use crate::cancel::Cancellation;
 use crate::error::KernelError;
@@ -174,9 +181,8 @@ impl std::fmt::Display for EffectGroupState {
 ///
 /// `failures` contains every cleanup error in execution order. Drain does not
 /// stop at the first failure, so the report is the complete rollback record
-/// for the group. A skipped concurrent drain is represented by a
-/// [`KernelErrorCode::DrainSkipped`](crate::KernelErrorCode::DrainSkipped)
-/// entry rather than silently returning success.
+/// for the group. A concurrent drain waits for the same completion and returns
+/// an identical report rather than claiming that no cleanup was needed.
 pub struct DrainReport {
     plugin: PluginId,
     owner: OwnerId,
@@ -193,15 +199,6 @@ impl DrainReport {
             failures: Vec::new(),
         }
     }
-
-    pub(crate) fn skipped(plugin: PluginId, owner: OwnerId, generation: Generation) -> Self {
-        let mut report = Self::new(plugin.clone(), owner, generation);
-        report
-            .failures
-            .push(KernelError::drain_skipped(plugin, owner, generation));
-        report
-    }
-
     /// Returns the plugin that owned the drained effect group.
     pub fn plugin(&self) -> PluginId {
         self.plugin.clone()
@@ -222,8 +219,11 @@ impl DrainReport {
         &self.failures
     }
 
-    /// Returns whether every cleanup succeeded and this caller drove the
-    /// drain.
+    /// Returns whether every cleanup succeeded.
+    ///
+    /// A concurrent caller receives the same final report as the driver, so a
+    /// clean report never means that this particular caller executed the
+    /// callbacks.
     pub fn is_clean(&self) -> bool {
         self.failures.is_empty()
     }
@@ -250,6 +250,17 @@ impl DrainReport {
 
     pub(crate) fn take_failures(&mut self) -> Vec<KernelError> {
         std::mem::take(&mut self.failures)
+    }
+}
+
+impl Clone for DrainReport {
+    fn clone(&self) -> Self {
+        Self {
+            plugin: self.plugin.clone(),
+            owner: self.owner,
+            generation: self.generation,
+            failures: self.failures.clone(),
+        }
     }
 }
 
@@ -319,6 +330,7 @@ impl EffectGroup {
                 drain_state: Mutex::new(DrainState::default()),
                 revoke_lock: Mutex::new(()),
                 driver: AtomicBool::new(false),
+                next_waiter: AtomicU64::new(1),
             }),
         }
     }
@@ -383,10 +395,10 @@ impl EffectGroup {
     ///
     /// The future must be driven to completion. Dropping it mid-drain stops
     /// the current wait but does not lose the remaining effects: a later drain
-    /// resumes from the same position. A concurrent drain while another
-    /// driver is active does not execute callbacks again; it returns a report
-    /// containing
-    /// [`KernelErrorCode::DrainSkipped`](crate::KernelErrorCode::DrainSkipped).
+    /// resumes from the same position. A concurrent drain waits for the same
+    /// completion and returns the same final [`DrainReport`]; it never runs a
+    /// cleanup callback a second time and never reports an unfinished group as
+    /// clean.
     pub async fn drain(&self) -> DrainReport {
         match self.start_drain(None).await {
             DrainOutcome::Completed(report) => report,
@@ -412,7 +424,8 @@ impl EffectGroup {
     /// Cancellation is checked before each cleanup and while a cleanup waits
     /// for leases. A cancelled attempt leaves the group revoked and resumable;
     /// call [`EffectGroup::drain`] again later to finish the remaining
-    /// cleanups.
+    /// cleanups. A concurrent drain keeps waiting when another participant
+    /// cancels, and one of the remaining participants continues the cleanup.
     pub fn drain_with_cancellation(&self, cancellation: &Cancellation) -> DrainFuture {
         self.start_drain(Some(cancellation.clone()))
     }
@@ -427,13 +440,72 @@ impl EffectGroup {
             .is_ok();
 
         if !driver_acquired {
-            return DrainFuture::immediate(DrainOutcome::Completed(DrainReport::skipped(
-                self.inner.plugin.clone(),
-                self.inner.owner,
-                self.inner.generation,
-            )));
+            return match self.completed_report() {
+                Some(report) => DrainFuture::immediate(DrainOutcome::Completed(report)),
+                None => {
+                    let waiter_id = self.inner.next_waiter.fetch_add(1, Ordering::Relaxed);
+                    let cancel_waiter = self.cancel_waiter_id(&cancellation);
+                    DrainFuture {
+                        state: DrainFutureState::Waiting {
+                            group: self.clone(),
+                            waiter_id,
+                            cancellation,
+                            cancel_waiter,
+                            cancel_registered: false,
+                        },
+                    }
+                }
+            };
         }
 
+        let cancel_waiter = self.cancel_waiter_id(&cancellation);
+        match self.begin_running() {
+            Some(report) => DrainFuture {
+                state: DrainFutureState::Running {
+                    group: self.clone(),
+                    cancellation,
+                    report,
+                    cancel_waiter,
+                    cancel_registered: false,
+                },
+            },
+            None => {
+                DrainFuture::immediate(DrainOutcome::Completed(self.completed_or_internal_report()))
+            }
+        }
+    }
+
+    fn cancel_waiter_id(&self, cancellation: &Option<Cancellation>) -> Option<u64> {
+        cancellation.as_ref().map(Cancellation::waiter_id)
+    }
+
+    fn completed_report(&self) -> Option<DrainReport> {
+        lock(&self.inner.drain_state).completed.clone()
+    }
+
+    fn completed_or_internal_report(&self) -> DrainReport {
+        match self.completed_report() {
+            Some(report) => report,
+            None => {
+                let mut report = DrainReport::new(
+                    self.inner.plugin.clone(),
+                    self.inner.owner,
+                    self.inner.generation,
+                );
+                report.push_failure(KernelError::internal_state(
+                    "a disposed effect group had no completion report",
+                ));
+                report
+            }
+        }
+    }
+
+    /// Claims the drain state for a driver that already owns the driver flag.
+    ///
+    /// Returns `None` when the group finished before the transition. The
+    /// caller releases the driver flag through [`EffectGroup::completed_report`]
+    /// handling; this method does it before returning.
+    fn begin_running(&self) -> Option<DrainReport> {
         {
             let mut state = lock(&self.inner.state);
             match *state {
@@ -442,35 +514,87 @@ impl EffectGroup {
                 }
                 EffectGroupState::Draining => {}
                 EffectGroupState::Disposed => {
+                    drop(state);
                     self.inner.driver.store(false, Ordering::Release);
-                    return DrainFuture::immediate(DrainOutcome::Completed(DrainReport::new(
-                        self.inner.plugin.clone(),
-                        self.inner.owner,
-                        self.inner.generation,
-                    )));
+                    return None;
                 }
             }
-        }
 
-        let mut report = DrainReport::new(
-            self.inner.plugin.clone(),
-            self.inner.owner,
-            self.inner.generation,
-        );
-        for failure in std::mem::take(&mut lock(&self.inner.drain_state).failures) {
-            report.push_failure(failure);
-        }
+            let mut drain_state = lock(&self.inner.drain_state);
+            if drain_state.completed.is_some() {
+                drop(drain_state);
+                drop(state);
+                self.inner.driver.store(false, Ordering::Release);
+                return None;
+            }
 
-        DrainFuture {
-            state: DrainFutureState::Running {
-                group: self.clone(),
-                cancellation,
-                report,
-            },
+            let mut report = DrainReport::new(
+                self.inner.plugin.clone(),
+                self.inner.owner,
+                self.inner.generation,
+            );
+            for failure in std::mem::take(&mut drain_state.failures) {
+                report.push_failure(failure);
+            }
+            Some(report)
         }
     }
 
-    fn pending_lease_count(&self) -> usize {
+    /// Parks a waiting drain participant until the driver finishes or stops.
+    ///
+    /// Returns `false` when the state changed before the waker was stored; the
+    /// caller then re-checks the group instead of sleeping through a lost
+    /// wake.
+    fn park_waiter(&self, waiter_id: u64, waker: &Waker) -> bool {
+        let mut drain_state = lock(&self.inner.drain_state);
+        if drain_state.completed.is_some() || !self.inner.driver.load(Ordering::Acquire) {
+            return false;
+        }
+        let _previous = drain_state.waiters.insert(waiter_id, waker.clone());
+        if !self.inner.driver.load(Ordering::Acquire) {
+            let _removed = drain_state.waiters.remove(&waiter_id);
+            return false;
+        }
+        true
+    }
+
+    fn remove_waiter(&self, waiter_id: u64) {
+        let _removed = lock(&self.inner.drain_state).waiters.remove(&waiter_id);
+    }
+
+    fn complete_driver(&self, report: DrainReport) {
+        let wakers = {
+            let mut state = lock(&self.inner.state);
+            let mut drain_state = lock(&self.inner.drain_state);
+            *state = EffectGroupState::Disposed;
+            drain_state.effects.clear();
+            drain_state.in_flight = None;
+            drain_state.completed = Some(report);
+            self.inner.driver.store(false, Ordering::Release);
+            std::mem::take(&mut drain_state.waiters)
+                .into_values()
+                .collect::<Vec<Waker>>()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn cancel_driver(&self, failures: Vec<KernelError>) {
+        let wakers = {
+            let mut drain_state = lock(&self.inner.drain_state);
+            drain_state.failures.extend(failures);
+            self.inner.driver.store(false, Ordering::Release);
+            std::mem::take(&mut drain_state.waiters)
+                .into_values()
+                .collect::<Vec<Waker>>()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn pending_lease_count(&self) -> usize {
         let drain_state = lock(&self.inner.drain_state);
         let pending = drain_state
             .effects
@@ -512,6 +636,8 @@ impl std::fmt::Debug for EffectGroup {
 ///
 /// The future keeps its progress in the effect group, not in its own fields,
 /// so dropping it parks the attempt instead of discarding pending cleanups.
+/// A future that did not acquire the driver role waits for the driver's final
+/// report instead of claiming that the group was already clean.
 pub struct DrainFuture {
     state: DrainFutureState,
 }
@@ -522,6 +648,15 @@ enum DrainFutureState {
         group: EffectGroup,
         cancellation: Option<Cancellation>,
         report: DrainReport,
+        cancel_waiter: Option<u64>,
+        cancel_registered: bool,
+    },
+    Waiting {
+        group: EffectGroup,
+        waiter_id: u64,
+        cancellation: Option<Cancellation>,
+        cancel_waiter: Option<u64>,
+        cancel_registered: bool,
     },
 }
 
@@ -543,28 +678,86 @@ impl DrainFuture {
     fn is_cancelled(&self) -> bool {
         match &self.state {
             DrainFutureState::Immediate(_) => false,
-            DrainFutureState::Running { cancellation, .. } => cancellation
+            DrainFutureState::Running { cancellation, .. }
+            | DrainFutureState::Waiting { cancellation, .. } => cancellation
                 .as_ref()
                 .map(Cancellation::is_cancelled)
                 .unwrap_or(false),
         }
     }
 
-    fn parts(&mut self) -> (&EffectGroup, &mut Option<Cancellation>, &mut DrainReport) {
+    fn register_cancel_waker(&mut self, context: &mut Context<'_>) {
         match &mut self.state {
             DrainFutureState::Running {
-                group,
                 cancellation,
-                report,
-            } => (group, cancellation, report),
-            DrainFutureState::Immediate(_) => {
-                panic!("an immediate drain future has no drain to advance")
+                cancel_waiter,
+                cancel_registered,
+                ..
             }
+            | DrainFutureState::Waiting {
+                cancellation,
+                cancel_waiter,
+                cancel_registered,
+                ..
+            } => {
+                if let (Some(cancellation), Some(waiter_id)) =
+                    (cancellation.as_ref(), cancel_waiter)
+                {
+                    cancellation.register_waker(*waiter_id, context.waker());
+                    *cancel_registered = true;
+                }
+            }
+            DrainFutureState::Immediate(_) => {}
         }
     }
 
-    fn step(&mut self, context: &mut Context<'_>) -> DrainStep {
-        let (group, cancellation, report) = self.parts();
+    fn clear_cancel_waker(&mut self) {
+        match &mut self.state {
+            DrainFutureState::Running {
+                cancellation,
+                cancel_waiter,
+                cancel_registered,
+                ..
+            }
+            | DrainFutureState::Waiting {
+                cancellation,
+                cancel_waiter,
+                cancel_registered,
+                ..
+            } => {
+                if *cancel_registered {
+                    *cancel_registered = false;
+                    if let (Some(cancellation), Some(waiter_id)) =
+                        (cancellation.as_ref(), cancel_waiter)
+                    {
+                        cancellation.remove_waker(*waiter_id);
+                    }
+                }
+            }
+            DrainFutureState::Immediate(_) => {}
+        }
+    }
+
+    fn remove_wait_registrations(&mut self) {
+        self.clear_cancel_waker();
+        if let DrainFutureState::Waiting {
+            group, waiter_id, ..
+        } = &self.state
+        {
+            group.remove_waiter(*waiter_id);
+        }
+    }
+
+    fn step_running(&mut self, context: &mut Context<'_>) -> DrainStep {
+        let DrainFutureState::Running {
+            group,
+            cancellation,
+            report,
+            ..
+        } = &mut self.state
+        else {
+            return DrainStep::Finished;
+        };
 
         let in_flight = lock(&group.inner.drain_state).in_flight.take();
         if let Some(mut cleanup) = in_flight {
@@ -577,7 +770,6 @@ impl DrainFuture {
                 Poll::Pending => {
                     lock(&group.inner.drain_state).in_flight = Some(cleanup);
                     if let Some(cancellation) = cancellation {
-                        cancellation.register_waker(context.waker());
                         if cancellation.is_cancelled() {
                             return DrainStep::Cancelled;
                         }
@@ -597,17 +789,17 @@ impl DrainFuture {
         DrainStep::Progress
     }
 
-    fn complete(&mut self) -> Poll<DrainOutcome> {
-        let outcome = self.finish();
-        // Keep an already-determined state so a repeated poll is rejected
-        // instead of fabricating a second report.
-        self.state = DrainFutureState::Immediate(None);
-        Poll::Ready(outcome)
-    }
-
     fn finish(&mut self) -> DrainOutcome {
-        let (group, cancellation, report) = self.parts();
-        group.inner.driver.store(false, Ordering::Release);
+        self.remove_wait_registrations();
+        let DrainFutureState::Running {
+            group,
+            cancellation,
+            report,
+            ..
+        } = &mut self.state
+        else {
+            return DrainOutcome::Cancelled { active_leases: 0 };
+        };
 
         let cancelled = cancellation
             .as_ref()
@@ -615,20 +807,38 @@ impl DrainFuture {
             .unwrap_or(false);
         if cancelled {
             let failures = report.take_failures();
+            group.cancel_driver(failures);
             let active_leases = group.pending_lease_count();
-            lock(&group.inner.drain_state).failures.extend(failures);
             return DrainOutcome::Cancelled { active_leases };
         }
 
-        *lock(&group.inner.state) = EffectGroupState::Disposed;
-        DrainOutcome::Completed(std::mem::replace(
+        let final_report = std::mem::replace(
             report,
             DrainReport::new(
                 group.inner.plugin.clone(),
                 group.inner.owner,
                 group.inner.generation,
             ),
-        ))
+        );
+        group.complete_driver(final_report.clone());
+        DrainOutcome::Completed(final_report)
+    }
+
+    /// Tries to become the driver after another participant stopped.
+    ///
+    /// Returns `Some(Some(report))` when the transition to running succeeded,
+    /// `Some(None)` when the group finished first, and `None` when another
+    /// participant still owns the driver role.
+    fn try_take_over(group: &EffectGroup) -> Option<Option<DrainReport>> {
+        if group
+            .inner
+            .driver
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        Some(group.begin_running())
     }
 }
 
@@ -638,22 +848,133 @@ impl Future for DrainFuture {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<DrainOutcome> {
         let this = self.get_mut();
 
-        if let DrainFutureState::Immediate(outcome) = &mut this.state {
-            return match outcome.take() {
-                Some(outcome) => Poll::Ready(outcome),
-                None => panic!("a completed drain future was polled again"),
-            };
-        }
-
         loop {
-            if this.is_cancelled() {
-                return this.complete();
-            }
+            match &mut this.state {
+                DrainFutureState::Immediate(outcome) => {
+                    return match outcome.take() {
+                        Some(outcome) => Poll::Ready(outcome),
+                        None => Poll::Ready(DrainOutcome::Cancelled { active_leases: 0 }),
+                    };
+                }
+                DrainFutureState::Waiting { .. } => {
+                    if this.is_cancelled() {
+                        this.remove_wait_registrations();
+                        let active_leases = match &this.state {
+                            DrainFutureState::Waiting { group, .. } => group.pending_lease_count(),
+                            _ => 0,
+                        };
+                        this.clear_cancel_waker();
+                        this.state = DrainFutureState::Immediate(None);
+                        return Poll::Ready(DrainOutcome::Cancelled { active_leases });
+                    }
 
-            match this.step(context) {
-                DrainStep::Progress => {}
-                DrainStep::Waiting => return Poll::Pending,
-                DrainStep::Cancelled | DrainStep::Finished => return this.complete(),
+                    let completed = match &this.state {
+                        DrainFutureState::Waiting { group, .. } => group.completed_report(),
+                        _ => None,
+                    };
+                    if let Some(report) = completed {
+                        this.remove_wait_registrations();
+                        this.state = DrainFutureState::Immediate(None);
+                        return Poll::Ready(DrainOutcome::Completed(report));
+                    }
+
+                    let take_over = match &this.state {
+                        DrainFutureState::Waiting { group, .. } => Self::try_take_over(group),
+                        _ => None,
+                    };
+                    match take_over {
+                        Some(Some(report)) => {
+                            let DrainFutureState::Waiting {
+                                group,
+                                cancellation,
+                                cancel_waiter,
+                                cancel_registered,
+                                ..
+                            } = &mut this.state
+                            else {
+                                continue;
+                            };
+                            let group = group.clone();
+                            let cancellation = cancellation.clone();
+                            let cancel_waiter = *cancel_waiter;
+                            let cancel_registered = *cancel_registered;
+                            if let DrainFutureState::Waiting { waiter_id, .. } = &this.state {
+                                group.remove_waiter(*waiter_id);
+                            }
+                            this.state = DrainFutureState::Running {
+                                group,
+                                cancellation,
+                                report,
+                                cancel_waiter,
+                                cancel_registered,
+                            };
+                            continue;
+                        }
+                        Some(None) => {
+                            let report = match &this.state {
+                                DrainFutureState::Waiting { group, .. } => {
+                                    group.completed_or_internal_report()
+                                }
+                                _ => continue,
+                            };
+                            this.remove_wait_registrations();
+                            this.state = DrainFutureState::Immediate(None);
+                            return Poll::Ready(DrainOutcome::Completed(report));
+                        }
+                        None => {}
+                    }
+
+                    let parked = match &this.state {
+                        DrainFutureState::Waiting {
+                            group, waiter_id, ..
+                        } => group.park_waiter(*waiter_id, context.waker()),
+                        _ => false,
+                    };
+                    if parked {
+                        this.register_cancel_waker(context);
+                        if this.is_cancelled() {
+                            this.remove_wait_registrations();
+                            let active_leases = match &this.state {
+                                DrainFutureState::Waiting { group, .. } => {
+                                    group.pending_lease_count()
+                                }
+                                _ => 0,
+                            };
+                            this.clear_cancel_waker();
+                            this.state = DrainFutureState::Immediate(None);
+                            return Poll::Ready(DrainOutcome::Cancelled { active_leases });
+                        }
+                        return Poll::Pending;
+                    }
+                    continue;
+                }
+                DrainFutureState::Running { .. } => {
+                    if this.is_cancelled() {
+                        let outcome = this.finish();
+                        this.state = DrainFutureState::Immediate(None);
+                        return Poll::Ready(outcome);
+                    }
+
+                    match this.step_running(context) {
+                        DrainStep::Progress => {
+                            this.clear_cancel_waker();
+                        }
+                        DrainStep::Waiting => {
+                            this.register_cancel_waker(context);
+                            if this.is_cancelled() {
+                                let outcome = this.finish();
+                                this.state = DrainFutureState::Immediate(None);
+                                return Poll::Ready(outcome);
+                            }
+                            return Poll::Pending;
+                        }
+                        DrainStep::Cancelled | DrainStep::Finished => {
+                            let outcome = this.finish();
+                            this.state = DrainFutureState::Immediate(None);
+                            return Poll::Ready(outcome);
+                        }
+                    }
+                }
             }
         }
     }
@@ -661,10 +982,10 @@ impl Future for DrainFuture {
 
 impl Drop for DrainFuture {
     fn drop(&mut self) {
+        self.remove_wait_registrations();
         if let DrainFutureState::Running { group, report, .. } = &mut self.state {
             let failures = report.take_failures();
-            lock(&group.inner.drain_state).failures.extend(failures);
-            group.inner.driver.store(false, Ordering::Release);
+            group.cancel_driver(failures);
         }
     }
 }
@@ -680,6 +1001,10 @@ impl std::fmt::Debug for DrainFuture {
                 .debug_struct("DrainFuture")
                 .field("group", group)
                 .finish_non_exhaustive(),
+            DrainFutureState::Waiting { group, .. } => formatter
+                .debug_struct("DrainFuture")
+                .field("group", group)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -692,6 +1017,7 @@ struct EffectGroupInner {
     drain_state: Mutex<DrainState>,
     revoke_lock: Mutex<()>,
     driver: AtomicBool,
+    next_waiter: AtomicU64,
 }
 
 impl EffectGroupInner {
@@ -728,6 +1054,8 @@ struct DrainState {
     effects: Vec<Effect>,
     in_flight: Option<InFlightCleanup>,
     failures: Vec<KernelError>,
+    completed: Option<DrainReport>,
+    waiters: BTreeMap<u64, Waker>,
 }
 
 struct InFlightCleanup {

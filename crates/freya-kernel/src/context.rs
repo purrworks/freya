@@ -30,8 +30,8 @@ use crate::effect::{Effect, EffectGroup};
 use crate::error::KernelError;
 use crate::event::{
     Emitter, EventEnvelope, EventHandlerContext, EventKey, EventRegistry, EventReport,
-    EventSubscription, InterceptHandlerFuture, NotifyHandlerFuture, SubscriptionScope,
-    TransformHandlerFuture,
+    EventSubscription, HandlerLiveness, InterceptHandlerFuture, NotifyHandlerFuture,
+    SubscriptionScope, TransformHandlerFuture,
 };
 use crate::id::{Generation, OwnerId, PluginId, ScopeId};
 use crate::lifecycle::ActivationToken;
@@ -325,6 +325,7 @@ impl PluginContext {
                 Some(self.owner),
                 Some(self.generation),
                 published,
+                self.handler_liveness(),
                 handler,
             )
         })
@@ -370,6 +371,7 @@ impl PluginContext {
                 Some(self.owner),
                 Some(self.generation),
                 published,
+                self.handler_liveness(),
                 handler,
             )
         })
@@ -415,6 +417,7 @@ impl PluginContext {
                 Some(self.owner),
                 Some(self.generation),
                 published,
+                self.handler_liveness(),
                 handler,
             )
         })
@@ -455,10 +458,18 @@ impl PluginContext {
         payload: Arc<T>,
     ) -> Result<EventReport<T>, KernelError> {
         self.ensure_live()?;
-        let emitter = Emitter::activation(scope, Arc::clone(&self.token), self.effects.clone());
+        let emitter = Emitter::activation(scope, &self.token);
         self.events
             .dispatch(key, emitter, payload, None, None)
             .await
+    }
+
+    fn handler_liveness(&self) -> HandlerLiveness {
+        HandlerLiveness::Activation {
+            token: Arc::clone(&self.token),
+            effects: self.effects.clone(),
+            plugin: self.plugin.clone(),
+        }
     }
 
     fn subscription_scope(&self, target: SubscriptionScope) -> Result<Scope, KernelError> {

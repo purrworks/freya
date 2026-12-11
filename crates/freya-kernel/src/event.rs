@@ -38,6 +38,19 @@
 //! path. An interceptor that fails stops the path and reports the failure; it
 //! never falls through to the caller's default action.
 //!
+//! A handler panic is isolated with [`std::panic::catch_unwind`] at both the
+//! handler construction and every poll. A notify chain records it as an
+//! observer failure and applies its [`ObserverErrorPolicy`]; a transform or
+//! intercept chain stops and returns
+//! [`KernelErrorCode::EventHandlerPanicked`](crate::KernelErrorCode::EventHandlerPanicked).
+//! The panic payload is discarded instead of being copied into the error.
+//!
+//! A handler that must retire its own activation calls
+//! [`EventHandlerContext::request_owner_unload`] and returns. The request is
+//! executed by the kernel after the dispatch releases the handler lease;
+//! unloading the owner synchronously from the handler is unsupported because
+//! it would wait for that same lease.
+//!
 //! # Scope
 //!
 //! A subscription is [`SubscriptionScope::Exact`] by default: it receives only
@@ -60,6 +73,7 @@ use crate::id::{EventId, Generation, KernelName, OwnerId, PluginId, ScopeId, Sub
 use crate::lifecycle::ActivationToken;
 use crate::scope::Scope;
 use crate::service::LeaseState;
+use crate::unwind::{catch_sync, CatchUnwind};
 
 /// The largest nesting depth a single event chain may reach by default.
 ///
@@ -652,6 +666,15 @@ impl<T: Send + Sync + 'static> fmt::Debug for EventReport<T> {
 /// the dispatch and the ability to emit a child event. It cannot register
 /// subscriptions or reach another activation's scope, and a context belonging
 /// to a retired generation can no longer emit.
+///
+/// # Unloading the handler's own activation
+///
+/// A handler must not synchronously unload the activation that owns it. The
+/// unload drains the activation's effect group, which waits for the handler
+/// lease the caller is still holding, so such a call deadlocks itself. Call
+/// [`EventHandlerContext::request_owner_unload`] instead: the kernel records
+/// the request and performs the unload after the dispatch returns and the
+/// handler lease is released.
 pub struct EventHandlerContext {
     meta: EventMeta,
     registry: Arc<EventRegistry>,
@@ -700,6 +723,28 @@ impl HandlerLiveness {
             Self::Host => (None, None),
             Self::Activation { token, .. } => (Some(token.owner()), Some(token.generation())),
         }
+    }
+}
+
+/// One deferred unload requested by a running handler.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HandlerUnloadRequest {
+    plugin: PluginId,
+    owner: OwnerId,
+    generation: Generation,
+}
+
+impl HandlerUnloadRequest {
+    pub(crate) fn plugin(&self) -> PluginId {
+        self.plugin.clone()
+    }
+
+    pub(crate) const fn owner(&self) -> OwnerId {
+        self.owner
+    }
+
+    pub(crate) const fn generation(&self) -> Generation {
+        self.generation
     }
 }
 
@@ -755,6 +800,36 @@ impl EventHandlerContext {
         self.cancellation.as_ref()
     }
 
+    /// Requests that the kernel unload the activation this handler belongs to.
+    ///
+    /// The request is queued, not executed inline: the kernel runs the unload
+    /// after the current dispatch returns and every handler lease is released.
+    /// This is the supported way for a handler to retire its own owner; calling
+    /// [`Kernel::unload`](crate::Kernel::unload) synchronously from a handler
+    /// is not supported because it waits for the handler's own lease.
+    ///
+    /// Returns `true` when the request was queued. A host handler has no owning
+    /// activation and a stale activation cannot request an unload, so both
+    /// return `false` without queuing anything. A host that emits only through
+    /// plugin contexts drives the queued request by calling
+    /// [`Kernel::settle_pending`](crate::Kernel::settle_pending) or by emitting
+    /// at the kernel boundary.
+    pub fn request_owner_unload(&self) -> bool {
+        let HandlerLiveness::Activation { token, plugin, .. } = &self.liveness else {
+            return false;
+        };
+        if !token.is_live() {
+            return false;
+        }
+        let request = HandlerUnloadRequest {
+            plugin: plugin.clone(),
+            owner: token.owner(),
+            generation: token.generation(),
+        };
+        let _inserted = mutex_lock(&self.registry.unload_requests).insert(request);
+        true
+    }
+
     /// Emits a child event in the same scope.
     ///
     /// The child inherits the root and the whole path, so a handler loop can
@@ -772,7 +847,6 @@ impl EventHandlerContext {
             scope,
             owner,
             generation,
-            liveness: self.liveness.clone(),
         };
         self.registry
             .dispatch(
@@ -818,7 +892,6 @@ pub(crate) struct Emitter {
     pub(crate) scope: Scope,
     pub(crate) owner: Option<OwnerId>,
     pub(crate) generation: Option<Generation>,
-    pub(crate) liveness: HandlerLiveness,
 }
 
 impl Emitter {
@@ -828,26 +901,15 @@ impl Emitter {
             scope,
             owner: None,
             generation: None,
-            liveness: HandlerLiveness::host(),
         }
     }
 
     /// Creates an emitter for one activation.
-    pub(crate) fn activation(
-        scope: Scope,
-        token: Arc<ActivationToken>,
-        effects: crate::effect::EffectGroup,
-    ) -> Self {
-        let plugin = token.plugin();
+    pub(crate) fn activation(scope: Scope, token: &Arc<ActivationToken>) -> Self {
         Self {
             scope,
             owner: Some(token.owner()),
             generation: Some(token.generation()),
-            liveness: HandlerLiveness::Activation {
-                token,
-                effects,
-                plugin,
-            },
         }
     }
 }
@@ -1028,6 +1090,7 @@ pub(crate) struct EventRegistration {
     generation: Option<Generation>,
     sequence: u64,
     handler: Box<dyn ErasedHandler>,
+    liveness: HandlerLiveness,
     lease: Arc<LeaseState>,
     published: AtomicBool,
     closed: AtomicBool,
@@ -1182,6 +1245,8 @@ pub(crate) struct EventRegistry {
     all: RwLock<BTreeMap<SubscriptionId, Arc<EventRegistration>>>,
     hooked: Mutex<std::collections::BTreeSet<ScopeId>>,
     last_error: Mutex<Option<KernelError>>,
+    shutdown: AtomicBool,
+    unload_requests: Mutex<std::collections::BTreeSet<HandlerUnloadRequest>>,
 }
 
 impl EventRegistry {
@@ -1192,6 +1257,8 @@ impl EventRegistry {
             all: RwLock::new(BTreeMap::new()),
             hooked: Mutex::new(std::collections::BTreeSet::new()),
             last_error: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+            unload_requests: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -1208,6 +1275,7 @@ impl EventRegistry {
         owner: Option<OwnerId>,
         generation: Option<Generation>,
         published: bool,
+        liveness: HandlerLiveness,
         handler: F,
     ) -> Result<EventSubscription, KernelError>
     where
@@ -1226,6 +1294,7 @@ impl EventRegistry {
             owner,
             generation,
             published,
+            liveness,
             Box::new(adapter),
         )
     }
@@ -1243,6 +1312,7 @@ impl EventRegistry {
         owner: Option<OwnerId>,
         generation: Option<Generation>,
         published: bool,
+        liveness: HandlerLiveness,
         handler: F,
     ) -> Result<EventSubscription, KernelError>
     where
@@ -1264,6 +1334,7 @@ impl EventRegistry {
             owner,
             generation,
             published,
+            liveness,
             Box::new(adapter),
         )
     }
@@ -1281,6 +1352,7 @@ impl EventRegistry {
         owner: Option<OwnerId>,
         generation: Option<Generation>,
         published: bool,
+        liveness: HandlerLiveness,
         handler: F,
     ) -> Result<EventSubscription, KernelError>
     where
@@ -1302,6 +1374,7 @@ impl EventRegistry {
             owner,
             generation,
             published,
+            liveness,
             Box::new(adapter),
         )
     }
@@ -1335,9 +1408,10 @@ impl EventRegistry {
         owner: Option<OwnerId>,
         generation: Option<Generation>,
         published: bool,
+        liveness: HandlerLiveness,
         handler: Box<dyn ErasedHandler>,
     ) -> Result<EventSubscription, KernelError> {
-        if scope.is_closed() {
+        if self.shutdown.load(Ordering::Acquire) || scope.is_closed() {
             return Err(KernelError::scope_closed(scope.id()));
         }
         if target.anchor() != scope.id() {
@@ -1356,6 +1430,7 @@ impl EventRegistry {
             generation,
             sequence,
             handler,
+            liveness,
             lease: Arc::new(LeaseState::new()),
             published: AtomicBool::new(published),
             closed: AtomicBool::new(false),
@@ -1477,6 +1552,18 @@ impl EventRegistry {
         *mutex_lock(&self.last_error) = Some(error.clone());
     }
 
+    /// Stops accepting new subscriptions and dispatches.
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Takes every deferred owner-unload request queued by a handler.
+    pub(crate) fn take_unload_requests(&self) -> Vec<HandlerUnloadRequest> {
+        std::mem::take(&mut *mutex_lock(&self.unload_requests))
+            .into_iter()
+            .collect()
+    }
+
     /// Dispatches one event and awaits every matching handler in order.
     pub(crate) async fn dispatch<T: Send + Sync + 'static>(
         self: &Arc<Self>,
@@ -1503,7 +1590,7 @@ impl EventRegistry {
                 ));
             }
         }
-        if emitter.scope.is_closed() {
+        if self.shutdown.load(Ordering::Acquire) || emitter.scope.is_closed() {
             return Err(KernelError::scope_closed(emitter.scope.id()));
         }
 
@@ -1535,7 +1622,6 @@ impl EventRegistry {
         };
 
         let scope_id = emitter.scope.id();
-        let liveness = emitter.liveness.clone();
 
         for registration in registrations {
             if let Some(cancellation) = &cancellation {
@@ -1574,13 +1660,21 @@ impl EventRegistry {
                 scope: emitter.scope.clone(),
             };
 
-            let outcome = registration
-                .handler
-                .invoke(
-                    envelope,
-                    self.handler_context(meta, liveness.clone(), cancellation.clone()),
-                )
-                .await;
+            let context =
+                self.handler_context(meta, registration.liveness.clone(), cancellation.clone());
+            let outcome = match catch_sync(|| registration.handler.invoke(envelope, context)) {
+                Ok(future) => match CatchUnwind::new(future).await {
+                    Ok(outcome) => outcome,
+                    Err(_payload) => Err(KernelError::event_handler_panicked(
+                        event.name.clone(),
+                        registration.sequence,
+                    )),
+                },
+                Err(_payload) => Err(KernelError::event_handler_panicked(
+                    event.name.clone(),
+                    registration.sequence,
+                )),
+            };
             drop(lease);
 
             match outcome {
@@ -1610,11 +1704,14 @@ impl EventRegistry {
                             }
                         }
                         DispatchMode::Transform | DispatchMode::Intercept => {
-                            return Err(KernelError::event_handler_failed(
-                                key.name(),
-                                registration.sequence,
-                                error,
-                            ));
+                            return Err(match error.code() {
+                                crate::KernelErrorCode::EventHandlerPanicked => error,
+                                _ => KernelError::event_handler_failed(
+                                    key.name(),
+                                    registration.sequence,
+                                    error,
+                                ),
+                            });
                         }
                     }
                 }

@@ -9,10 +9,11 @@ This document describes the architecture freya is being built towards. The works
 boundaries exist. The kernel currently implements the typed, scoped service registry, service
 leases, reversible effects, transactional plugin activation with per-activation private scopes,
 declared service publication, dependency scheduling with pending operations and provider-change
-policies, scoped live events with staged subscriptions and handler-lease drain, cancellable drains
-and coordinated shutdown, plus a `mount` / `unload` / `reload` supervisor with `cancel_pending` and
-`settle_pending`. The runtime, the Lua host and frontend adapters are not implemented yet. As code
-lands, this document must describe the actual tree and contracts rather than the plan.
+policies, scoped live events with staged subscriptions and handler-lease drain, cancellable and
+resumable drains and shutdown, panic isolation for plugin callbacks and event handlers, plus a
+`mount` / `unload` / `reload` supervisor with `cancel_pending` and `settle_pending`. The runtime,
+the Lua host and frontend adapters are not implemented yet. As code lands, this document must
+describe the actual tree and contracts rather than the plan.
 
 Freya is a local AI application platform, not a persona-specific agent or a CLI. **Rust + purr-kit**
 form the UI-independent host and capability foundation. **Lua 5.4** implements both applications and
@@ -154,17 +155,29 @@ envelope, reentrancy and nesting depth are bounded per key, and cancellation is 
 handlers without claiming to interrupt a running one.
 
 Replacing a generation keeps old handles and leases valid while the old effect group drains in
-reverse registration order. Unload and reload accept an optional cancellation token: a cancelled
+reverse registration order. Several concurrent drains of one group run every cleanup exactly once:
+one caller drives, the others wait and receive the same final report. Unload, reload,
+`drain_pending`, `settle_pending` and `shutdown` accept an optional cancellation token: a cancelled
 drain keeps the revoked group in the kernel's pending drains, reports `DRAIN_CANCELLED` with the
-live lease count, and `drain_pending` finishes the cleanup after the leases are released. `shutdown`
-cancels pending operations, then revokes, stops, drains and closes the provider scope, while `Drop`
-only revokes and records `DRAIN_SKIPPED` diagnostics.
+live lease count, and a later drain or shutdown finishes the cleanup after the leases are released.
+A cancelled shutdown is resumable and keeps rejecting new mounts and emits; a second shutdown waits
+while the first is still stopping or draining instead of reporting completion. `Drop` only revokes
+and records `DRAIN_SKIPPED` diagnostics.
+
+Plugin factories, load and stop hooks, and event handlers are called through `catch_unwind`. A panic
+becomes `PLUGIN_PANICKED` or `EVENT_HANDLER_PANICKED` without copying the payload into the error: a
+load panic rolls back and marks `FAILED`, a reload panic keeps the old generation, a stop panic is
+recorded while drain continues, and a transform or intercept panic stops the chain and fails closed.
+A handler that must unload its own activation requests that through its `EventHandlerContext`; the
+kernel runs the unload after the dispatch releases the handler lease. Synchronously unloading the
+handler's own owner from inside the handler is unsupported because it would wait on that lease.
 
 The kernel has no executor, so `mount` and `reload` drive the operation their caller asked for and
 settle whatever became ready as a consequence; a host that changes services directly, or that
 observes provider recovery outside a kernel call, calls `settle_pending` to drive the remaining
 restarts. Both drain and shutdown have no kernel timer, so the supervisor above the kernel owns
-timeout policy.
+timeout policy. A cancellation token supports several concurrent waiters, each registering and
+removing its own waker.
 
 A child scope may represent an app or instance, but those words remain runtime concepts. Scope
 visibility is not a substitute for capability authorization.

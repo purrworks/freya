@@ -28,12 +28,13 @@ use std::sync::Arc;
 
 use crate::context::{PluginContext, StagedRegistrations};
 use crate::effect::{plugin_state_for, EffectGroup, EffectGroupState};
-use crate::error::KernelError;
+use crate::error::{KernelError, PanicStage};
 use crate::event::{EventRegistry, EventSubscription};
 use crate::id::{Generation, OwnerId, PluginId};
 use crate::plugin::{Plugin, PluginDescriptor};
 use crate::scope::{Scope, ScopeVisibility};
 use crate::service::ServiceEntry;
+use crate::unwind::{catch_sync, CatchUnwind};
 
 /// The lifecycle state of one plugin record.
 ///
@@ -129,7 +130,6 @@ pub(crate) struct Activation {
 /// subscribe to an event or emit one; those paths return
 /// [`KernelErrorCode::StaleGeneration`](crate::KernelErrorCode::StaleGeneration).
 pub(crate) struct ActivationToken {
-    plugin: PluginId,
     owner: OwnerId,
     generation: Generation,
     published: AtomicBool,
@@ -137,18 +137,13 @@ pub(crate) struct ActivationToken {
 }
 
 impl ActivationToken {
-    fn new(plugin: PluginId, owner: OwnerId, generation: Generation) -> Self {
+    fn new(owner: OwnerId, generation: Generation) -> Self {
         Self {
-            plugin,
             owner,
             generation,
             published: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
         }
-    }
-
-    pub(crate) fn plugin(&self) -> PluginId {
-        self.plugin.clone()
     }
 
     pub(crate) const fn owner(&self) -> OwnerId {
@@ -194,7 +189,7 @@ pub(crate) async fn activate(
     let declared = descriptor.injections().collect();
     let provides = descriptor.provides().to_vec();
     let scope = provider.create_child(ScopeVisibility::Inherit)?;
-    let token = Arc::new(ActivationToken::new(plugin_id.clone(), owner, generation));
+    let token = Arc::new(ActivationToken::new(owner, generation));
     let context = PluginContext::new(
         plugin_id.clone(),
         owner,
@@ -210,7 +205,22 @@ pub(crate) async fn activate(
     );
 
     let mut plugin = plugin;
-    match plugin.load(context).await {
+    let loaded = match catch_sync(|| plugin.load(context)) {
+        Ok(future) => match CatchUnwind::new(future).await {
+            Ok(result) => result,
+            Err(_payload) => Err(KernelError::plugin_panicked(
+                plugin_id.clone(),
+                generation,
+                PanicStage::Load,
+            )),
+        },
+        Err(_payload) => Err(KernelError::plugin_panicked(
+            plugin_id.clone(),
+            generation,
+            PanicStage::Load,
+        )),
+    };
+    match loaded {
         Ok(()) if effects.state() == EffectGroupState::Active => {
             let (provides, private, events) = staged.take();
             Ok(Activation {
