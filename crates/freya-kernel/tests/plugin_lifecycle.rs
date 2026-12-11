@@ -25,8 +25,8 @@ fn plugin_id(name: &'static str) -> PluginId {
     PluginId::new(name)
 }
 
-fn descriptor(name: &'static str, version: &'static str) -> PluginDescriptor {
-    PluginDescriptor::new(plugin_id(name), PluginVersion::new(version))
+fn descriptor(name: impl Into<PluginId>, version: impl Into<PluginVersion>) -> PluginDescriptor {
+    PluginDescriptor::new(name.into(), version.into())
 }
 
 fn expect_ok<T>(result: Result<T, KernelError>) -> T {
@@ -167,7 +167,7 @@ where
 }
 
 fn service_factory(
-    name: &'static str,
+    name: impl Into<PluginId>,
     version: &'static str,
     value: u32,
 ) -> Arc<dyn PluginFactory> {
@@ -249,15 +249,15 @@ fn new_error_codes_have_stable_spellings() {
 fn illegal_lifecycle_transitions_are_rejected_without_changing_state() {
     let plugin = plugin_id("test.lifecycle");
     let mut state = PluginState::Pending;
-    expect_ok(state.transition_to(PluginState::Loading, plugin));
+    expect_ok(state.transition_to(PluginState::Loading, plugin.clone()));
 
-    let error = expect_err(state.transition_to(PluginState::Disposed, plugin));
+    let error = expect_err(state.transition_to(PluginState::Disposed, plugin.clone()));
     expect_code(&error, KernelErrorCode::InvalidStateTransition);
     assert_eq!(state, PluginState::Loading);
 
-    expect_ok(state.transition_to(PluginState::Failed, plugin));
-    expect_ok(state.transition_to(PluginState::Unloading, plugin));
-    expect_ok(state.transition_to(PluginState::Disposed, plugin));
+    expect_ok(state.transition_to(PluginState::Failed, plugin.clone()));
+    expect_ok(state.transition_to(PluginState::Unloading, plugin.clone()));
+    expect_ok(state.transition_to(PluginState::Disposed, plugin.clone()));
     assert!(!state.can_transition_to(PluginState::Active));
 }
 
@@ -269,7 +269,7 @@ fn load_failure_rolls_back_public_services_and_marks_the_plugin_failed() {
         |context| {
             let _staged = context.register(PROVIDED, Arc::new(7))?;
             Err(KernelError::ServiceNotFound {
-                service: "test.forced-failure",
+                service: "test.forced-failure".into(),
                 scope: context.scope_id(),
             })
         },
@@ -418,7 +418,7 @@ fn unload_revokes_services_and_a_second_unload_is_idempotent() {
     assert_eq!(
         handle.generation(),
         kernel
-            .plugin_handle(id)
+            .plugin_handle(&id)
             .map(|h| h.generation())
             .unwrap_or_else(|| panic!("plugin handle should exist"))
     );
@@ -426,7 +426,7 @@ fn unload_revokes_services_and_a_second_unload_is_idempotent() {
     let issued = expect_ok(kernel.resolve(PROVIDED));
     assert_eq!(issued.value(), &21);
 
-    let outcome = expect_ok(ready(kernel.unload(id)));
+    let outcome = expect_ok(ready(kernel.unload(&id)));
     let outcome = match outcome {
         Some(outcome) => outcome,
         None => panic!("first unload must report the removed activation"),
@@ -443,9 +443,9 @@ fn unload_revokes_services_and_a_second_unload_is_idempotent() {
     );
     assert_eq!(issued.value(), &21, "issued handles remain snapshots");
 
-    let second = expect_ok(ready(kernel.unload(id)));
+    let second = expect_ok(ready(kernel.unload(&id)));
     assert!(second.is_none(), "second unload is idempotent");
-    assert_eq!(kernel.plugin_state(id), None);
+    assert_eq!(kernel.plugin_state(&id), None);
 }
 
 struct StoppingPlugin {
@@ -547,7 +547,7 @@ fn reload_publishes_a_new_generation_and_old_leases_gate_the_old_drain() {
     poll_pending(reload.as_mut(), &mut context);
 
     let current = kernel
-        .plugin_handle(id)
+        .plugin_handle(&id)
         .unwrap_or_else(|| panic!("reload must leave an active record"));
     assert_eq!(current.state(), PluginState::Active);
     assert_ne!(current.generation(), old_generation);
@@ -594,7 +594,7 @@ fn failed_reload_keeps_the_previous_generation_active() {
         |context| {
             let _staged = context.register(RELOAD_FAILED, Arc::new(52))?;
             Err(KernelError::ServiceNotFound {
-                service: "test.reload-failure",
+                service: "test.reload-failure".into(),
                 scope: context.scope_id(),
             })
         },
@@ -603,7 +603,7 @@ fn failed_reload_keeps_the_previous_generation_active() {
     expect_code(&error, KernelErrorCode::PluginLoadFailed);
 
     let current = kernel
-        .plugin_handle(id)
+        .plugin_handle(&id)
         .unwrap_or_else(|| panic!("old activation must remain active"));
     assert_eq!(current.state(), PluginState::Active);
     assert_eq!(current.generation(), old_generation);
@@ -647,7 +647,7 @@ fn drain_collects_a_cleanup_failure_and_keeps_running_remaining_cleanups() {
             Box::pin(async move {
                 lock_log(&log).push("second");
                 Err(KernelError::ServiceNotFound {
-                    service: "cleanup.second",
+                    service: "cleanup.second".into(),
                     scope: failure_scope,
                 })
             })
@@ -766,12 +766,13 @@ fn captured_scope_id(cell: &Arc<Mutex<Option<PluginContext>>>) -> ScopeId {
 }
 
 fn isolated_factory(
-    name: &'static str,
+    name: impl Into<PluginId>,
     private_value: u32,
     public_key: ServiceKey<u32>,
     public_value: u32,
     captured: Arc<Mutex<Option<PluginContext>>>,
 ) -> Arc<dyn PluginFactory> {
+    let registered = public_key.clone();
     let descriptor = descriptor(name, "1.0.0")
         .optional_require(PRIVATE)
         .optional_require(PUBLIC_B)
@@ -779,7 +780,7 @@ fn isolated_factory(
     factory(descriptor, move |context| {
         let private = context.register_private(PRIVATE, Arc::new(private_value))?;
         assert_eq!(private.value(), &private_value);
-        let _public = context.register(public_key, Arc::new(public_value))?;
+        let _public = context.register(registered.clone(), Arc::new(public_value))?;
         *lock_context(&captured) = Some(context);
         Ok(())
     })
@@ -958,7 +959,7 @@ fn a_conflicting_provider_publication_fails_the_mount_without_touching_the_exist
 }
 
 fn cleanup_factory(
-    name: &'static str,
+    name: impl Into<PluginId>,
     version: &'static str,
     value: u32,
     cleaned: Arc<AtomicBool>,
@@ -1008,7 +1009,7 @@ fn cancelling_a_reload_during_the_old_drain_keeps_the_new_generation_and_records
     poll_pending(reload.as_mut(), &mut context);
 
     let current = kernel
-        .plugin_handle(id)
+        .plugin_handle(&id)
         .unwrap_or_else(|| panic!("reload must publish the new generation"));
     assert_eq!(current.state(), PluginState::Active);
     assert_ne!(current.generation(), old_generation);
@@ -1028,7 +1029,7 @@ fn cancelling_a_reload_during_the_old_drain_keeps_the_new_generation_and_records
         other => panic!("expected DRAIN_CANCELLED, got {other}"),
     }
     assert_eq!(kernel.pending_drain_count(), 1);
-    assert_eq!(kernel.plugin_state(id), Some(PluginState::Active));
+    assert_eq!(kernel.plugin_state(&id), Some(PluginState::Active));
     assert_eq!(expect_ok(kernel.resolve(PROVIDED)).value(), &2);
     assert!(!first_cleaned.load(Ordering::SeqCst));
 
@@ -1059,7 +1060,7 @@ fn cancelling_an_unload_records_the_pending_drain_and_drain_pending_disposes_the
     let (_handle, lease) = expect_ok(kernel.resolve_leased(PROVIDED)).into_parts();
 
     let cancellation = Cancellation::new();
-    let mut unload = Box::pin(kernel.unload_with_cancellation(id, Some(&cancellation)));
+    let mut unload = Box::pin(kernel.unload_with_cancellation(&id, Some(&cancellation)));
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     poll_pending(unload.as_mut(), &mut context);
@@ -1072,7 +1073,7 @@ fn cancelling_an_unload_records_the_pending_drain_and_drain_pending_disposes_the
         other => panic!("expected DRAIN_CANCELLED, got {other}"),
     }
 
-    assert_eq!(kernel.plugin_state(id), Some(PluginState::Unloading));
+    assert_eq!(kernel.plugin_state(&id), Some(PluginState::Unloading));
     assert_code(
         kernel.scope().resolve(PROVIDED),
         KernelErrorCode::ServiceNotFound,
@@ -1087,7 +1088,7 @@ fn cancelling_an_unload_records_the_pending_drain_and_drain_pending_disposes_the
         cleaned.load(Ordering::SeqCst),
         "the pending drain must execute the cleanup"
     );
-    assert_eq!(kernel.plugin_state(id), None);
+    assert_eq!(kernel.plugin_state(&id), None);
     assert_eq!(kernel.pending_drain_count(), 0);
 }
 

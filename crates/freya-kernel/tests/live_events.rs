@@ -191,7 +191,7 @@ fn collect_policy_records_every_observer_error_and_keeps_dispatching() {
                 Box::pin(async move {
                     if failing {
                         Err(KernelError::ServiceNotFound {
-                            service: "test.observer",
+                            service: "test.observer".into(),
                             scope,
                         })
                     } else {
@@ -232,7 +232,7 @@ fn fail_fast_stops_at_the_first_observer_error() {
                 Box::pin(async move {
                     if failing {
                         Err(KernelError::ServiceNotFound {
-                            service: "test.fail-fast",
+                            service: "test.fail-fast".into(),
                             scope,
                         })
                     } else {
@@ -393,7 +393,7 @@ fn a_transform_error_stops_the_chain_and_reports_a_handler_failure() {
             let scope = context.scope_id();
             Box::pin(async move {
                 Err(KernelError::ServiceNotFound {
-                    service: "test.transform",
+                    service: "test.transform".into(),
                     scope,
                 })
             })
@@ -477,7 +477,7 @@ fn a_failing_interceptor_stops_the_path_instead_of_failing_open() {
             let scope = context.scope_id();
             Box::pin(async move {
                 Err(KernelError::ServiceNotFound {
-                    service: "test.guard",
+                    service: "test.guard".into(),
                     scope,
                 })
             })
@@ -925,7 +925,7 @@ fn a_failed_load_leaves_no_subscription_behind() {
         })?;
         let _service = context.register(PROVIDED, Arc::new(1))?;
         Err(KernelError::ServiceNotFound {
-            service: "test.forced",
+            service: "test.forced".into(),
             scope: context.scope_id(),
         })
     });
@@ -1200,7 +1200,8 @@ fn a_two_event_cycle_is_rejected_by_the_reentrancy_policy() {
     expect_code(&error, KernelErrorCode::EventReentrancyLimit);
     match &error {
         KernelError::EventReentrancyLimit { path, depth, .. } => {
-            assert_eq!(path, &[REENTRANT_EVENT.name(), CHILD_EVENT.name()]);
+            let names = path.iter().map(|name| name.as_str()).collect::<Vec<_>>();
+            assert_eq!(names, [REENTRANT_EVENT.name(), CHILD_EVENT.name()]);
             assert_eq!(*depth, 2);
         }
         other => panic!("expected EVENT_REENTRANCY_LIMIT, got {other}"),

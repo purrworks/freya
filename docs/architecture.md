@@ -102,7 +102,13 @@ Its responsibilities are:
 The implemented kernel slice covers service, dependency, lifecycle, activation, effect, event and
 generation/lease responsibilities.
 
-Each activation owns a private child scope of the shared provider scope: `PluginContext` keeps
+Plugin, service, event and version identities carry a shared `KernelName`: a built-in plugin can
+keep a static literal and a `const` service or event key, while a dynamically installed package
+creates the same identity from a `String` or `Arc<str>`. Static and owned names with the same text
+compare equal, and the registry, dependency graph, event index and diagnostics all use that one
+representation, so no package has to leak or intern its names to obtain `'static` text.
+
+Each activation owns a private child scope under its target provider scope: `PluginContext` keeps
 private registrations there and publishes only services declared in the descriptor's `provides`
 list. An undeclared publication fails the mount with `PROVIDE_NOT_DECLARED` and rolls the whole
 activation back. `Plugin::load` receives that restricted context, and its staged services and event
@@ -122,6 +128,15 @@ previous generation serving until the new one publishes, and only one operation 
 plugin. Descriptor policies decide what a dependent does when a required provider is replaced or
 disappears: keep it, restart it once against the newest generation, pend it, or deactivate it, while
 optional injections take part in none of those actions.
+
+Plugin records are keyed by `(provider scope, plugin id)`, so the same package may be deployed
+independently in sibling app scopes. `mount_in`, `reload_in`, `unload_in` and `cancel_pending_in`
+target one live scope in the kernel's tree; root-scope `mount`, `reload`, `unload` and
+`cancel_pending` remain convenience entries. Dependency validation, pending reasons and provider
+policies only use the services visible from, and the declarations owned by, the target scope. A
+foreign or closed scope returns `SCOPE_NOT_FOUND`, and a scope close cancels its pending operations
+and revokes its activations, services and subscriptions without touching the root or siblings.
+`PendingOperation`, `PluginHandle`, dependency steps and shutdown reports report their target scope.
 
 Live events are typed by name, payload type and dispatch mode together. Notify, transform and
 intercept chains run sequentially in subscription order, so a slow handler is backpressure rather

@@ -12,8 +12,11 @@
 //! tree in the process, which keeps diagnostic output unambiguous when tests
 //! or embedded hosts create more than one root scope.
 
+use std::borrow::Borrow;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
@@ -23,27 +26,177 @@ static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// The stable identity of one plugin in a kernel.
+/// A shared kernel name that can borrow a static literal or own dynamic text.
+///
+/// Service, event, plugin and version identities are names. Built-in Rust
+/// plugins can keep the zero-allocation [`KernelName::new`] form, while a
+/// dynamically installed package creates an owned name from a [`String`] or
+/// an [`Arc<str>`] without leaking or interning it. Equality, ordering and
+/// hashing compare the text only, so a static and an owned name with the same
+/// spelling are the same identity.
+#[derive(Clone)]
+pub struct KernelName(NameInner);
+
+#[derive(Clone)]
+enum NameInner {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+impl KernelName {
+    /// Creates a name from a `'static` literal without allocating.
+    pub const fn new(name: &'static str) -> Self {
+        Self(NameInner::Static(name))
+    }
+
+    /// Creates a name that owns dynamically produced text.
+    pub fn from_string(name: String) -> Self {
+        Self(NameInner::Shared(Arc::from(name)))
+    }
+
+    /// Creates a name that shares dynamically produced text.
+    pub fn from_arc(name: Arc<str>) -> Self {
+        Self(NameInner::Shared(name))
+    }
+
+    /// Returns the name text.
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            NameInner::Static(name) => name,
+            NameInner::Shared(name) => name,
+        }
+    }
+}
+
+impl From<&str> for KernelName {
+    fn from(name: &str) -> Self {
+        Self::from_string(name.to_owned())
+    }
+}
+
+impl From<String> for KernelName {
+    fn from(name: String) -> Self {
+        Self::from_string(name)
+    }
+}
+
+impl From<Arc<str>> for KernelName {
+    fn from(name: Arc<str>) -> Self {
+        Self::from_arc(name)
+    }
+}
+
+impl From<Box<str>> for KernelName {
+    fn from(name: Box<str>) -> Self {
+        Self::from_string(String::from(name))
+    }
+}
+
+impl Borrow<str> for KernelName {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for KernelName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for KernelName {}
+
+impl PartialOrd for KernelName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KernelName {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for KernelName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Debug for KernelName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("KernelName")
+            .field(&self.as_str())
+            .finish()
+    }
+}
+
+impl fmt::Display for KernelName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The stable identity of one plugin in one provider scope.
 ///
 /// A plugin ID is a name chosen by the package that ships the plugin. It is
-/// not allocated by the kernel and does not change across a reload, so it is
-/// the key used for duplicate detection and for routing mount, unload and
-/// reload requests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PluginId(&'static str);
+/// not allocated by the kernel and does not change across a reload. The same
+/// name may be mounted independently in isolated provider scopes; duplicate
+/// detection is scoped by the target provider scope as well as this name.
+///
+/// A static literal uses [`PluginId::new`]. A dynamically installed package
+/// uses [`PluginId::from_name`], [`PluginId::from_string`] or
+/// [`PluginId::from_arc`]; no leak or `'static` promotion is required.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PluginId(KernelName);
 
 impl PluginId {
-    /// Creates a plugin identity from its stable package name.
+    /// Creates a plugin identity from a `'static` package name.
     ///
-    /// Names should be unique within a kernel and stable across process
-    /// restarts, for example `"freya.runtime.event_log"`.
+    /// Names should be unique within one provider scope and stable across
+    /// process restarts, for example `"freya.runtime.event_log"`.
     pub const fn new(name: &'static str) -> Self {
-        Self(name)
+        Self(KernelName::new(name))
+    }
+
+    /// Creates a plugin identity from any name representation.
+    pub fn from_name(name: impl Into<KernelName>) -> Self {
+        Self(name.into())
+    }
+
+    /// Creates a plugin identity from dynamically produced text.
+    pub fn from_string(name: String) -> Self {
+        Self(KernelName::from_string(name))
+    }
+
+    /// Creates a plugin identity from shared dynamic text.
+    pub fn from_arc(name: Arc<str>) -> Self {
+        Self(KernelName::from_arc(name))
     }
 
     /// Returns the stable plugin name.
-    pub const fn as_str(self) -> &'static str {
-        self.0
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<&str> for PluginId {
+    fn from(name: &str) -> Self {
+        Self::from_name(name)
+    }
+}
+
+impl From<String> for PluginId {
+    fn from(name: String) -> Self {
+        Self::from_string(name)
+    }
+}
+
+impl From<Arc<str>> for PluginId {
+    fn from(name: Arc<str>) -> Self {
+        Self::from_arc(name)
     }
 }
 

@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 
 use crate::cancel::Cancellation;
 use crate::error::KernelError;
-use crate::id::{EventId, Generation, OwnerId, PluginId, ScopeId, SubscriptionId};
+use crate::id::{EventId, Generation, KernelName, OwnerId, PluginId, ScopeId, SubscriptionId};
 use crate::lifecycle::ActivationToken;
 use crate::scope::Scope;
 use crate::service::LeaseState;
@@ -198,17 +198,31 @@ impl EventSpec {
 /// `T` does not need to be [`Clone`]. Two keys with the same name and different
 /// payload types are different events; the registry keeps them apart instead of
 /// failing at dispatch time.
+///
+/// The key is `Clone` rather than `Copy` because a runtime-created name owns
+/// or shares its text. [`EventKey::new`] and the mode shorthands remain
+/// `const fn` for built-in static names; [`EventKey::from_name`] accepts a
+/// [`String`] or [`std::sync::Arc<str>`].
 pub struct EventKey<T: Send + Sync + 'static> {
-    name: &'static str,
+    name: KernelName,
     spec: EventSpec,
     marker: PhantomData<fn() -> T>,
 }
 
 impl<T: Send + Sync + 'static> EventKey<T> {
-    /// Creates a key for `name` with an explicit dispatch contract.
+    /// Creates a key for a `'static` `name` with an explicit dispatch contract.
     pub const fn new(name: &'static str, spec: EventSpec) -> Self {
         Self {
-            name,
+            name: KernelName::new(name),
+            spec,
+            marker: PhantomData,
+        }
+    }
+
+    /// Creates a key from any name representation and dispatch contract.
+    pub fn from_name(name: impl Into<KernelName>, spec: EventSpec) -> Self {
+        Self {
+            name: name.into(),
             spec,
             marker: PhantomData,
         }
@@ -219,9 +233,19 @@ impl<T: Send + Sync + 'static> EventKey<T> {
         Self::new(name, EventSpec::notify())
     }
 
+    /// Creates a dynamic [`DispatchMode::Notify`] key.
+    pub fn notify_named(name: impl Into<KernelName>) -> Self {
+        Self::from_name(name, EventSpec::notify())
+    }
+
     /// Creates a [`DispatchMode::Transform`] key.
     pub const fn transform(name: &'static str) -> Self {
         Self::new(name, EventSpec::transform())
+    }
+
+    /// Creates a dynamic [`DispatchMode::Transform`] key.
+    pub fn transform_named(name: impl Into<KernelName>) -> Self {
+        Self::from_name(name, EventSpec::transform())
     }
 
     /// Creates a [`DispatchMode::Intercept`] key.
@@ -229,9 +253,14 @@ impl<T: Send + Sync + 'static> EventKey<T> {
         Self::new(name, EventSpec::intercept())
     }
 
+    /// Creates a dynamic [`DispatchMode::Intercept`] key.
+    pub fn intercept_named(name: impl Into<KernelName>) -> Self {
+        Self::from_name(name, EventSpec::intercept())
+    }
+
     /// Returns the stable event name.
-    pub const fn name(&self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        self.name.as_str()
     }
 
     /// Returns the dispatch contract.
@@ -251,19 +280,29 @@ impl<T: Send + Sync + 'static> EventKey<T> {
 
     pub(crate) fn event_type(&self) -> EventTypeId {
         EventTypeId {
-            name: self.name,
+            name: self.name.clone(),
             type_id: TypeId::of::<T>(),
         }
     }
 }
 
-impl<T: Send + Sync + 'static> Copy for EventKey<T> {}
-
 impl<T: Send + Sync + 'static> Clone for EventKey<T> {
     fn clone(&self) -> Self {
-        *self
+        Self {
+            name: self.name.clone(),
+            spec: self.spec,
+            marker: PhantomData,
+        }
     }
 }
+
+impl<T: Send + Sync + 'static> PartialEq for EventKey<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.mode() == other.mode()
+    }
+}
+
+impl<T: Send + Sync + 'static> Eq for EventKey<T> {}
 
 impl<T: Send + Sync + 'static> fmt::Debug for EventKey<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -277,26 +316,26 @@ impl<T: Send + Sync + 'static> fmt::Debug for EventKey<T> {
 }
 
 /// One event on a dispatch path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventPathNode {
     event: EventId,
-    name: &'static str,
+    name: KernelName,
     type_id: TypeId,
 }
 
 impl EventPathNode {
     /// Returns the identity of the event at this position.
-    pub const fn event_id(self) -> EventId {
+    pub const fn event_id(&self) -> EventId {
         self.event
     }
 
     /// Returns the stable event name.
-    pub const fn name(self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        self.name.as_str()
     }
 
     /// Returns the payload type identity.
-    pub const fn payload_type(self) -> TypeId {
+    pub const fn payload_type(&self) -> TypeId {
         self.type_id
     }
 }
@@ -315,7 +354,7 @@ pub struct EventTrace {
 }
 
 impl EventTrace {
-    fn root_of(event: EventId, name: &'static str, type_id: TypeId) -> Self {
+    fn root_of(event: EventId, name: KernelName, type_id: TypeId) -> Self {
         Self {
             root: event,
             parent: None,
@@ -327,7 +366,7 @@ impl EventTrace {
         }
     }
 
-    fn child_of(&self, event: EventId, name: &'static str, type_id: TypeId) -> Self {
+    fn child_of(&self, event: EventId, name: KernelName, type_id: TypeId) -> Self {
         let mut nodes = self.nodes.clone();
         nodes.push(EventPathNode {
             event,
@@ -399,8 +438,8 @@ impl<T: Send + Sync + 'static> EventEnvelope<T> {
     }
 
     /// Returns the key the event was emitted with.
-    pub const fn key(&self) -> EventKey<T> {
-        self.key
+    pub fn key(&self) -> EventKey<T> {
+        self.key.clone()
     }
 
     /// Returns the current payload.
@@ -438,7 +477,7 @@ impl<T: Send + Sync + 'static> Clone for EventEnvelope<T> {
     fn clone(&self) -> Self {
         Self {
             event_id: self.event_id,
-            key: self.key,
+            key: self.key.clone(),
             payload: Arc::clone(&self.payload),
             scope_id: self.scope_id,
             owner: self.owner,
@@ -558,8 +597,8 @@ pub struct EventReport<T: Send + Sync + 'static> {
 
 impl<T: Send + Sync + 'static> EventReport<T> {
     /// Returns the key the event was emitted with.
-    pub const fn key(&self) -> EventKey<T> {
-        self.key
+    pub fn key(&self) -> EventKey<T> {
+        self.key.clone()
     }
 
     /// Returns the identity of the dispatched event.
@@ -647,7 +686,7 @@ impl HandlerLiveness {
                     Ok(())
                 } else {
                     Err(KernelError::stale_generation(
-                        *plugin,
+                        plugin.clone(),
                         token.owner(),
                         token.generation(),
                     ))
@@ -671,8 +710,8 @@ impl EventHandlerContext {
     }
 
     /// Returns the stable event name.
-    pub const fn event_name(&self) -> &'static str {
-        self.meta.name
+    pub fn event_name(&self) -> &str {
+        self.meta.name.as_str()
     }
 
     /// Returns the scope the event was emitted in.
@@ -765,7 +804,7 @@ impl fmt::Debug for EventHandlerContext {
 #[derive(Clone)]
 struct EventMeta {
     event_id: EventId,
-    name: &'static str,
+    name: KernelName,
     scope_id: ScopeId,
     owner: Option<OwnerId>,
     generation: Option<Generation>,
@@ -813,9 +852,9 @@ impl Emitter {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct EventTypeId {
-    name: &'static str,
+    name: KernelName,
     type_id: TypeId,
 }
 
@@ -845,7 +884,7 @@ impl ErasedEnvelope {
         };
         let envelope = EventEnvelope {
             event_id: self.event_id,
-            key: EventKey::new(self.event.name, self.spec),
+            key: EventKey::from_name(self.event.name.clone(), self.spec),
             payload: Arc::clone(&payload),
             scope_id: self.scope_id,
             owner: self.owner,
@@ -1001,8 +1040,8 @@ impl EventRegistration {
     }
 
     /// Returns the stable event name.
-    pub(crate) const fn event_name(&self) -> &'static str {
-        self.event.name
+    pub(crate) fn event_name(&self) -> &str {
+        self.event.name.as_str()
     }
 
     /// Returns the dispatch mode.
@@ -1332,7 +1371,7 @@ impl EventRegistry {
         {
             let mut subscriptions = write_lock(&self.subscriptions);
             subscriptions
-                .entry(registration.event)
+                .entry(registration.event.clone())
                 .or_default()
                 .push(Arc::clone(&registration));
         }
@@ -1452,14 +1491,14 @@ impl EventRegistry {
             if spec.reentrancy == ReentrancyPolicy::RejectSameEvent && parent.contains(&key) {
                 return Err(KernelError::event_reentrancy_limit(
                     key.name(),
-                    parent.path().iter().map(|node| node.name()).collect(),
+                    parent.path().iter().map(|node| node.name.clone()).collect(),
                     parent.depth() + 1,
                 ));
             }
             if parent.depth() + 1 > spec.max_depth {
                 return Err(KernelError::event_reentrancy_limit(
                     key.name(),
-                    parent.path().iter().map(|node| node.name()).collect(),
+                    parent.path().iter().map(|node| node.name.clone()).collect(),
                     parent.depth() + 1,
                 ));
             }
@@ -1472,8 +1511,8 @@ impl EventRegistry {
         let sequence = self.next_sequence.fetch_add(1, Ordering::AcqRel);
         let event = key.event_type();
         let trace = match parent {
-            Some(parent) => parent.child_of(event_id, event.name, event.type_id),
-            None => EventTrace::root_of(event_id, event.name, event.type_id),
+            Some(parent) => parent.child_of(event_id, event.name.clone(), event.type_id),
+            None => EventTrace::root_of(event_id, event.name.clone(), event.type_id),
         };
 
         let registrations = {
@@ -1515,7 +1554,7 @@ impl EventRegistry {
             let current = erase(Arc::clone(&report.payload));
             let envelope = ErasedEnvelope {
                 event_id,
-                event,
+                event: event.clone(),
                 spec,
                 payload: current,
                 scope_id,
@@ -1526,7 +1565,7 @@ impl EventRegistry {
             };
             let meta = EventMeta {
                 event_id,
-                name: event.name,
+                name: event.name.clone(),
                 scope_id,
                 owner: emitter.owner,
                 generation: emitter.generation,
@@ -1661,7 +1700,7 @@ impl EventSubscription {
     }
 
     /// Returns the stable event name.
-    pub fn event_name(&self) -> &'static str {
+    pub fn event_name(&self) -> &str {
         self.registration.event_name()
     }
 

@@ -26,8 +26,8 @@ fn plugin_id(name: &'static str) -> PluginId {
     PluginId::new(name)
 }
 
-fn descriptor(name: &'static str, version: &'static str) -> PluginDescriptor {
-    PluginDescriptor::new(plugin_id(name), PluginVersion::new(version))
+fn descriptor(name: impl Into<PluginId>, version: impl Into<PluginVersion>) -> PluginDescriptor {
+    PluginDescriptor::new(name.into(), version.into())
 }
 
 fn expect_ok<T>(result: Result<T, KernelError>) -> T {
@@ -126,9 +126,10 @@ where
     (factory, created)
 }
 
-fn provider(name: &'static str, key: ServiceKey<u32>, value: u32) -> Arc<dyn PluginFactory> {
+fn provider(name: impl Into<PluginId>, key: ServiceKey<u32>, value: u32) -> Arc<dyn PluginFactory> {
+    let registered = key.clone();
     let (factory, _created) = factory(descriptor(name, "1.0.0").provide(key), move |context| {
-        let _handle = context.register(key, Arc::new(value))?;
+        let _handle = context.register(registered.clone(), Arc::new(value))?;
         Ok(())
     });
     factory
@@ -549,7 +550,7 @@ fn a_load_error_fails_the_record_and_is_not_retried_automatically() {
         |context| {
             let _staged = context.register(PROVIDER_B, Arc::new(2))?;
             Err(KernelError::ServiceNotFound {
-                service: "test.forced",
+                service: "test.forced".into(),
                 scope: context.scope_id(),
             })
         },
@@ -616,7 +617,7 @@ fn a_reload_waits_for_its_new_dependency_while_the_old_generation_keeps_serving(
     assert_eq!(second_created.load(Ordering::SeqCst), 0);
 
     let current = kernel
-        .plugin_handle(id)
+        .plugin_handle(&id)
         .unwrap_or_else(|| panic!("the old generation must stay active"));
     assert_eq!(current.generation(), old_generation);
     assert_eq!(current.state(), PluginState::Active);
@@ -717,7 +718,7 @@ fn cancelling_a_pending_reload_keeps_the_old_generation_serving() {
     assert!(matches!(poll_with(&mut reload, &waker), Poll::Pending));
 
     assert!(
-        kernel.cancel_pending(id),
+        kernel.cancel_pending(&id),
         "the pending reload must be cancellable"
     );
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
@@ -726,7 +727,7 @@ fn cancelling_a_pending_reload_keeps_the_old_generation_serving() {
 
     assert!(kernel.pending_operations().is_empty());
     let current = kernel
-        .plugin_handle(id)
+        .plugin_handle(&id)
         .unwrap_or_else(|| panic!("the old generation must stay active"));
     assert_eq!(current.generation(), first.generation());
     assert_eq!(current.state(), PluginState::Active);

@@ -116,7 +116,7 @@ fn same_name_with_a_different_type_reports_the_name_and_both_types() {
             actual,
             scope,
         } => {
-            assert_eq!(*service, PRIMARY.name());
+            assert_eq!(service.as_str(), PRIMARY.name());
             assert_eq!(*expected, type_name::<Secondary>());
             assert_eq!(*actual, type_name::<Primary>());
             assert_eq!(*scope, root.id());
@@ -214,7 +214,7 @@ fn children_see_parent_services_while_siblings_are_isolated() {
             requested_in,
             registered_in,
         } => {
-            assert_eq!(*service, SIBLING.name());
+            assert_eq!(service.as_str(), SIBLING.name());
             assert_eq!(*requested_in, right.id());
             assert_eq!(*registered_in, left.id());
         }

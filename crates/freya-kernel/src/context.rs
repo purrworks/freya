@@ -14,14 +14,14 @@
 //!
 //! # Private and provided services
 //!
-//! Every activation owns a private child scope of the kernel's shared provider
-//! scope. [`PluginContext::register_private`] stages a service in that child
-//! scope, so two plugins may register the same private name without conflict
-//! and no other plugin can resolve it. [`PluginContext::register`] publishes a
+//! Every activation owns a private child scope of its target provider scope.
+//! [`PluginContext::register_private`] stages a service in that child scope, so
+//! two plugins may register the same private name without conflict and no
+//! other plugin can resolve it. [`PluginContext::register`] publishes a
 //! service: the name and Rust type must be declared in
 //! [`PluginDescriptor::provides`](crate::PluginDescriptor::provides), and the
-//! registration is staged for the shared provider scope so other plugins can
-//! resolve it.
+//! registration is staged for the target provider scope so plugins that can
+//! see that scope can resolve it.
 
 use std::any::TypeId;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -85,7 +85,7 @@ impl StagedRegistrations {
 ///
 /// # Resolution
 ///
-/// Resolution checks the activation's private scope first and then the shared
+/// Resolution checks the activation's private scope first and then the target
 /// provider scope through [`ScopeVisibility::Inherit`](crate::ScopeVisibility::Inherit).
 /// It still requires a matching required or optional injection declaration in
 /// the plugin descriptor, including for the activation's own private
@@ -153,8 +153,8 @@ impl PluginContext {
     }
 
     /// Returns the plugin identity this context belongs to.
-    pub const fn plugin_id(&self) -> PluginId {
-        self.plugin
+    pub fn plugin_id(&self) -> PluginId {
+        self.plugin.clone()
     }
 
     /// Returns the activation owner recorded on new registrations.
@@ -165,13 +165,13 @@ impl PluginContext {
     /// Returns the activation's private child scope.
     ///
     /// Private registrations are published there, and it is the scope this
-    /// context resolves from. It inherits the shared provider scope, so
+    /// context resolves from. It inherits the target provider scope, so
     /// resolution still sees services other plugins provided.
     pub fn scope_id(&self) -> ScopeId {
         self.scope.id()
     }
 
-    /// Returns the shared provider scope that receives declared services.
+    /// Returns the target provider scope that receives declared services.
     pub fn provider_scope_id(&self) -> ScopeId {
         self.provider.id()
     }
@@ -209,9 +209,9 @@ impl PluginContext {
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        if !self.is_declared(key) {
+        if !self.is_declared(&key) {
             return Err(KernelError::undeclared_service(
-                self.plugin,
+                self.plugin.clone(),
                 key.name(),
                 self.scope.id(),
             ));
@@ -219,7 +219,7 @@ impl PluginContext {
         self.scope.resolve_leased(key)
     }
 
-    /// Stages one declared service for the shared provider scope.
+    /// Stages one declared service for the target provider scope.
     ///
     /// The registration must match a [`ServiceDeclaration`] in the plugin
     /// descriptor's `provides` list, by both service name and Rust type. An
@@ -246,9 +246,9 @@ impl PluginContext {
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        if !self.is_provided(key) {
+        if !self.is_provided(&key) {
             return Err(KernelError::provide_not_declared(
-                self.plugin,
+                self.plugin.clone(),
                 key.name(),
                 self.provider.id(),
             ));
@@ -508,7 +508,7 @@ impl PluginContext {
             Ok(())
         } else {
             Err(KernelError::stale_generation(
-                self.plugin,
+                self.plugin.clone(),
                 self.owner,
                 self.generation,
             ))
@@ -518,7 +518,7 @@ impl PluginContext {
     fn ensure_not_revoked(&self) -> Result<(), KernelError> {
         if self.token.is_revoked() {
             Err(KernelError::stale_generation(
-                self.plugin,
+                self.plugin.clone(),
                 self.owner,
                 self.generation,
             ))
@@ -549,14 +549,14 @@ impl PluginContext {
         let handle = entry.handle::<T>()?;
 
         let target = scope.clone();
-        let name = entry.name;
+        let name = entry.name.clone();
         let service_id = entry.id;
         let wait_state = Arc::clone(&entry.lease_state);
         let effect = Effect::with_lease(
-            key.name(),
+            name.clone(),
             Arc::clone(&entry.lease_state),
             move || {
-                let _removed = target.remove_registration(name, service_id);
+                let _removed = target.remove_registration(&name, service_id);
             },
             move || {
                 Box::pin(async move {
@@ -579,14 +579,14 @@ impl PluginContext {
         Ok(handle)
     }
 
-    fn staged_name(&self, name: &'static str) -> bool {
+    fn staged_name(&self, name: &str) -> bool {
         lock(&self.staged.provides)
             .iter()
             .chain(lock(&self.staged.private).iter())
-            .any(|entry| entry.name == name)
+            .any(|entry| entry.name.as_str() == name)
     }
 
-    fn is_declared<T>(&self, key: ServiceKey<T>) -> bool
+    fn is_declared<T>(&self, key: &ServiceKey<T>) -> bool
     where
         T: ?Sized + Send + Sync + 'static,
     {
@@ -595,7 +595,7 @@ impl PluginContext {
         })
     }
 
-    fn is_provided<T>(&self, key: ServiceKey<T>) -> bool
+    fn is_provided<T>(&self, key: &ServiceKey<T>) -> bool
     where
         T: ?Sized + Send + Sync + 'static,
     {

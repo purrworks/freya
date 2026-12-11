@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::dependency::DependencyStep;
 use crate::event::DispatchMode;
-use crate::id::{Generation, OperationId, OwnerId, PluginId, ScopeId};
+use crate::id::{Generation, KernelName, OperationId, OwnerId, PluginId, ScopeId};
 use crate::lifecycle::PluginState;
 
 /// A stable, machine-readable classification for a [`KernelError`].
@@ -148,14 +148,14 @@ pub enum KernelError {
     /// No service with this name is visible from the requesting scope.
     ServiceNotFound {
         /// The stable service name from the [`ServiceKey`](crate::ServiceKey).
-        service: &'static str,
+        service: KernelName,
         /// The scope from which the service was requested.
         scope: ScopeId,
     },
     /// The visible service's Rust type differs from the requested key's type.
     ServiceTypeMismatch {
         /// The stable service name from the [`ServiceKey`](crate::ServiceKey).
-        service: &'static str,
+        service: KernelName,
         /// The Rust type named by the requesting key.
         expected: &'static str,
         /// The Rust type recorded when the service was registered.
@@ -167,7 +167,7 @@ pub enum KernelError {
     /// visibility.
     ServiceOutsideScope {
         /// The stable service name from the [`ServiceKey`](crate::ServiceKey).
-        service: &'static str,
+        service: KernelName,
         /// The scope from which the service was requested.
         requested_in: ScopeId,
         /// A scope where the service is registered.
@@ -176,7 +176,7 @@ pub enum KernelError {
     /// The service name is already visible to the scope.
     DuplicateService {
         /// The stable service name from the [`ServiceKey`](crate::ServiceKey).
-        service: &'static str,
+        service: KernelName,
         /// The scope where the new registration was attempted.
         requested_in: ScopeId,
         /// A scope where the existing registration lives.
@@ -197,8 +197,8 @@ pub enum KernelError {
         /// The plugin whose context rejected the publication.
         plugin: PluginId,
         /// The stable service name that was published.
-        service: &'static str,
-        /// The shared provider scope that would have received the service.
+        service: KernelName,
+        /// The target provider scope that would have received the service.
         scope: ScopeId,
     },
     /// A plugin tried to resolve a service outside its declared injections.
@@ -206,7 +206,7 @@ pub enum KernelError {
         /// The plugin whose context rejected the resolution.
         plugin: PluginId,
         /// The stable service name that was requested.
-        service: &'static str,
+        service: KernelName,
         /// The scope bound to the plugin context.
         scope: ScopeId,
     },
@@ -215,7 +215,7 @@ pub enum KernelError {
         /// The plugin whose requirement could not be satisfied.
         plugin: PluginId,
         /// The stable name of the missing required service.
-        service: &'static str,
+        service: KernelName,
         /// The scope in which the requirement was checked.
         scope: ScopeId,
     },
@@ -235,7 +235,7 @@ pub enum KernelError {
         /// The plugin that both provides and requires the service.
         plugin: PluginId,
         /// The stable name of the service.
-        service: &'static str,
+        service: KernelName,
     },
     /// A pending operation was cancelled before it could publish.
     OperationCancelled {
@@ -255,7 +255,7 @@ pub enum KernelError {
     /// mode fixed by its event key.
     EventModeMismatch {
         /// The stable event name.
-        event: &'static str,
+        event: KernelName,
         /// The mode declared by the key.
         expected: DispatchMode,
         /// The mode of the registration that was attempted.
@@ -264,7 +264,7 @@ pub enum KernelError {
     /// An event handler failed and the failure stopped the dispatch.
     EventHandlerFailed {
         /// The stable event name.
-        event: &'static str,
+        event: KernelName,
         /// The subscription sequence of the failing handler.
         subscription: u64,
         /// The handler failure.
@@ -273,16 +273,16 @@ pub enum KernelError {
     /// A nested event exceeded the reentrancy policy of its key.
     EventReentrancyLimit {
         /// The stable event name that was rejected.
-        event: &'static str,
+        event: KernelName,
         /// The event names already on the dispatch path.
-        path: Vec<&'static str>,
+        path: Vec<KernelName>,
         /// The depth the rejected dispatch would have had.
         depth: u32,
     },
     /// An event dispatch stopped because its cancellation was signalled.
     EventDispatchCancelled {
         /// The stable event name.
-        event: &'static str,
+        event: KernelName,
         /// The number of handlers that completed before the dispatch stopped.
         invoked: usize,
     },
@@ -398,43 +398,46 @@ impl KernelError {
         }
     }
 
-    pub(crate) const fn service_not_found(service: &'static str, scope: ScopeId) -> Self {
-        Self::ServiceNotFound { service, scope }
+    pub(crate) fn service_not_found(service: impl Into<KernelName>, scope: ScopeId) -> Self {
+        Self::ServiceNotFound {
+            service: service.into(),
+            scope,
+        }
     }
 
-    pub(crate) const fn service_type_mismatch(
-        service: &'static str,
+    pub(crate) fn service_type_mismatch(
+        service: impl Into<KernelName>,
         expected: &'static str,
         actual: &'static str,
         scope: ScopeId,
     ) -> Self {
         Self::ServiceTypeMismatch {
-            service,
+            service: service.into(),
             expected,
             actual,
             scope,
         }
     }
 
-    pub(crate) const fn service_outside_scope(
-        service: &'static str,
+    pub(crate) fn service_outside_scope(
+        service: impl Into<KernelName>,
         requested_in: ScopeId,
         registered_in: ScopeId,
     ) -> Self {
         Self::ServiceOutsideScope {
-            service,
+            service: service.into(),
             requested_in,
             registered_in,
         }
     }
 
-    pub(crate) const fn duplicate_service(
-        service: &'static str,
+    pub(crate) fn duplicate_service(
+        service: impl Into<KernelName>,
         requested_in: ScopeId,
         registered_in: ScopeId,
     ) -> Self {
         Self::DuplicateService {
-            service,
+            service: service.into(),
             requested_in,
             registered_in,
         }
@@ -448,26 +451,26 @@ impl KernelError {
         Self::ScopeNotFound { scope }
     }
 
-    pub(crate) const fn provide_not_declared(
+    pub(crate) fn provide_not_declared(
         plugin: PluginId,
-        service: &'static str,
+        service: impl Into<KernelName>,
         scope: ScopeId,
     ) -> Self {
         Self::ProvideNotDeclared {
             plugin,
-            service,
+            service: service.into(),
             scope,
         }
     }
 
-    pub(crate) const fn undeclared_service(
+    pub(crate) fn undeclared_service(
         plugin: PluginId,
-        service: &'static str,
+        service: impl Into<KernelName>,
         scope: ScopeId,
     ) -> Self {
         Self::UndeclaredService {
             plugin,
-            service,
+            service: service.into(),
             scope,
         }
     }
@@ -480,8 +483,11 @@ impl KernelError {
         Self::DependencyCycle { plugin, path }
     }
 
-    pub(crate) const fn self_dependency(plugin: PluginId, service: &'static str) -> Self {
-        Self::SelfDependency { plugin, service }
+    pub(crate) fn self_dependency(plugin: PluginId, service: impl Into<KernelName>) -> Self {
+        Self::SelfDependency {
+            plugin,
+            service: service.into(),
+        }
     }
 
     pub(crate) const fn operation_cancelled(plugin: PluginId, operation: OperationId) -> Self {
@@ -492,40 +498,47 @@ impl KernelError {
         Self::ReloadAlreadyPending { plugin, operation }
     }
 
-    pub(crate) const fn event_mode_mismatch(
-        event: &'static str,
+    pub(crate) fn event_mode_mismatch(
+        event: impl Into<KernelName>,
         expected: DispatchMode,
         actual: DispatchMode,
     ) -> Self {
         Self::EventModeMismatch {
-            event,
+            event: event.into(),
             expected,
             actual,
         }
     }
 
     pub(crate) fn event_handler_failed(
-        event: &'static str,
+        event: impl Into<KernelName>,
         subscription: u64,
         source: KernelError,
     ) -> Self {
         Self::EventHandlerFailed {
-            event,
+            event: event.into(),
             subscription,
             source: Box::new(source),
         }
     }
 
     pub(crate) fn event_reentrancy_limit(
-        event: &'static str,
-        path: Vec<&'static str>,
+        event: impl Into<KernelName>,
+        path: Vec<KernelName>,
         depth: u32,
     ) -> Self {
-        Self::EventReentrancyLimit { event, path, depth }
+        Self::EventReentrancyLimit {
+            event: event.into(),
+            path,
+            depth,
+        }
     }
 
-    pub(crate) const fn event_dispatch_cancelled(event: &'static str, invoked: usize) -> Self {
-        Self::EventDispatchCancelled { event, invoked }
+    pub(crate) fn event_dispatch_cancelled(event: impl Into<KernelName>, invoked: usize) -> Self {
+        Self::EventDispatchCancelled {
+            event: event.into(),
+            invoked,
+        }
     }
 
     pub(crate) const fn stale_generation(

@@ -39,7 +39,7 @@ use std::task::{Context, Poll};
 
 use crate::cancel::Cancellation;
 use crate::error::KernelError;
-use crate::id::{Generation, OwnerId, PluginId};
+use crate::id::{Generation, KernelName, OwnerId, PluginId};
 use crate::lifecycle::PluginState;
 use crate::service::LeaseState;
 
@@ -62,7 +62,7 @@ type CleanupFn = Box<dyn FnOnce() -> EffectCleanupFuture + Send + 'static>;
 /// Both callbacks are consumed at most once. Creating an effect does not run
 /// either callback.
 pub struct Effect {
-    description: &'static str,
+    description: KernelName,
     revoke: Option<RevokeFn>,
     cleanup: Option<CleanupFn>,
     lease: Option<Arc<LeaseState>>,
@@ -76,13 +76,13 @@ impl Effect {
     /// may capture resources that must stay alive while drain waits for
     /// active leases. Callbacks must be `Send` because a host may poll the
     /// drain future on another thread.
-    pub fn new<R, C>(description: &'static str, revoke: R, cleanup: C) -> Self
+    pub fn new<R, C>(description: impl Into<KernelName>, revoke: R, cleanup: C) -> Self
     where
         R: FnOnce() + Send + 'static,
         C: FnOnce() -> EffectCleanupFuture + Send + 'static,
     {
         Self {
-            description,
+            description: description.into(),
             revoke: Some(Box::new(revoke)),
             cleanup: Some(Box::new(cleanup)),
             lease: None,
@@ -94,7 +94,7 @@ impl Effect {
     /// The kernel uses this for service registrations so a cancelled drain
     /// can report how many leases still protect the group.
     pub(crate) fn with_lease<R, C>(
-        description: &'static str,
+        description: impl Into<KernelName>,
         lease: Arc<LeaseState>,
         revoke: R,
         cleanup: C,
@@ -104,7 +104,7 @@ impl Effect {
         C: FnOnce() -> EffectCleanupFuture + Send + 'static,
     {
         Self {
-            description,
+            description: description.into(),
             revoke: Some(Box::new(revoke)),
             cleanup: Some(Box::new(cleanup)),
             lease: Some(lease),
@@ -112,8 +112,8 @@ impl Effect {
     }
 
     /// Returns the human-readable description used in diagnostics.
-    pub const fn description(&self) -> &'static str {
-        self.description
+    pub fn description(&self) -> &str {
+        self.description.as_str()
     }
 
     fn run_revoke(&mut self) {
@@ -185,7 +185,7 @@ pub struct DrainReport {
 }
 
 impl DrainReport {
-    pub(crate) const fn new(plugin: PluginId, owner: OwnerId, generation: Generation) -> Self {
+    pub(crate) fn new(plugin: PluginId, owner: OwnerId, generation: Generation) -> Self {
         Self {
             plugin,
             owner,
@@ -195,7 +195,7 @@ impl DrainReport {
     }
 
     pub(crate) fn skipped(plugin: PluginId, owner: OwnerId, generation: Generation) -> Self {
-        let mut report = Self::new(plugin, owner, generation);
+        let mut report = Self::new(plugin.clone(), owner, generation);
         report
             .failures
             .push(KernelError::drain_skipped(plugin, owner, generation));
@@ -203,8 +203,8 @@ impl DrainReport {
     }
 
     /// Returns the plugin that owned the drained effect group.
-    pub const fn plugin(&self) -> PluginId {
-        self.plugin
+    pub fn plugin(&self) -> PluginId {
+        self.plugin.clone()
     }
 
     /// Returns the activation that owned the drained effect group.
@@ -325,7 +325,7 @@ impl EffectGroup {
 
     /// Returns the plugin that owns this group.
     pub fn plugin(&self) -> PluginId {
-        self.inner.plugin
+        self.inner.plugin.clone()
     }
 
     /// Returns the activation that owns this group.
@@ -353,7 +353,7 @@ impl EffectGroup {
         let state = lock(&self.inner.state);
         if *state != EffectGroupState::Active {
             return Err(KernelError::invalid_state_transition(
-                self.inner.plugin,
+                self.inner.plugin.clone(),
                 plugin_state_for(*state),
                 PluginState::Active,
             ));
@@ -394,8 +394,11 @@ impl EffectGroup {
             // the attempt, so this branch records an internal invariant
             // failure rather than silently reporting a clean drain.
             DrainOutcome::Cancelled { .. } => {
-                let mut report =
-                    DrainReport::new(self.inner.plugin, self.inner.owner, self.inner.generation);
+                let mut report = DrainReport::new(
+                    self.inner.plugin.clone(),
+                    self.inner.owner,
+                    self.inner.generation,
+                );
                 report.push_failure(KernelError::internal_state(
                     "a drain without a cancellation token reported cancellation",
                 ));
@@ -425,7 +428,7 @@ impl EffectGroup {
 
         if !driver_acquired {
             return DrainFuture::immediate(DrainOutcome::Completed(DrainReport::skipped(
-                self.inner.plugin,
+                self.inner.plugin.clone(),
                 self.inner.owner,
                 self.inner.generation,
             )));
@@ -441,7 +444,7 @@ impl EffectGroup {
                 EffectGroupState::Disposed => {
                     self.inner.driver.store(false, Ordering::Release);
                     return DrainFuture::immediate(DrainOutcome::Completed(DrainReport::new(
-                        self.inner.plugin,
+                        self.inner.plugin.clone(),
                         self.inner.owner,
                         self.inner.generation,
                     )));
@@ -449,8 +452,11 @@ impl EffectGroup {
             }
         }
 
-        let mut report =
-            DrainReport::new(self.inner.plugin, self.inner.owner, self.inner.generation);
+        let mut report = DrainReport::new(
+            self.inner.plugin.clone(),
+            self.inner.owner,
+            self.inner.generation,
+        );
         for failure in std::mem::take(&mut lock(&self.inner.drain_state).failures) {
             report.push_failure(failure);
         }
@@ -618,7 +624,7 @@ impl DrainFuture {
         DrainOutcome::Completed(std::mem::replace(
             report,
             DrainReport::new(
-                group.inner.plugin,
+                group.inner.plugin.clone(),
                 group.inner.owner,
                 group.inner.generation,
             ),

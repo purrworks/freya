@@ -11,6 +11,10 @@
 //! - kernel-owned [`PluginId`], [`OwnerId`], [`ScopeId`], [`ServiceId`],
 //!   [`Generation`], [`OperationId`], [`EventId`] and [`SubscriptionId`]
 //!   identifiers;
+//! - [`KernelName`], a shared name that borrows a `'static` literal or owns
+//!   runtime text, so [`PluginId`], [`PluginVersion`],
+//!   [`ServiceKey`], [`EventKey`] and every registry, graph and diagnostic key
+//!   accept dynamically installed packages without leaking or interning names;
 //! - a typed, scoped service registry with duplicate rejection, explicit
 //!   replacement, bridges, cascade closure and a monotonic revision that
 //!   reports every [`ServiceChange`];
@@ -23,18 +27,20 @@
 //!   retry, reload and restart;
 //! - dependency scheduling: strong-cycle and self-dependency validation,
 //!   [`PendingOperation`] records with [`PendingReason`] diagnostics, a
-//!   revision-guarded waiter that is woken by any registration in the tree,
-//!   and rollback back to `PENDING` when a dependency disappears during load;
+//!   revision-guarded waiter that is woken by registrations in the target
+//!   scope tree, and rollback back to `PENDING` when a dependency disappears
+//!   during load;
 //! - provider policies: [`ProviderReplacePolicy`] and
 //!   [`ProviderUnavailablePolicy`] decide whether a dependent keeps running,
 //!   restarts, waits or deactivates when its provider changes;
-//! - transactional activation with a private child scope per activation,
-//!   declared-provider publication, staged rollback and atomic `ACTIVE`
-//!   commit;
+//! - transactional activation with a private child scope under the target
+//!   provider scope, declared-provider publication, staged rollback and atomic
+//!   `ACTIVE` commit;
 //! - the [`PluginState`] lifecycle with explicit illegal-transition errors;
-//! - a [`Kernel`] supervisor with `mount`, cancellable `unload` / `reload`,
-//!   `cancel_pending`, `settle_pending`, pending-drain recovery and
-//!   coordinated `shutdown`;
+//! - a [`Kernel`] supervisor with root-scope `mount`, `unload` and `reload`
+//!   conveniences plus target-scope `mount_in`, `unload_in`, `reload_in` and
+//!   `cancel_pending_in`, cancellable drains, `settle_pending`, pending-drain
+//!   recovery and coordinated `shutdown`;
 //! - typed, scoped live events: [`EventKey`] fixes the name, payload type and
 //!   [`DispatchMode`] of an event, [`EventEnvelope`] carries identity, scope,
 //!   owner, sequence and [`EventTrace`], and `notify`, `transform` and
@@ -48,8 +54,9 @@
 //!
 //! Live events are not durable events: a handler is not a projection fold and
 //! the kernel never persists a payload. There is no executor, clock or worker
-//! thread here either. [`Kernel::mount`] and [`Kernel::reload`] drive the
-//! operation their caller asked for; [`Kernel::settle_pending`] drives the
+//! thread here either. [`Kernel::mount`] / [`Kernel::mount_in`] and
+//! [`Kernel::reload`] / [`Kernel::reload_in`] drive the operation their caller
+//! asked for; [`Kernel::settle_pending`] drives the
 //! dependency-driven restarts that no caller owns. Drain and shutdown have no
 //! timer because the kernel owns no executor; a supervisor above it supplies a
 //! [`Cancellation`] when its own deadline expires.
@@ -84,7 +91,8 @@ pub use event::{
     SubscriptionScope, TransformHandlerFuture, DEFAULT_MAX_EVENT_DEPTH,
 };
 pub use id::{
-    EventId, Generation, OperationId, OwnerId, PluginId, ScopeId, ServiceId, SubscriptionId,
+    EventId, Generation, KernelName, OperationId, OwnerId, PluginId, ScopeId, ServiceId,
+    SubscriptionId,
 };
 pub use kernel::{
     Kernel, KernelDiagnostics, PluginHandle, PluginShutdownReport, ReloadOutcome, SettlementReport,

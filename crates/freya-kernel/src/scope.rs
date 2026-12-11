@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use crate::error::KernelError;
-use crate::id::{Generation, OwnerId, ScopeId, ServiceId};
+use crate::id::{Generation, KernelName, OwnerId, ScopeId, ServiceId};
 use crate::plugin::ServiceDeclaration;
 use crate::service::{LeasedService, ServiceEntry, ServiceHandle, ServiceKey};
 
-type ServiceMap = BTreeMap<&'static str, Arc<ServiceEntry>>;
-type BridgeMap = BTreeMap<&'static str, Arc<BridgeEntry>>;
+type ServiceMap = BTreeMap<KernelName, Arc<ServiceEntry>>;
+type BridgeMap = BTreeMap<KernelName, Arc<BridgeEntry>>;
 
 /// The kind of one change to a scope tree's visible service set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,7 +49,7 @@ impl ServiceChangeKind {
 /// services immediately. The [`revision`](Self::revision) is monotonic per
 /// scope tree and lets a waiter prove that it has not missed an update between
 /// reading the dependency state and registering its waker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceChange {
     declaration: Option<ServiceDeclaration>,
     kind: ServiceChangeKind,
@@ -61,8 +61,8 @@ pub struct ServiceChange {
 
 impl ServiceChange {
     /// Returns the changed declaration, or `None` for a scope-wide change.
-    pub const fn declaration(&self) -> Option<ServiceDeclaration> {
-        self.declaration
+    pub fn declaration(&self) -> Option<ServiceDeclaration> {
+        self.declaration.clone()
     }
 
     /// Returns the kind of change.
@@ -182,7 +182,7 @@ impl WatchShared {
 }
 
 struct WatcherEntry {
-    names: BTreeSet<&'static str>,
+    names: BTreeSet<KernelName>,
     shared: Weak<WatchShared>,
 }
 
@@ -334,6 +334,25 @@ impl Scope {
         &self.state.index
     }
 
+    /// Returns this scope and the ancestors whose services it can inherit.
+    ///
+    /// The walk stops after an isolated scope, which is exactly the visibility
+    /// rule [`Scope::resolve`] applies. The kernel uses this set to decide
+    /// which plugin records and provider declarations belong to a target
+    /// scope's dependency graph.
+    pub(crate) fn visible_scope_ids(&self) -> Vec<ScopeId> {
+        let mut visible = Vec::new();
+        let mut cursor = Some(self);
+        while let Some(scope) = cursor {
+            visible.push(scope.id());
+            if scope.visibility() == ScopeVisibility::Isolated {
+                break;
+            }
+            cursor = scope.state.parent.as_ref();
+        }
+        visible
+    }
+
     /// Registers a callback that runs once when this scope closes.
     ///
     /// The hook runs after the scope is closed and outside every registry
@@ -438,7 +457,7 @@ impl Scope {
         }
 
         let entry = Arc::new(ServiceEntry::new(
-            key.name(),
+            key.into_name(),
             value,
             Arc::downgrade(&self.state),
             self.id(),
@@ -446,10 +465,12 @@ impl Scope {
             Generation::allocate(),
         ));
         let handle = entry.handle::<T>()?;
-        let declaration = ServiceDeclaration::new(entry.name, entry.type_id, entry.type_name);
+        let declaration =
+            ServiceDeclaration::new(entry.name.clone(), entry.type_id, entry.type_name);
         let owner = entry.owner_activation;
         let generation = entry.generation;
-        write_lock(&self.state.services).insert(key.name(), entry);
+        let entry_name = entry.name.clone();
+        write_lock(&self.state.services).insert(entry_name, entry);
         drop(_mutation);
         self.state.index.emit(
             Some(declaration),
@@ -492,9 +513,9 @@ impl Scope {
         let _mutation = self.mutation_guard();
         self.ensure_open()?;
 
-        let _existing = self.local_entry_required::<T>(key)?;
+        let _existing = self.local_entry_required::<T>(key.clone())?;
         let entry = Arc::new(ServiceEntry::new(
-            key.name(),
+            key.into_name(),
             value,
             Arc::downgrade(&self.state),
             self.id(),
@@ -502,10 +523,12 @@ impl Scope {
             Generation::allocate(),
         ));
         let handle = entry.handle::<T>()?;
-        let declaration = ServiceDeclaration::new(entry.name, entry.type_id, entry.type_name);
+        let declaration =
+            ServiceDeclaration::new(entry.name.clone(), entry.type_id, entry.type_name);
         let owner = entry.owner_activation;
         let generation = entry.generation;
-        let previous = write_lock(&self.state.services).insert(key.name(), entry);
+        let entry_name = entry.name.clone();
+        let previous = write_lock(&self.state.services).insert(entry_name, entry);
         drop(_mutation);
         if let Some(previous) = previous {
             previous.retire();
@@ -543,12 +566,12 @@ impl Scope {
         let _mutation = self.mutation_guard();
         self.ensure_open()?;
 
-        let _existing = self.local_entry_required::<T>(key)?;
+        let _existing = self.local_entry_required::<T>(key.clone())?;
         let removed = write_lock(&self.state.services).remove(key.name());
         drop(_mutation);
         if let Some(removed) = removed {
             let declaration =
-                ServiceDeclaration::new(removed.name, removed.type_id, removed.type_name);
+                ServiceDeclaration::new(removed.name.clone(), removed.type_id, removed.type_name);
             let owner = removed.owner_activation;
             let generation = removed.generation;
             removed.retire();
@@ -609,10 +632,11 @@ impl Scope {
     where
         T: ?Sized + Send + Sync + 'static,
     {
+        let name = key.name().to_owned();
         let entry = self.resolve_entry(key)?;
         let lease = entry
             .lease()
-            .ok_or_else(|| KernelError::service_not_found(key.name(), self.id()))?;
+            .ok_or_else(|| KernelError::service_not_found(name, self.id()))?;
         let handle = entry.handle::<T>()?;
         Ok(LeasedService::new(handle, lease))
     }
@@ -644,7 +668,7 @@ impl Scope {
     {
         self.ensure_open()?;
         Ok(Arc::new(ServiceEntry::new(
-            key.name(),
+            key.into_name(),
             value,
             Arc::downgrade(&self.state),
             self.id(),
@@ -663,9 +687,9 @@ impl Scope {
 
         let mut staged_names = BTreeMap::new();
         for entry in entries {
-            if staged_names.insert(entry.name, entry.id).is_some() {
+            if staged_names.insert(entry.name.clone(), entry.id).is_some() {
                 return Err(KernelError::duplicate_service(
-                    entry.name,
+                    entry.name.clone(),
                     self.id(),
                     self.id(),
                 ));
@@ -674,15 +698,15 @@ impl Scope {
 
         let mut replacements = BTreeSet::new();
         for entry in entries {
-            if let Some(existing) = self.visible_entry(entry.name) {
+            if let Some(existing) = self.visible_entry(entry.name.as_str()) {
                 if !retire_owners.contains(&existing.owner_activation) {
                     return Err(KernelError::duplicate_service(
-                        entry.name,
+                        entry.name.clone(),
                         self.id(),
                         existing.owner_id,
                     ));
                 }
-                replacements.insert(entry.name);
+                replacements.insert(entry.name.clone());
             }
         }
 
@@ -696,14 +720,15 @@ impl Scope {
             }
         });
         for entry in entries {
-            services.insert(entry.name, Arc::clone(entry));
+            services.insert(entry.name.clone(), Arc::clone(entry));
         }
         drop(services);
         drop(_mutation);
 
         for entry in entries {
-            let declaration = ServiceDeclaration::new(entry.name, entry.type_id, entry.type_name);
-            let kind = if replacements.contains(entry.name) {
+            let declaration =
+                ServiceDeclaration::new(entry.name.clone(), entry.type_id, entry.type_name);
+            let kind = if replacements.contains(&entry.name) {
                 ServiceChangeKind::Replaced
             } else {
                 ServiceChangeKind::Published
@@ -726,11 +751,11 @@ impl Scope {
             let mut revoked = Vec::new();
             for entry in entries {
                 let matches = services
-                    .get(entry.name)
+                    .get(&entry.name)
                     .map(|registered| registered.id == entry.id)
                     .unwrap_or(false);
                 if matches {
-                    if let Some(removed) = services.remove(entry.name) {
+                    if let Some(removed) = services.remove(&entry.name) {
                         removed.retire();
                         revoked.push(removed);
                     }
@@ -743,7 +768,7 @@ impl Scope {
         }
     }
 
-    pub(crate) fn remove_registration(&self, name: &'static str, service: ServiceId) -> bool {
+    pub(crate) fn remove_registration(&self, name: &KernelName, service: ServiceId) -> bool {
         let removed = {
             let mut services = write_lock(&self.state.services);
             let matches = services
@@ -767,7 +792,8 @@ impl Scope {
     }
 
     fn emit_revocation(&self, removed: &ServiceEntry) {
-        let declaration = ServiceDeclaration::new(removed.name, removed.type_id, removed.type_name);
+        let declaration =
+            ServiceDeclaration::new(removed.name.clone(), removed.type_id, removed.type_name);
         self.state.index.emit(
             Some(declaration),
             ServiceChangeKind::Revoked,
@@ -779,7 +805,7 @@ impl Scope {
 
     pub(crate) fn resolve_declaration(
         &self,
-        name: &'static str,
+        name: &str,
         type_id: TypeId,
         type_name: &'static str,
         excluded_owner: Option<OwnerId>,
@@ -830,7 +856,7 @@ impl Scope {
         Err(KernelError::service_not_found(name, self.id()))
     }
 
-    fn visible_entry(&self, name: &'static str) -> Option<Arc<ServiceEntry>> {
+    fn visible_entry(&self, name: &str) -> Option<Arc<ServiceEntry>> {
         let mut cursor = Some(self);
         while let Some(scope) = cursor {
             if let Some(entry) = scope.local_entry(name) {
@@ -885,16 +911,17 @@ impl Scope {
             ));
         }
 
-        let entry = source.resolve_entry(key)?;
+        let entry = source.resolve_entry(key.clone())?;
         let bridge = Arc::new(BridgeEntry {
             source: Arc::downgrade(&source.state),
             owner: entry.owner.clone(),
             owner_id: entry.owner_id,
-            name: key.name(),
+            name: key.name_value().clone(),
             type_id: entry.type_id,
             type_name: entry.type_name,
         });
-        write_lock(&self.state.bridges).insert(key.name(), bridge);
+        let name = bridge.name.clone();
+        write_lock(&self.state.bridges).insert(name, bridge);
 
         Ok(())
     }
@@ -952,15 +979,15 @@ impl Scope {
         mutex_lock(&self.state.index.mutation)
     }
 
-    fn local_entry(&self, name: &'static str) -> Option<Arc<ServiceEntry>> {
+    fn local_entry(&self, name: &str) -> Option<Arc<ServiceEntry>> {
         read_lock(&self.state.services).get(name).cloned()
     }
 
-    fn bridge_entry(&self, name: &'static str) -> Option<Arc<BridgeEntry>> {
+    fn bridge_entry(&self, name: &str) -> Option<Arc<BridgeEntry>> {
         read_lock(&self.state.bridges).get(name).cloned()
     }
 
-    fn visible_owner(&self, name: &'static str) -> Option<ScopeId> {
+    fn visible_owner(&self, name: &str) -> Option<ScopeId> {
         let mut cursor = Some(self);
         while let Some(scope) = cursor {
             if let Some(entry) = scope.local_entry(name) {
@@ -1003,7 +1030,7 @@ impl Scope {
             }
 
             if let Some(bridge) = scope.bridge_entry(key.name()) {
-                if let Some(entry) = scope.lookup_bridged(&bridge, key)? {
+                if let Some(entry) = scope.lookup_bridged(&bridge, &key)? {
                     return Ok(entry);
                 }
             }
@@ -1028,7 +1055,7 @@ impl Scope {
     fn lookup_bridged<T>(
         &self,
         bridge: &BridgeEntry,
-        key: ServiceKey<T>,
+        key: &ServiceKey<T>,
     ) -> Result<Option<Arc<ServiceEntry>>, KernelError>
     where
         T: ?Sized + Send + Sync + 'static,
@@ -1062,7 +1089,7 @@ impl Scope {
     fn lookup_bridged_declaration(
         &self,
         bridge: &BridgeEntry,
-        name: &'static str,
+        name: &str,
         type_id: TypeId,
         type_name: &'static str,
     ) -> Result<Option<Arc<ServiceEntry>>, KernelError> {
@@ -1092,11 +1119,7 @@ impl Scope {
         Ok(Some(entry))
     }
 
-    fn find_outside_registration(
-        &self,
-        name: &'static str,
-        visible_scopes: &[ScopeId],
-    ) -> Option<ScopeId> {
+    fn find_outside_registration(&self, name: &str, visible_scopes: &[ScopeId]) -> Option<ScopeId> {
         self.state
             .index
             .live_scopes()
@@ -1166,7 +1189,7 @@ struct BridgeEntry {
     source: Weak<ScopeState>,
     owner: Weak<ScopeState>,
     owner_id: ScopeId,
-    name: &'static str,
+    name: KernelName,
     type_id: TypeId,
     type_name: &'static str,
 }
@@ -1225,7 +1248,7 @@ impl ScopeIndex {
         self.revision.load(Ordering::Acquire)
     }
 
-    pub(crate) fn watch(self: &Arc<Self>, names: BTreeSet<&'static str>) -> ScopeWatch {
+    pub(crate) fn watch(self: &Arc<Self>, names: BTreeSet<KernelName>) -> ScopeWatch {
         let id = self.next_watcher.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(WatchShared::new());
         let mut watchers = mutex_lock(&self.watchers);
@@ -1275,7 +1298,7 @@ impl ScopeIndex {
             let watchers = mutex_lock(&self.watchers);
             watchers
                 .values()
-                .filter(|entry| match change.declaration {
+                .filter(|entry| match change.declaration.as_ref() {
                     Some(declaration) => entry.names.contains(declaration.name()),
                     None => true,
                 })
@@ -1334,11 +1357,11 @@ fn live_bridge_entry(bridge: &BridgeEntry) -> Option<Arc<ServiceEntry>> {
         return None;
     }
 
-    let entry = read_lock(&owner.services).get(bridge.name).cloned()?;
+    let entry = read_lock(&owner.services).get(&bridge.name).cloned()?;
     Some(entry)
 }
 
-fn clear_map<T>(lock: &RwLock<BTreeMap<&'static str, T>>) {
+fn clear_map<T>(lock: &RwLock<BTreeMap<KernelName, T>>) {
     write_lock(lock).clear();
 }
 

@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::KernelError;
-use crate::id::{Generation, OperationId, PluginId};
+use crate::id::{Generation, KernelName, OperationId, PluginId, ScopeId};
 use crate::lifecycle::PluginState;
 use crate::plugin::{PluginDescriptor, ServiceDeclaration};
 
@@ -29,26 +29,40 @@ use crate::plugin::{PluginDescriptor, ServiceDeclaration};
 /// A cycle reported by the kernel starts and ends with the candidate plugin, so
 /// reading [`DependencyCycle`](crate::KernelError::DependencyCycle) top to
 /// bottom describes the loop without needing the graph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DependencyStep {
     plugin: PluginId,
-    service: &'static str,
+    scope_id: ScopeId,
+    service: KernelName,
 }
 
 impl DependencyStep {
     /// Creates one step of a dependency path.
-    pub const fn new(plugin: PluginId, service: &'static str) -> Self {
-        Self { plugin, service }
+    ///
+    /// `scope_id` is the provider scope the requiring plugin record belongs
+    /// to, so a path remains unambiguous when the same plugin name is mounted
+    /// in more than one isolated scope.
+    pub fn new(plugin: PluginId, scope_id: ScopeId, service: impl Into<KernelName>) -> Self {
+        Self {
+            plugin,
+            scope_id,
+            service: service.into(),
+        }
     }
 
     /// Returns the plugin that requires [`DependencyStep::service`].
-    pub const fn plugin(self) -> PluginId {
-        self.plugin
+    pub fn plugin(&self) -> PluginId {
+        self.plugin.clone()
+    }
+
+    /// Returns the provider scope of the requiring plugin record.
+    pub const fn scope_id(&self) -> ScopeId {
+        self.scope_id
     }
 
     /// Returns the stable service name that the plugin requires.
-    pub const fn service(self) -> &'static str {
-        self.service
+    pub fn service(&self) -> &str {
+        self.service.as_str()
     }
 }
 
@@ -83,7 +97,7 @@ impl PendingReason {
 }
 
 /// One required declaration that is not currently available.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDependency {
     service: ServiceDeclaration,
     reason: PendingReason,
@@ -96,8 +110,8 @@ impl PendingDependency {
     }
 
     /// Returns the declaration that is not available.
-    pub const fn service(&self) -> ServiceDeclaration {
-        self.service
+    pub fn service(&self) -> ServiceDeclaration {
+        self.service.clone()
     }
 
     /// Returns why the declaration is not available.
@@ -136,6 +150,7 @@ impl OperationKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingOperation {
     plugin: PluginId,
+    scope_id: ScopeId,
     operation: OperationId,
     kind: OperationKind,
     generation: Generation,
@@ -146,8 +161,13 @@ pub struct PendingOperation {
 
 impl PendingOperation {
     /// Creates a pending-operation view.
-    pub const fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the snapshot mirrors the operation record plus its target scope"
+    )]
+    pub fn new(
         plugin: PluginId,
+        scope_id: ScopeId,
         operation: OperationId,
         kind: OperationKind,
         generation: Generation,
@@ -157,6 +177,7 @@ impl PendingOperation {
     ) -> Self {
         Self {
             plugin,
+            scope_id,
             operation,
             kind,
             generation,
@@ -167,8 +188,16 @@ impl PendingOperation {
     }
 
     /// Returns the plugin the operation belongs to.
-    pub const fn plugin(&self) -> PluginId {
-        self.plugin
+    pub fn plugin(&self) -> PluginId {
+        self.plugin.clone()
+    }
+
+    /// Returns the provider scope the operation targets.
+    ///
+    /// The same plugin name may be mounted in several isolated scopes, so a
+    /// plugin identity alone does not identify a pending operation.
+    pub const fn scope_id(&self) -> ScopeId {
+        self.scope_id
     }
 
     /// Returns the operation identity.
@@ -215,18 +244,20 @@ impl PendingOperation {
 /// [`KernelErrorCode::DependencyCycle`](crate::KernelErrorCode::DependencyCycle)
 /// with the full plugin/service path.
 pub(crate) fn validate_strong_graph(
+    candidate_scope: ScopeId,
     candidate: &PluginDescriptor,
-    known: &BTreeMap<PluginId, PluginDescriptor>,
+    known: &BTreeMap<(ScopeId, PluginId), PluginDescriptor>,
 ) -> Result<(), KernelError> {
+    let candidate_key = (candidate_scope, candidate.id());
     let mut graph = known.clone();
-    let _previous = graph.insert(candidate.id(), candidate.clone());
+    let _previous = graph.insert(candidate_key.clone(), candidate.clone());
 
-    let mut providers: BTreeMap<ServiceDeclaration, Vec<PluginId>> = BTreeMap::new();
-    for descriptor in graph.values() {
+    let mut providers: BTreeMap<ServiceDeclaration, Vec<(ScopeId, PluginId)>> = BTreeMap::new();
+    for (key, descriptor) in &graph {
         for provided in descriptor.provides() {
-            let entry = providers.entry(*provided).or_default();
-            if !entry.contains(&descriptor.id()) {
-                entry.push(descriptor.id());
+            let entry = providers.entry(provided.clone()).or_default();
+            if !entry.contains(key) {
+                entry.push(key.clone());
             }
         }
     }
@@ -243,14 +274,15 @@ pub(crate) fn validate_strong_graph(
     let mut path = Vec::new();
     let mut visited = BTreeSet::new();
     if let Some(mut cycle) = find_cycle(
-        candidate.id(),
+        candidate_key.clone(),
+        candidate_scope,
         candidate,
         &graph,
         &providers,
         &mut path,
         &mut visited,
     ) {
-        if let Some(first) = cycle.first().copied() {
+        if let Some(first) = cycle.first().cloned() {
             cycle.push(first);
         }
         return Err(KernelError::dependency_cycle(candidate.id(), cycle));
@@ -260,16 +292,18 @@ pub(crate) fn validate_strong_graph(
 }
 
 fn find_cycle(
-    start: PluginId,
+    start: (ScopeId, PluginId),
+    current_scope: ScopeId,
     current: &PluginDescriptor,
-    graph: &BTreeMap<PluginId, PluginDescriptor>,
-    providers: &BTreeMap<ServiceDeclaration, Vec<PluginId>>,
+    graph: &BTreeMap<(ScopeId, PluginId), PluginDescriptor>,
+    providers: &BTreeMap<ServiceDeclaration, Vec<(ScopeId, PluginId)>>,
     path: &mut Vec<DependencyStep>,
-    visited: &mut BTreeSet<PluginId>,
+    visited: &mut BTreeSet<(ScopeId, PluginId)>,
 ) -> Option<Vec<DependencyStep>> {
+    let current_key = (current_scope, current.id());
     let required = unique_requires(current);
     for declaration in required {
-        let step = DependencyStep::new(current.id(), declaration.name());
+        let step = DependencyStep::new(current.id(), current_scope, declaration.name());
         let candidates = match providers.get(&declaration) {
             Some(candidates) => candidates,
             None => continue,
@@ -281,15 +315,23 @@ fn find_cycle(
                 path.pop();
                 return Some(cycle);
             }
-            if *provider == current.id() || visited.contains(provider) {
+            if *provider == current_key || visited.contains(provider) {
                 continue;
             }
             let next = match graph.get(provider) {
                 Some(next) => next,
                 None => continue,
             };
-            visited.insert(*provider);
-            if let Some(cycle) = find_cycle(start, next, graph, providers, path, visited) {
+            visited.insert(provider.clone());
+            if let Some(cycle) = find_cycle(
+                start.clone(),
+                provider.0,
+                next,
+                graph,
+                providers,
+                path,
+                visited,
+            ) {
                 path.pop();
                 return Some(cycle);
             }
@@ -301,6 +343,6 @@ fn find_cycle(
 
 fn unique_requires(descriptor: &PluginDescriptor) -> Vec<ServiceDeclaration> {
     let mut unique = BTreeSet::new();
-    unique.extend(descriptor.requires().iter().copied());
+    unique.extend(descriptor.requires().iter().cloned());
     unique.into_iter().collect()
 }

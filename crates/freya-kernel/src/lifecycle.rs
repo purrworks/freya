@@ -147,8 +147,8 @@ impl ActivationToken {
         }
     }
 
-    pub(crate) const fn plugin(&self) -> PluginId {
-        self.plugin
+    pub(crate) fn plugin(&self) -> PluginId {
+        self.plugin.clone()
     }
 
     pub(crate) const fn owner(&self) -> OwnerId {
@@ -189,14 +189,14 @@ pub(crate) async fn activate(
 ) -> Result<Activation, KernelError> {
     let plugin_id = descriptor.id();
     let owner = OwnerId::allocate();
-    let effects = EffectGroup::new(plugin_id, owner, generation);
+    let effects = EffectGroup::new(plugin_id.clone(), owner, generation);
     let staged = Arc::new(StagedRegistrations::new());
     let declared = descriptor.injections().collect();
     let provides = descriptor.provides().to_vec();
     let scope = provider.create_child(ScopeVisibility::Inherit)?;
-    let token = Arc::new(ActivationToken::new(plugin_id, owner, generation));
+    let token = Arc::new(ActivationToken::new(plugin_id.clone(), owner, generation));
     let context = PluginContext::new(
-        plugin_id,
+        plugin_id.clone(),
         owner,
         generation,
         scope.clone(),
@@ -227,7 +227,7 @@ pub(crate) async fn activate(
         }
         Ok(()) => {
             let source = KernelError::invalid_state_transition(
-                plugin_id,
+                plugin_id.clone(),
                 plugin_state_for(effects.state()),
                 PluginState::Active,
             );

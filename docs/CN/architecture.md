@@ -96,7 +96,12 @@ Conversation Session 和 Persona 属于 Chat App，不是平台顶层组合模�
 
 已实现的 Kernel 切片覆盖服务、依赖、生命周期、激活、Effect、事件与 Generation/Lease 职责。
 
-每次激活拥有共享 Provider Scope 下的私有子 Scope：`PluginContext` 把私有注册留在该子 Scope，
+插件、服务、事件与版本身份使用共享的 `KernelName`：内建插件可保留静态字面量与 `const`
+服务/事件 Key，动态安装的 Package 可从 `String` 或 `Arc<str>` 创建同一身份。文本相同的静态
+与拥有型名称语义相等；注册表、依赖图、事件索引与诊断都使用这一表示，动态 Package 无需
+leak 或 intern 名称来获得 `'static`。
+
+每次激活在目标 Provider Scope 下拥有私有子 Scope：`PluginContext` 把私有注册留在该子 Scope，
 只发布 Descriptor `provides` 中声明的服务；未声明的发布会以 `PROVIDE_NOT_DECLARED` 使挂载失败
 并整体回滚。`Plugin::load` 接收这一受限上下文，暂存的服务与事件订阅和 `ACTIVE` 转换在同一个
 Commit 内发布，因此发布失败既不会留下可见服务，也不会留下仍在接收事件的订阅或 Active 记录。
@@ -111,6 +116,14 @@ Provider、自依赖与强依赖环会立即以 `SERVICE_TYPE_MISMATCH`、`SERVI
 发布前保持旧 Generation 服务，每个插件同时只能有一个 Operation。Descriptor 策略决定依赖者在必需
 Provider 被替换或消失时的行为：保留、按最新 Generation 重启一次、转为 Pending 或停用；Optional
 注入不参与上述任何动作。
+
+插件记录按 `(Provider Scope, PluginId)` 定位，因此同一 Package 可分别部署到 Sibling App Scope。
+`mount_in`、`reload_in`、`unload_in` 与 `cancel_pending_in` 指定 Kernel Scope 树中的一个存活
+Scope；根 Scope 的 `mount`、`reload`、`unload` 与 `cancel_pending` 仍是便捷入口。依赖校验、
+Pending 原因与 Provider 策略只使用目标 Scope 可见的服务与该 Scope 拥有的声明；外部或已关闭
+Scope 返回 `SCOPE_NOT_FOUND`；Scope 关闭会取消其 Pending Operation，并撤销其 Activation、
+服务与订阅，不影响 Root 或 Sibling。`PendingOperation`、`PluginHandle`、依赖步骤与 Shutdown
+报告都会报告目标 Scope。
 
 实时事件由名称、Payload 类型与分发模式共同确定。Notify、Transform 与 Intercept 链按订阅顺序串行
 执行，慢 Handler 形成背压而不是隐藏任务。订阅默认隔离到精确 Scope，需显式选择 Subtree；关闭

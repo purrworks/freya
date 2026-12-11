@@ -8,7 +8,7 @@
 //! [`PluginContext`](crate::PluginContext).
 //!
 //! Service publication is declaration-checked. A context registration that is
-//! staged for the shared provider scope must match a `provides` declaration by
+//! staged for the target provider scope must match a `provides` declaration by
 //! service name and Rust type, or the activation fails with
 //! [`KernelErrorCode::ProvideNotDeclared`](crate::KernelErrorCode::ProvideNotDeclared).
 //! Private registrations use the activation's private child scope and do not
@@ -33,10 +33,11 @@ use std::any::TypeId;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::context::PluginContext;
 use crate::error::KernelError;
-use crate::id::PluginId;
+use crate::id::{KernelName, PluginId};
 use crate::service::ServiceKey;
 
 /// A boxed plugin lifecycle future.
@@ -49,25 +50,60 @@ pub type PluginFuture<'a> = Pin<Box<dyn Future<Output = Result<(), KernelError>>
 /// The version string of one plugin implementation.
 ///
 /// The kernel only compares plugin versions for diagnostics; config migration
-/// and compatibility policy belong to the host that ships the plugin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PluginVersion(&'static str);
+/// and compatibility policy belong to the host that ships the plugin. A
+/// dynamically loaded package creates its version from runtime text with
+/// [`PluginVersion::from_name`] instead of requiring a `'static` literal.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PluginVersion(KernelName);
 
 impl PluginVersion {
-    /// Creates a version from its stable textual form.
+    /// Creates a version from a `'static` textual form without allocating.
     pub const fn new(version: &'static str) -> Self {
-        Self(version)
+        Self(KernelName::new(version))
     }
 
-    /// Returns the stable textual form.
-    pub const fn as_str(self) -> &'static str {
-        self.0
+    /// Creates a version from any name representation.
+    pub fn from_name(version: impl Into<KernelName>) -> Self {
+        Self(version.into())
+    }
+
+    /// Creates a version from dynamically produced text.
+    pub fn from_string(version: String) -> Self {
+        Self(KernelName::from_string(version))
+    }
+
+    /// Creates a version from shared dynamic text.
+    pub fn from_arc(version: Arc<str>) -> Self {
+        Self(KernelName::from_arc(version))
+    }
+
+    /// Returns the textual form.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<&str> for PluginVersion {
+    fn from(version: &str) -> Self {
+        Self::from_name(version)
+    }
+}
+
+impl From<String> for PluginVersion {
+    fn from(version: String) -> Self {
+        Self::from_string(version)
+    }
+}
+
+impl From<Arc<str>> for PluginVersion {
+    fn from(version: Arc<str>) -> Self {
+        Self::from_arc(version)
     }
 }
 
 impl fmt::Display for PluginVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0)
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -147,10 +183,12 @@ impl fmt::Display for ProviderUnavailablePolicy {
 /// descriptor can list services with different Rust types. A
 /// [`PluginContext`](crate::PluginContext) still resolves with a typed
 /// [`ServiceKey`](crate::ServiceKey); this declaration is the kernel-side
-/// description used for dependency checks and diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// description used for dependency checks and diagnostics. Its name uses the
+/// same [`KernelName`] representation as the registry, so a runtime-created
+/// service and a built-in static service compare by text.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ServiceDeclaration {
-    name: &'static str,
+    name: KernelName,
     type_id: TypeId,
     type_name: &'static str,
 }
@@ -158,14 +196,15 @@ pub struct ServiceDeclaration {
 impl ServiceDeclaration {
     /// Creates a declaration from a typed service key.
     pub fn of<T: ?Sized + Send + Sync + 'static>(key: ServiceKey<T>) -> Self {
+        let type_name = key.type_name();
         Self {
-            name: key.name(),
+            name: key.into_name(),
             type_id: TypeId::of::<T>(),
-            type_name: key.type_name(),
+            type_name,
         }
     }
 
-    pub(crate) const fn new(name: &'static str, type_id: TypeId, type_name: &'static str) -> Self {
+    pub(crate) const fn new(name: KernelName, type_id: TypeId, type_name: &'static str) -> Self {
         Self {
             name,
             type_id,
@@ -174,17 +213,21 @@ impl ServiceDeclaration {
     }
 
     /// Returns the stable service name.
-    pub const fn name(self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub(crate) fn name_value(&self) -> &KernelName {
+        &self.name
     }
 
     /// Returns the Rust type identity of the declared value.
-    pub const fn type_id(self) -> TypeId {
+    pub const fn type_id(&self) -> TypeId {
         self.type_id
     }
 
     /// Returns the Rust type name used in diagnostics.
-    pub const fn type_name(self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         self.type_name
     }
 }
@@ -266,13 +309,13 @@ impl PluginDescriptor {
     }
 
     /// Returns the stable plugin identity.
-    pub const fn id(&self) -> PluginId {
-        self.id
+    pub fn id(&self) -> PluginId {
+        self.id.clone()
     }
 
     /// Returns the plugin version.
-    pub const fn version(&self) -> PluginVersion {
-        self.version
+    pub fn version(&self) -> PluginVersion {
+        self.version.clone()
     }
 
     /// Returns the declared provided services.
@@ -308,7 +351,7 @@ impl PluginDescriptor {
         self.requires
             .iter()
             .chain(self.optional_requires.iter())
-            .copied()
+            .cloned()
     }
 }
 
@@ -321,10 +364,10 @@ impl PluginDescriptor {
 /// # Loading
 ///
 /// [`Plugin::load`] receives a [`PluginContext`] bound to the activation's
-/// plugin identity, owner, private scope, shared provider scope, generation
+/// plugin identity, owner, private scope, target provider scope, generation
 /// and effect group. Every service registration made through that context is
 /// recorded as a reversible effect and staged, not published. Declared
-/// providers go to the shared provider scope; private registrations stay in
+/// providers go to the target provider scope; private registrations stay in
 /// the activation's child scope. The kernel publishes both staged sets
 /// atomically only after this future resolves with `Ok(())`. If it resolves
 /// with an error, or any later activation step fails, the kernel revokes and

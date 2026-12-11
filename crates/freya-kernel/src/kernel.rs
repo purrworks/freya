@@ -1,8 +1,8 @@
 //! The kernel supervisor: dependency scheduling, transactional activation and
 //! the live-event registry.
 //!
-//! The supervisor owns the shared provider scope, the event registry and one
-//! record per plugin. It serializes state-changing commits with a short mutex,
+//! The supervisor owns the root provider scope, the event registry and one
+//! record per `(provider scope, plugin id)` pair. It serializes state-changing commits with a short mutex,
 //! but never holds that mutex across [`Plugin::load`](crate::Plugin::load), the
 //! stop hook, event handlers or effect drain. Load futures run outside the
 //! commit lock and publish their staged registrations through one atomic
@@ -10,14 +10,14 @@
 //!
 //! # Scope layout
 //!
-//! Every activation owns a private child scope of the kernel's shared provider
-//! scope. Services registered through
+//! Every activation owns a private child scope of its target provider scope.
+//! Services registered through
 //! [`PluginContext::register_private`](crate::PluginContext::register_private)
 //! stay in that child scope, so two plugins may use the same private name
 //! without conflict and sibling isolation keeps them apart. Services declared
 //! in [`PluginDescriptor::provides`](crate::PluginDescriptor::provides) and
 //! registered through [`PluginContext::register`](crate::PluginContext::register)
-//! are published to the shared provider scope. Event subscriptions made during
+//! are published to that target provider scope. Event subscriptions made during
 //! load are staged and published by the same commit.
 //!
 //! # Dependency scheduling
@@ -69,6 +69,7 @@
 //! [`Cancellation`](crate::Cancellation) it passed in; the kernel reports the
 //! result rather than inventing a clock.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +86,7 @@ use crate::event::{
     EventReport, EventSubscription, InterceptHandlerFuture, NotifyHandlerFuture, SubscriptionScope,
     TransformHandlerFuture,
 };
-use crate::id::{Generation, OperationId, OwnerId, PluginId, ScopeId};
+use crate::id::{Generation, KernelName, OperationId, OwnerId, PluginId, ScopeId};
 use crate::lifecycle::{self, Activation, ActivationToken, PluginState};
 use crate::plugin::{
     Plugin, PluginDescriptor, PluginFactory, PluginVersion, ProviderReplacePolicy,
@@ -131,16 +132,18 @@ impl Kernel {
             events: Arc::new(EventRegistry::new()),
             commit: Mutex::new(()),
             plugins: Mutex::new(BTreeMap::new()),
-            resolved_declarations: Mutex::new(BTreeSet::new()),
+            resolved_declarations: Mutex::new(BTreeMap::new()),
+            hooked_scopes: Mutex::new(BTreeSet::new()),
             pending_drains: Mutex::new(Vec::new()),
             diagnostics: Arc::new(KernelDiagnosticsInner::new()),
             shutdown_complete: AtomicBool::new(false),
         });
 
         let weak = Arc::downgrade(&inner);
-        scope.add_close_hook(move |_closed| {
+        let root = scope.id();
+        scope.add_close_hook(move |closed| {
             if let Some(inner) = weak.upgrade() {
-                inner.cancel_all_operations();
+                inner.cleanup_scope(closed, closed == root);
             }
         });
 
@@ -175,8 +178,11 @@ impl Kernel {
     /// leases to drain.
     ///
     /// A group enters this list when a cancellable reload, unload or
-    /// dependency cascade is cancelled during drain. [`Kernel::drain_pending`]
-    /// removes entries once their cleanups complete.
+    /// dependency cascade is cancelled during drain, or when closing a
+    /// provider scope synchronously revokes an activation. A scope close
+    /// cannot await, so its revoked groups wait here for
+    /// [`Kernel::drain_pending`], which removes entries once their cleanups
+    /// complete.
     pub fn pending_drain_count(&self) -> usize {
         lock(&self.inner.pending_drains).len()
     }
@@ -190,24 +196,57 @@ impl Kernel {
     pub fn pending_operations(&self) -> Vec<PendingOperation> {
         let plugins = lock(&self.inner.plugins);
         let revision = self.inner.scope.index().revision();
-        plugins
-            .values()
-            .filter_map(|record| {
-                let operation = record.operation.as_ref()?;
-                let missing = self
-                    .missing_required(&plugins, &operation.descriptor, operation.excluded_owner)
-                    .unwrap_or_else(|_| operation.missing.clone());
-                Some(PendingOperation::new(
-                    record.descriptor.id(),
-                    operation.id,
-                    operation.kind,
-                    operation.generation,
-                    operation.state,
-                    missing,
-                    revision,
-                ))
-            })
-            .collect()
+        let mut pending = Vec::new();
+        for (key, record) in plugins.iter() {
+            let operation = match record.operation.as_ref() {
+                Some(operation) => operation,
+                None => continue,
+            };
+            let missing = self
+                .inner
+                .scope
+                .find_scope(key.0)
+                .ok()
+                .and_then(|scope| {
+                    self.missing_required(
+                        &plugins,
+                        &scope,
+                        &operation.descriptor,
+                        operation.excluded_owner,
+                        true,
+                    )
+                    .ok()
+                })
+                .unwrap_or_else(|| operation.missing.clone());
+            pending.push(PendingOperation::new(
+                key.1.clone(),
+                key.0,
+                operation.id,
+                operation.kind,
+                operation.generation,
+                operation.state,
+                missing,
+                revision,
+            ));
+        }
+        pending
+    }
+
+    /// Returns pending operations whose target provider scope is `target`.
+    ///
+    /// An empty vector is returned for a live scope with no pending work. A
+    /// scope from another kernel tree or a closed scope returns
+    /// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound).
+    pub fn pending_operations_in(
+        &self,
+        target: ScopeId,
+    ) -> Result<Vec<PendingOperation>, KernelError> {
+        let scope = self.inner.scope.find_scope(target)?;
+        Ok(self
+            .pending_operations()
+            .into_iter()
+            .filter(|operation| operation.scope_id() == scope.id())
+            .collect())
     }
 
     /// Resolves a published service snapshot.
@@ -226,18 +265,50 @@ impl Kernel {
         self.inner.scope.resolve_leased(key)
     }
 
-    /// Returns the current lifecycle state for `plugin`.
-    pub fn plugin_state(&self, plugin: PluginId) -> Option<PluginState> {
+    /// Returns the current lifecycle state for `plugin` in the root scope.
+    pub fn plugin_state<P>(&self, plugin: P) -> Option<PluginState>
+    where
+        P: Borrow<PluginId>,
+    {
+        self.plugin_state_in(self.inner.scope.id(), plugin)
+    }
+
+    /// Returns the current lifecycle state for `plugin` in `target`.
+    ///
+    /// The same plugin name may be mounted independently in several isolated
+    /// provider scopes; this lookup selects exactly one target. A foreign or
+    /// closed target scope returns `None`, like a missing record.
+    pub fn plugin_state_in<P>(&self, target: ScopeId, plugin: P) -> Option<PluginState>
+    where
+        P: Borrow<PluginId>,
+    {
+        let _scope = self.inner.scope.find_scope(target).ok()?;
         lock(&self.inner.plugins)
-            .get(&plugin)
+            .get(&(target, plugin.borrow().clone()))
             .map(PluginRecord::record_state)
     }
 
-    /// Returns a value snapshot of the current plugin activation.
-    pub fn plugin_handle(&self, plugin: PluginId) -> Option<PluginHandle> {
+    /// Returns a value snapshot of the current plugin activation in the root
+    /// scope.
+    pub fn plugin_handle<P>(&self, plugin: P) -> Option<PluginHandle>
+    where
+        P: Borrow<PluginId>,
+    {
+        self.plugin_handle_in(self.inner.scope.id(), plugin)
+    }
+
+    /// Returns a value snapshot of the current plugin activation in `target`.
+    ///
+    /// A foreign or closed target scope returns `None`. The snapshot reports
+    /// the target provider scope through [`PluginHandle::scope_id`].
+    pub fn plugin_handle_in<P>(&self, target: ScopeId, plugin: P) -> Option<PluginHandle>
+    where
+        P: Borrow<PluginId>,
+    {
+        let _scope = self.inner.scope.find_scope(target).ok()?;
         lock(&self.inner.plugins)
-            .get(&plugin)
-            .map(PluginRecord::handle)
+            .get(&(target, plugin.borrow().clone()))
+            .map(|record| record.handle(target))
     }
 
     /// Returns a snapshot of the event registry counters.
@@ -346,37 +417,60 @@ impl Kernel {
         self.inner.scope.find_scope(target.anchor())
     }
 
-    /// Mounts one plugin asynchronously.
+    /// Mounts one plugin into the kernel root provider scope.
     ///
-    /// The descriptor is validated and the operation record committed before
-    /// any plugin instance exists. A missing required service leaves the
-    /// operation pending: the returned future reports [`std::task::Poll::Pending`]
-    /// until the service appears, the operation is cancelled or the scope
-    /// closes. A declaration that can never be satisfied, such as a
-    /// self-dependency, a strong cycle, a type clash or a provider outside the
-    /// plugin's scope, fails immediately with the corresponding stable code.
+    /// This is the convenience entry for a kernel-wide plugin. Use
+    /// [`Kernel::mount_in`] to deploy the same plugin identity into a
+    /// child app or instance scope.
+    pub async fn mount(
+        &self,
+        factory: Arc<dyn PluginFactory>,
+    ) -> Result<PluginHandle, KernelError> {
+        self.mount_in(self.inner.scope.id(), factory).await
+    }
+
+    /// Mounts one plugin into the provider scope `target`.
+    ///
+    /// The target must be a live scope in this kernel's scope tree. A closed
+    /// scope, or a scope belonging to another kernel, fails with
+    /// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound)
+    /// before any plugin instance is created. Each activation still creates
+    /// its own private child scope under `target`.
+    ///
+    /// The descriptor is validated against the plugins visible from `target`
+    /// and the operation record is committed under `(target, plugin id)`
+    /// before any plugin instance exists. The same plugin identity may
+    /// therefore be mounted independently in isolated scopes. A missing
+    /// required service leaves the operation pending; a declaration that can
+    /// never be satisfied, such as a self-dependency, a strong cycle, a type
+    /// clash or a provider outside the target's visibility, fails immediately
+    /// with the corresponding stable code.
     ///
     /// Each load attempt calls [`PluginFactory::create`], so a retry after a
     /// dependency vanished during load never reuses the loaded instance. A load
     /// failure rolls the staged registrations back and leaves the record
     /// `FAILED`; it is not retried automatically.
     ///
-    /// A duplicate [`PluginId`] fails with
+    /// A duplicate [`PluginId`] in the same target fails with
     /// [`KernelErrorCode::DuplicatePlugin`](crate::KernelErrorCode::DuplicatePlugin).
     /// A cancelled pending mount fails with
     /// [`KernelErrorCode::OperationCancelled`](crate::KernelErrorCode::OperationCancelled)
     /// and removes the record.
-    pub async fn mount(
+    pub async fn mount_in(
         &self,
+        target: ScopeId,
         factory: Arc<dyn PluginFactory>,
     ) -> Result<PluginHandle, KernelError> {
+        let provider = self.provider_scope(target)?;
+        self.ensure_scope_hook(&provider)?;
         let plugin_id = factory.descriptor().id();
-        let operation = self.begin_operation(factory, OperationKind::Mount)?;
+        let key = (provider.id(), plugin_id.clone());
+        let operation = self.begin_operation(&provider, factory, OperationKind::Mount)?;
         let _result = self
-            .drive_operation(plugin_id, operation, DriveMode::Wait)
+            .drive_operation(key, operation, DriveMode::Wait)
             .await?;
         let _settled = self.settle_pending().await;
-        match self.plugin_handle(plugin_id) {
+        match self.plugin_handle_in(target, &plugin_id) {
             Some(handle) => Ok(handle),
             None => Err(KernelError::internal_state(
                 "a completed mount left no plugin record",
@@ -384,20 +478,34 @@ impl Kernel {
         }
     }
 
-    /// Cancels the pending operation of `plugin` without touching a published
-    /// activation.
+    /// Cancels the pending operation of `plugin` in the root scope without
+    /// touching a published activation.
+    pub fn cancel_pending<P>(&self, plugin: P) -> bool
+    where
+        P: Borrow<PluginId>,
+    {
+        self.cancel_pending_in(self.inner.scope.id(), plugin)
+    }
+
+    /// Cancels the pending operation of `plugin` in `target`.
     ///
-    /// A waiting [`Kernel::mount`] or [`Kernel::reload`] future is woken and
-    /// returns
+    /// A waiting [`Kernel::mount_in`] or [`Kernel::reload_in`] future is woken
+    /// and returns
     /// [`KernelErrorCode::OperationCancelled`](crate::KernelErrorCode::OperationCancelled).
     /// Cancelling a pending mount removes its record because the plugin never
     /// became active; cancelling a pending reload or restart leaves the
-    /// current generation serving. Returns whether an operation was cancelled.
-    pub fn cancel_pending(&self, plugin: PluginId) -> bool {
+    /// current generation serving. Returns whether an operation was
+    /// cancelled. A foreign or closed target scope has no record and returns
+    /// `false`.
+    pub fn cancel_pending_in<P>(&self, target: ScopeId, plugin: P) -> bool
+    where
+        P: Borrow<PluginId>,
+    {
+        let key = (target, plugin.borrow().clone());
         let (watch, remove_record) = {
             let _commit = lock(&self.inner.commit);
             let mut plugins = lock(&self.inner.plugins);
-            match plugins.get_mut(&plugin) {
+            match plugins.get_mut(&key) {
                 Some(record) => {
                     let operation = match record.operation.take() {
                         Some(operation) => operation,
@@ -411,7 +519,7 @@ impl Kernel {
         if remove_record {
             let _commit = lock(&self.inner.commit);
             let mut plugins = lock(&self.inner.plugins);
-            let _removed = plugins.remove(&plugin);
+            let _removed = plugins.remove(&key);
         }
         // Wakers run outside every kernel lock: a waker may schedule an
         // executor that re-enters the kernel.
@@ -421,36 +529,74 @@ impl Kernel {
         true
     }
 
-    /// Unloads one plugin asynchronously.
+    /// Unloads one plugin from the root provider scope.
     ///
-    /// Unload cancels a pending operation, revokes the plugin's registrations
-    /// synchronously, closes its private scope, calls the optional stop hook,
-    /// drains every effect and then removes the record. A pending operation
-    /// without a current activation is cancelled and removed without running a
-    /// stop hook. A cleanup failure is reported in the returned
-    /// [`UnloadOutcome`]; it does not prevent the record from being removed.
-    ///
-    /// Unloading an absent or already disposed plugin is idempotent and
-    /// returns `Ok(None)`.
-    pub async fn unload(&self, plugin: PluginId) -> Result<Option<UnloadOutcome>, KernelError> {
+    /// A convenience wrapper over [`Kernel::unload_in`].
+    pub async fn unload<P>(&self, plugin: P) -> Result<Option<UnloadOutcome>, KernelError>
+    where
+        P: Borrow<PluginId>,
+    {
+        let plugin = plugin.borrow().clone();
         self.unload_with_cancellation(plugin, None).await
     }
 
-    /// Unloads one plugin with an optional cancellation signal.
+    /// Unloads one plugin from `target`.
     ///
-    /// This has the same effects as [`Kernel::unload`]. If `cancellation` is
-    /// signalled while the revoked effect group still waits for active
-    /// leases, the call stops waiting and returns
+    /// Unload cancels the target scope's pending operation, revokes the
+    /// plugin's registrations synchronously, closes its private scope, calls
+    /// the optional stop hook, drains every effect and then removes the
+    /// record. A pending operation without a current activation is cancelled
+    /// and removed without running a stop hook. A cleanup failure is reported
+    /// in the returned [`UnloadOutcome`]; it does not prevent the record from
+    /// being removed.
+    ///
+    /// Unloading an absent or already disposed plugin is idempotent and
+    /// returns `Ok(None)`. A foreign or closed target scope returns
+    /// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound).
+    pub async fn unload_in<P>(
+        &self,
+        target: ScopeId,
+        plugin: P,
+    ) -> Result<Option<UnloadOutcome>, KernelError>
+    where
+        P: Borrow<PluginId>,
+    {
+        let plugin = plugin.borrow().clone();
+        self.unload_in_with_cancellation(target, plugin, None).await
+    }
+
+    /// Unloads one plugin from the root provider scope with an optional
+    /// cancellation signal.
+    pub async fn unload_with_cancellation<P>(
+        &self,
+        plugin: P,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<Option<UnloadOutcome>, KernelError>
+    where
+        P: Borrow<PluginId>,
+    {
+        let plugin = plugin.borrow().clone();
+        self.unload_in_with_cancellation(self.inner.scope.id(), plugin, cancellation)
+            .await
+    }
+
+    /// Unloads one plugin from `target` with an optional cancellation signal.
+    ///
+    /// If `cancellation` is signalled while the revoked effect group still
+    /// waits for active leases, the call stops waiting and returns
     /// [`KernelErrorCode::DrainCancelled`](crate::KernelErrorCode::DrainCancelled)
     /// with the active lease count. The plugin is already revoked and its
     /// private scope is closed; the record stays `UNLOADING` until
     /// [`Kernel::drain_pending`] completes the remaining cleanup and removes
     /// it.
-    pub async fn unload_with_cancellation(
+    pub async fn unload_in_with_cancellation(
         &self,
+        target: ScopeId,
         plugin: PluginId,
         cancellation: Option<&Cancellation>,
     ) -> Result<Option<UnloadOutcome>, KernelError> {
+        let _target = self.provider_scope(target)?;
+        let key = (target, plugin.clone());
         enum UnloadPlan {
             Nothing,
             CancelledPending {
@@ -466,7 +612,7 @@ impl Kernel {
         let plan = {
             let _commit = lock(&self.inner.commit);
             let mut plugins = lock(&self.inner.plugins);
-            let record = match plugins.get_mut(&plugin) {
+            let record = match plugins.get_mut(&key) {
                 Some(record) => record,
                 None => return Ok(None),
             };
@@ -477,13 +623,13 @@ impl Kernel {
                 .and_then(|operation| operation.watch);
             if record.current.is_none() {
                 let generation = record.generation;
-                let _removed = plugins.remove(&plugin);
+                let _removed = plugins.remove(&key);
                 UnloadPlan::CancelledPending { generation, watch }
             } else if record.state == PluginState::Unloading {
                 UnloadPlan::Nothing
             } else {
                 let mut state = record.state;
-                state.transition_to(PluginState::Unloading, plugin)?;
+                state.transition_to(PluginState::Unloading, plugin.clone())?;
                 record.state = state;
                 match record.current.take() {
                     Some(activation) => UnloadPlan::Draining { activation, watch },
@@ -504,6 +650,7 @@ impl Kernel {
                 }
                 let _settled = self.settle_pending().await;
                 Ok(Some(UnloadOutcome {
+                    scope_id: target,
                     plugin,
                     generation,
                     report: None,
@@ -514,10 +661,11 @@ impl Kernel {
                     watch.cancel();
                 }
                 let outcome = match self
-                    .drain_activation(plugin, activation, cancellation, Vec::new())
+                    .drain_activation(key, activation, cancellation, Vec::new())
                     .await
                 {
                     Ok(report) => UnloadOutcome {
+                        scope_id: target,
                         plugin,
                         generation: report.generation(),
                         report: Some(report),
@@ -527,28 +675,16 @@ impl Kernel {
                         return Err(error);
                     }
                 };
-                self.finish_unload(plugin);
+                self.finish_unload((target, outcome.plugin.clone()));
                 let _settled = self.settle_pending().await;
                 Ok(Some(outcome))
             }
         }
     }
 
-    /// Reloads one plugin asynchronously from a fresh instance.
+    /// Reloads one plugin in the kernel root provider scope.
     ///
-    /// The new generation is prepared while the old generation remains active.
-    /// A missing required service leaves the reload pending and the old
-    /// generation keeps serving; cancelling the reload only removes the
-    /// operation. Publication atomically retires the old activation's
-    /// registrations and inserts the new staged set, so there is no window in
-    /// which both generations are visible.
-    ///
-    /// Existing handles and leases remain valid; they keep the old value and
-    /// old generation. A load or publication failure leaves the old generation
-    /// active and returns
-    /// [`KernelErrorCode::PluginLoadFailed`](crate::KernelErrorCode::PluginLoadFailed).
-    /// A second reload while one is pending fails with
-    /// [`KernelErrorCode::ReloadAlreadyPending`](crate::KernelErrorCode::ReloadAlreadyPending).
+    /// A convenience wrapper over [`Kernel::reload_in`].
     pub async fn reload(
         &self,
         factory: Arc<dyn PluginFactory>,
@@ -556,24 +692,63 @@ impl Kernel {
         self.reload_with_cancellation(factory, None).await
     }
 
-    /// Reloads one plugin with an optional cancellation signal.
+    /// Reloads one plugin from a fresh instance in `target`.
     ///
-    /// This has the same effects as [`Kernel::reload`]. If `cancellation` is
-    /// signalled while the replaced generation still waits for active leases,
-    /// the call stops waiting and returns
-    /// [`KernelErrorCode::DrainCancelled`](crate::KernelErrorCode::DrainCancelled)
-    /// with the active lease count. The new generation stays active; the old
-    /// revoked group is recorded in the kernel's pending drains and finished
-    /// by [`Kernel::drain_pending`].
+    /// The new generation is prepared while the old generation remains active.
+    /// A missing required service leaves the reload pending and the old
+    /// generation keeps serving; cancelling the reload only removes the
+    /// operation. Publication atomically retires the old activation's
+    /// registrations and inserts the new staged set, so there is no window in
+    /// which both generations are visible. Dependency checks use only the
+    /// services visible from `target` and the records owned by that scope.
+    ///
+    /// Existing handles and leases remain valid; they keep the old value and
+    /// old generation. A load or publication failure leaves the old generation
+    /// active and returns
+    /// [`KernelErrorCode::PluginLoadFailed`](crate::KernelErrorCode::PluginLoadFailed).
+    /// A second reload while one is pending fails with
+    /// [`KernelErrorCode::ReloadAlreadyPending`](crate::KernelErrorCode::ReloadAlreadyPending).
+    pub async fn reload_in(
+        &self,
+        target: ScopeId,
+        factory: Arc<dyn PluginFactory>,
+    ) -> Result<ReloadOutcome, KernelError> {
+        self.reload_in_with_cancellation(target, factory, None)
+            .await
+    }
+
+    /// Reloads one plugin in the root scope with an optional cancellation
+    /// signal.
     pub async fn reload_with_cancellation(
         &self,
         factory: Arc<dyn PluginFactory>,
         cancellation: Option<&Cancellation>,
     ) -> Result<ReloadOutcome, KernelError> {
+        self.reload_in_with_cancellation(self.inner.scope.id(), factory, cancellation)
+            .await
+    }
+
+    /// Reloads one plugin in `target` with an optional cancellation signal.
+    ///
+    /// If `cancellation` is signalled while the replaced generation still
+    /// waits for active leases, the call stops waiting and returns
+    /// [`KernelErrorCode::DrainCancelled`](crate::KernelErrorCode::DrainCancelled)
+    /// with the active lease count. The new generation stays active; the old
+    /// revoked group is recorded in the kernel's pending drains and finished
+    /// by [`Kernel::drain_pending`].
+    pub async fn reload_in_with_cancellation(
+        &self,
+        target: ScopeId,
+        factory: Arc<dyn PluginFactory>,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<ReloadOutcome, KernelError> {
+        let provider = self.provider_scope(target)?;
+        self.ensure_scope_hook(&provider)?;
         let plugin_id = factory.descriptor().id();
-        let operation = self.begin_operation(factory, OperationKind::Reload)?;
+        let key = (provider.id(), plugin_id);
+        let operation = self.begin_operation(&provider, factory, OperationKind::Reload)?;
         let result = self
-            .drive_operation(plugin_id, operation, DriveMode::Wait)
+            .drive_operation(key.clone(), operation, DriveMode::Wait)
             .await?;
         let (handle, previous_activation) = match result {
             OperationResult::Replaced { handle, previous } => (handle, previous),
@@ -585,7 +760,7 @@ impl Kernel {
         };
         let previous_generation = previous_activation.generation;
         let previous_drain = self
-            .drain_activation(plugin_id, previous_activation, cancellation, Vec::new())
+            .drain_activation(key, previous_activation, cancellation, Vec::new())
             .await?;
         let _settled = self.settle_pending().await;
         Ok(ReloadOutcome {
@@ -617,19 +792,19 @@ impl Kernel {
                 let plugins = lock(&self.inner.plugins);
                 plugins
                     .iter()
-                    .filter_map(|(plugin, record)| {
+                    .filter_map(|(key, record)| {
                         let operation = record.operation.as_ref()?;
                         let drivable = !operation.driving
                             && !operation.waiting
                             && operation.state == PluginState::Pending;
-                        drivable.then_some((*plugin, operation.id))
+                        drivable.then_some((key.clone(), operation.id))
                     })
                     .collect::<Vec<_>>()
             };
             let mut progressed = revoked;
-            for (plugin, operation) in candidates {
+            for (key, operation) in candidates {
                 match self
-                    .drive_operation(plugin, operation, DriveMode::Once)
+                    .drive_operation(key.clone(), operation, DriveMode::Once)
                     .await
                 {
                     Ok(OperationResult::Activated(handle)) => {
@@ -638,7 +813,7 @@ impl Kernel {
                     }
                     Ok(OperationResult::Replaced { handle, previous }) => {
                         let _drained = self
-                            .drain_activation(plugin, previous, None, Vec::new())
+                            .drain_activation(key.clone(), previous, None, Vec::new())
                             .await;
                         report.activated.push(handle);
                         progressed = true;
@@ -646,7 +821,7 @@ impl Kernel {
                     Ok(OperationResult::Pending) => {}
                     Err(error) if error.code() == crate::KernelErrorCode::OperationCancelled => {}
                     Err(error) => {
-                        report.failed.push((plugin, error));
+                        report.failed.push((key.0, key.1, error));
                         progressed = true;
                     }
                 }
@@ -659,15 +834,16 @@ impl Kernel {
         report
     }
 
-    /// Finishes every effect group that a cancelled reload, unload or
-    /// dependency cascade left revoked.
+    /// Finishes every effect group that a cancelled reload, unload,
+    /// dependency cascade or provider scope close left revoked.
     ///
     /// Each pending group is drained with no cancellation token, so the future
     /// completes once every outstanding lease is released and every cleanup
     /// has run. Reports are returned in entry order. A record that was left
     /// `UNLOADING` by a cancelled unload transitions to `DISPOSED` and is
     /// removed when its group finishes; a reload or cascade leaves the active
-    /// record untouched because it belongs to a different generation.
+    /// record untouched because it belongs to a different generation. A scope
+    /// close already removed its records, so draining only completes cleanup.
     ///
     /// A second call returns an empty vector when nothing is pending. The
     /// kernel does not add a timeout: a lease that is never released keeps the
@@ -684,7 +860,7 @@ impl Kernel {
             for failure in entry.failures {
                 report.push_failure(failure);
             }
-            self.finish_pending_unload(entry.plugin, entry.generation);
+            self.finish_pending_unload(entry.scope_id, entry.plugin, entry.generation);
             reports.push(report);
         }
         reports
@@ -717,11 +893,11 @@ impl Kernel {
 
         let pending_keys = pending_drains
             .iter()
-            .map(|entry| (entry.plugin, entry.generation))
+            .map(|entry| (entry.scope_id, entry.plugin.clone(), entry.generation))
             .collect::<BTreeSet<_>>();
 
         let mut activations = Vec::with_capacity(records.len());
-        for (plugin, mut record) in records {
+        for ((scope_id, plugin), mut record) in records {
             let generation = record.generation;
             let activation = record.current.take();
             let (owner, effects, plugin_instance) = match activation {
@@ -741,6 +917,7 @@ impl Kernel {
                 continue;
             }
             activations.push(ShutdownActivation {
+                scope_id,
                 plugin,
                 owner,
                 generation,
@@ -761,7 +938,11 @@ impl Kernel {
         let mut reports = Vec::with_capacity(activations.len() + pending_drains.len());
         for activation in activations {
             let covered_by_pending = activation.effects.is_none()
-                && pending_keys.contains(&(activation.plugin, activation.generation));
+                && pending_keys.contains(&(
+                    activation.scope_id,
+                    activation.plugin.clone(),
+                    activation.generation,
+                ));
             if covered_by_pending {
                 continue;
             }
@@ -775,13 +956,14 @@ impl Kernel {
                     Some(report)
                 }
                 None => stop_only_report(
-                    activation.plugin,
+                    activation.plugin.clone(),
                     activation.owner,
                     activation.generation,
                     activation.stop_failures,
                 ),
             };
             reports.push(PluginShutdownReport {
+                scope_id: activation.scope_id,
                 plugin: activation.plugin,
                 generation: activation.generation,
                 report,
@@ -794,6 +976,7 @@ impl Kernel {
                 report.push_failure(failure);
             }
             reports.push(PluginShutdownReport {
+                scope_id: entry.scope_id,
                 plugin: entry.plugin,
                 generation: entry.generation,
                 report: Some(report),
@@ -805,14 +988,52 @@ impl Kernel {
         reports
     }
 
-    /// Validates a descriptor and registers the operation record.
+    /// Resolves a target provider scope in this kernel's scope tree.
+    ///
+    /// A closed scope or a scope owned by another kernel tree is not present
+    /// in this root's index, so both are reported as
+    /// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound).
+    fn provider_scope(&self, target: ScopeId) -> Result<Scope, KernelError> {
+        self.inner.scope.find_scope(target)
+    }
+
+    /// Installs the close hook that cleans `provider`'s plugin records once.
+    ///
+    /// The root scope installs its hook in [`Kernel::new`]; every other
+    /// target installs one the first time a plugin is mounted there. The hook
+    /// owns only a `Weak` kernel reference so it cannot keep the kernel alive.
+    fn ensure_scope_hook(&self, provider: &Scope) -> Result<(), KernelError> {
+        if provider.is_closed() {
+            return Err(KernelError::scope_not_found(provider.id()));
+        }
+        if provider.id() == self.inner.scope.id() {
+            return Ok(());
+        }
+        let installed = lock(&self.inner.hooked_scopes).insert(provider.id());
+        if installed {
+            let weak = Arc::downgrade(&self.inner);
+            provider.add_close_hook(move |closed| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.cleanup_scope(closed, false);
+                }
+            });
+        }
+        if self.inner.scope.find_scope(provider.id()).is_err() {
+            return Err(KernelError::scope_not_found(provider.id()));
+        }
+        Ok(())
+    }
+
+    /// Validates a descriptor and registers the operation record in `provider`.
     fn begin_operation(
         &self,
+        provider: &Scope,
         factory: Arc<dyn PluginFactory>,
         kind: OperationKind,
     ) -> Result<OperationId, KernelError> {
         let descriptor = factory.descriptor().clone();
         let plugin_id = descriptor.id();
+        let key = (provider.id(), plugin_id.clone());
         let operation = OperationId::allocate();
         let generation = Generation::allocate();
 
@@ -822,12 +1043,15 @@ impl Kernel {
         if self.inner.shutdown_complete.load(Ordering::Acquire) {
             return Err(KernelError::scope_closed(self.inner.scope.id()));
         }
+        if provider.is_closed() {
+            return Err(KernelError::scope_not_found(provider.id()));
+        }
 
-        let known = known_descriptors(&plugins);
-        if let Err(error) = validate_strong_graph(&descriptor, &known) {
-            if kind == OperationKind::Mount && !plugins.contains_key(&plugin_id) {
+        let known = known_descriptors(&plugins, provider);
+        if let Err(error) = validate_strong_graph(provider.id(), &descriptor, &known) {
+            if kind == OperationKind::Mount && !plugins.contains_key(&key) {
                 plugins.insert(
-                    plugin_id,
+                    key,
                     PluginRecord {
                         factory,
                         descriptor,
@@ -841,7 +1065,7 @@ impl Kernel {
             return Err(error);
         }
 
-        match plugins.get_mut(&plugin_id) {
+        match plugins.get_mut(&key) {
             Some(record) => {
                 if kind == OperationKind::Mount {
                     return Err(KernelError::duplicate_plugin(plugin_id));
@@ -875,7 +1099,7 @@ impl Kernel {
                     ));
                 }
                 plugins.insert(
-                    plugin_id,
+                    key,
                     PluginRecord {
                         factory,
                         descriptor: descriptor.clone(),
@@ -896,63 +1120,78 @@ impl Kernel {
     /// [`DriveMode::Once`], back to pending without waiting.
     async fn drive_operation(
         &self,
-        plugin: PluginId,
+        key: PluginKey,
         operation: OperationId,
         mode: DriveMode,
     ) -> Result<OperationResult, KernelError> {
         loop {
-            let (descriptor, excluded, factory) = {
+            let (descriptor, excluded, strict_scope, factory) = {
                 let _commit = lock(&self.inner.commit);
                 let mut plugins = lock(&self.inner.plugins);
-                let record = match plugins.get_mut(&plugin) {
+                let record = match plugins.get_mut(&key) {
                     Some(record) => record,
-                    None => return Err(KernelError::operation_cancelled(plugin, operation)),
+                    None => return Err(KernelError::operation_cancelled(key.1.clone(), operation)),
                 };
                 let slot = match record.operation.as_mut() {
                     Some(slot) if slot.id == operation => slot,
-                    _ => return Err(KernelError::operation_cancelled(plugin, operation)),
+                    _ => return Err(KernelError::operation_cancelled(key.1.clone(), operation)),
                 };
                 if slot.cancelled {
-                    return Err(KernelError::operation_cancelled(plugin, operation));
+                    return Err(KernelError::operation_cancelled(key.1.clone(), operation));
                 }
                 if slot.driving || slot.waiting {
-                    return Err(KernelError::reload_already_pending(plugin, operation));
+                    return Err(KernelError::reload_already_pending(
+                        key.1.clone(),
+                        operation,
+                    ));
                 }
                 slot.driving = true;
+                let strict_scope = slot.initial_check;
+                slot.initial_check = false;
                 (
                     slot.descriptor.clone(),
                     slot.excluded_owner,
+                    strict_scope,
                     Arc::clone(&record.factory),
                 )
             };
 
-            let watch = self.inner.scope.index().watch(required_names(&descriptor));
-            let missing = match self.dependency_status(&descriptor, excluded) {
-                Ok(missing) => missing,
-                Err(error) => {
-                    self.fail_operation(plugin, operation, &error);
-                    return Err(error);
-                }
+            let provider = match self.inner.scope.find_scope(key.0) {
+                Ok(scope) => scope,
+                Err(_) => return Err(KernelError::operation_cancelled(key.1, operation)),
             };
+            let watch = self.inner.scope.index().watch(required_names(&descriptor));
+            let missing =
+                match self.dependency_status(&provider, &descriptor, excluded, !strict_scope) {
+                    Ok(missing) => missing,
+                    Err(error) => {
+                        self.fail_operation(key.clone(), operation, &error);
+                        return Err(error);
+                    }
+                };
 
             if !missing.is_empty() {
                 if mode == DriveMode::Once {
-                    self.release_operation(plugin, operation, missing);
+                    self.release_operation(key, operation, missing);
                     return Ok(OperationResult::Pending);
                 }
                 {
                     let _commit = lock(&self.inner.commit);
                     let mut plugins = lock(&self.inner.plugins);
-                    let record = match plugins.get_mut(&plugin) {
+                    let record = match plugins.get_mut(&key) {
                         Some(record) => record,
-                        None => return Err(KernelError::operation_cancelled(plugin, operation)),
+                        None => {
+                            return Err(KernelError::operation_cancelled(key.1.clone(), operation))
+                        }
                     };
                     let slot = match record.operation.as_mut() {
                         Some(slot) if slot.id == operation => slot,
-                        _ => return Err(KernelError::operation_cancelled(plugin, operation)),
+                        _ => {
+                            return Err(KernelError::operation_cancelled(key.1.clone(), operation))
+                        }
                     };
                     if slot.cancelled {
-                        return Err(KernelError::operation_cancelled(plugin, operation));
+                        return Err(KernelError::operation_cancelled(key.1.clone(), operation));
                     }
                     slot.driving = false;
                     slot.waiting = true;
@@ -963,7 +1202,7 @@ impl Kernel {
                 {
                     let _commit = lock(&self.inner.commit);
                     let mut plugins = lock(&self.inner.plugins);
-                    if let Some(record) = plugins.get_mut(&plugin) {
+                    if let Some(record) = plugins.get_mut(&key) {
                         if let Some(slot) = record.operation.as_mut() {
                             if slot.id == operation {
                                 slot.waiting = false;
@@ -981,16 +1220,16 @@ impl Kernel {
             {
                 let _commit = lock(&self.inner.commit);
                 let mut plugins = lock(&self.inner.plugins);
-                let record = match plugins.get_mut(&plugin) {
+                let record = match plugins.get_mut(&key) {
                     Some(record) => record,
-                    None => return Err(KernelError::operation_cancelled(plugin, operation)),
+                    None => return Err(KernelError::operation_cancelled(key.1.clone(), operation)),
                 };
                 let slot = match record.operation.as_mut() {
                     Some(slot) if slot.id == operation => slot,
-                    _ => return Err(KernelError::operation_cancelled(plugin, operation)),
+                    _ => return Err(KernelError::operation_cancelled(key.1.clone(), operation)),
                 };
                 if slot.cancelled {
-                    return Err(KernelError::operation_cancelled(plugin, operation));
+                    return Err(KernelError::operation_cancelled(key.1.clone(), operation));
                 }
                 slot.generation = generation;
                 slot.state = PluginState::Loading;
@@ -1000,7 +1239,7 @@ impl Kernel {
             let instance = match factory.create() {
                 Ok(instance) => instance,
                 Err(error) => {
-                    self.fail_operation(plugin, operation, &error);
+                    self.fail_operation(key.clone(), operation, &error);
                     return Err(error);
                 }
             };
@@ -1008,7 +1247,7 @@ impl Kernel {
             let activation = match lifecycle::activate(
                 instance,
                 &descriptor,
-                &self.inner.scope,
+                &provider,
                 &self.inner.events,
                 generation,
             )
@@ -1016,21 +1255,21 @@ impl Kernel {
             {
                 Ok(activation) => activation,
                 Err(error) => {
-                    self.fail_operation(plugin, operation, &error);
+                    self.fail_operation(key.clone(), operation, &error);
                     return Err(error);
                 }
             };
 
-            match self.commit_operation(plugin, operation, generation, activation) {
+            match self.commit_operation(key.clone(), operation, generation, activation) {
                 Ok(result) => return Ok(result),
                 Err(CommitFailure::Retry(activation)) => {
                     self.rollback_activation(*activation).await;
                     continue;
                 }
                 Err(CommitFailure::Failed(error, activation)) => {
-                    let error = wrap_publication_error(plugin, generation, error);
+                    let error = wrap_publication_error(key.1.clone(), generation, error);
                     let rolled_back = self.rollback_failure(*activation, error).await;
-                    self.fail_operation(plugin, operation, &rolled_back);
+                    self.fail_operation(key, operation, &rolled_back);
                     return Err(rolled_back);
                 }
             }
@@ -1040,20 +1279,29 @@ impl Kernel {
     /// Publishes one prepared activation if the operation is still current.
     fn commit_operation(
         &self,
-        plugin: PluginId,
+        key: PluginKey,
         operation: OperationId,
         generation: Generation,
         activation: Activation,
     ) -> Result<OperationResult, CommitFailure> {
+        let provider = match self.inner.scope.find_scope(key.0) {
+            Ok(provider) => provider,
+            Err(_) => {
+                return Err(CommitFailure::Failed(
+                    KernelError::operation_cancelled(key.1, operation),
+                    Box::new(activation),
+                ));
+            }
+        };
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
 
         let (descriptor, excluded, version) = {
-            let record = match plugins.get_mut(&plugin) {
+            let record = match plugins.get_mut(&key) {
                 Some(record) => record,
                 None => {
                     return Err(CommitFailure::Failed(
-                        KernelError::operation_cancelled(plugin, operation),
+                        KernelError::operation_cancelled(key.1, operation),
                         Box::new(activation),
                     ));
                 }
@@ -1062,14 +1310,14 @@ impl Kernel {
                 Some(slot) if slot.id == operation && slot.generation == generation => slot,
                 _ => {
                     return Err(CommitFailure::Failed(
-                        KernelError::operation_cancelled(plugin, operation),
+                        KernelError::operation_cancelled(key.1, operation),
                         Box::new(activation),
                     ));
                 }
             };
             if slot.cancelled {
                 return Err(CommitFailure::Failed(
-                    KernelError::operation_cancelled(plugin, operation),
+                    KernelError::operation_cancelled(key.1, operation),
                     Box::new(activation),
                 ));
             }
@@ -1078,12 +1326,13 @@ impl Kernel {
             (slot.descriptor.clone(), slot.excluded_owner, version)
         };
 
-        let missing = match self.dependency_status_locked(&plugins, &descriptor, excluded) {
-            Ok(missing) => missing,
-            Err(error) => return Err(CommitFailure::Failed(error, Box::new(activation))),
-        };
+        let missing =
+            match self.dependency_status_locked(&plugins, &provider, &descriptor, excluded, true) {
+                Ok(missing) => missing,
+                Err(error) => return Err(CommitFailure::Failed(error, Box::new(activation))),
+            };
         if !missing.is_empty() {
-            if let Some(record) = plugins.get_mut(&plugin) {
+            if let Some(record) = plugins.get_mut(&key) {
                 if let Some(slot) = record.operation.as_mut() {
                     if slot.id == operation && slot.generation == generation {
                         slot.state = PluginState::Pending;
@@ -1094,8 +1343,8 @@ impl Kernel {
             return Err(CommitFailure::Retry(Box::new(activation)));
         }
 
-        let known = known_descriptors(&plugins);
-        if let Err(error) = validate_strong_graph(&descriptor, &known) {
+        let known = known_descriptors(&plugins, &provider);
+        if let Err(error) = validate_strong_graph(provider.id(), &descriptor, &known) {
             return Err(CommitFailure::Failed(error, Box::new(activation)));
         }
 
@@ -1107,11 +1356,7 @@ impl Kernel {
         if let Err(error) = activation.scope.publish_staged(&activation.private, &[]) {
             return Err(CommitFailure::Failed(error, Box::new(activation)));
         }
-        if let Err(error) = self
-            .inner
-            .scope
-            .publish_staged(&activation.provides, &retire)
-        {
+        if let Err(error) = provider.publish_staged(&activation.provides, &retire) {
             activation.scope.retract_published(&activation.private);
             return Err(CommitFailure::Failed(error, Box::new(activation)));
         }
@@ -1120,7 +1365,7 @@ impl Kernel {
         }
         activation.token.publish();
 
-        let providers = self.provider_generations(&descriptor);
+        let providers = self.provider_generations(&provider, &descriptor);
         let Activation {
             plugin: instance,
             owner,
@@ -1134,12 +1379,12 @@ impl Kernel {
         } = activation;
 
         let previous = {
-            let record = match plugins.get_mut(&plugin) {
+            let record = match plugins.get_mut(&key) {
                 Some(record) => record,
                 None => {
-                    self.inner.scope.retract_published(&provides);
+                    provider.retract_published(&provides);
                     return Err(CommitFailure::Failed(
-                        KernelError::operation_cancelled(plugin, operation),
+                        KernelError::operation_cancelled(key.1, operation),
                         Box::new(Activation {
                             plugin: instance,
                             owner,
@@ -1172,7 +1417,8 @@ impl Kernel {
         };
 
         let handle = PluginHandle {
-            plugin,
+            scope_id: key.0,
+            plugin: key.1,
             version,
             generation: published_generation,
             state: PluginState::Active,
@@ -1188,17 +1434,18 @@ impl Kernel {
 
     fn provider_generations(
         &self,
+        provider: &Scope,
         descriptor: &PluginDescriptor,
     ) -> BTreeMap<ServiceDeclaration, Generation> {
         let mut providers = BTreeMap::new();
         for declaration in descriptor.requires() {
-            if let Ok(entry) = self.inner.scope.resolve_declaration(
+            if let Ok(entry) = provider.resolve_declaration(
                 declaration.name(),
                 declaration.type_id(),
                 declaration.type_name(),
                 None,
             ) {
-                let _previous = providers.insert(*declaration, entry.generation);
+                let _previous = providers.insert(declaration.clone(), entry.generation);
             }
         }
         providers
@@ -1206,26 +1453,38 @@ impl Kernel {
 
     fn dependency_status(
         &self,
+        provider: &Scope,
         descriptor: &PluginDescriptor,
         excluded_owner: Option<OwnerId>,
+        outside_scope_is_missing: bool,
     ) -> Result<Vec<PendingDependency>, KernelError> {
         let plugins = lock(&self.inner.plugins);
-        self.dependency_status_locked(&plugins, descriptor, excluded_owner)
+        self.dependency_status_locked(
+            &plugins,
+            provider,
+            descriptor,
+            excluded_owner,
+            outside_scope_is_missing,
+        )
     }
 
-    /// Returns the required declarations that are not available.
+    /// Returns the required declarations that are not available from
+    /// `provider`.
     ///
-    /// This is a pure read of the provider scope and the record descriptors;
-    /// it does not record which declarations were ever satisfiable.
+    /// This is a pure read of the target provider scope and the records
+    /// visible to it; it does not record which declarations were ever
+    /// satisfiable.
     fn missing_required(
         &self,
-        plugins: &BTreeMap<PluginId, PluginRecord>,
+        plugins: &BTreeMap<PluginKey, PluginRecord>,
+        provider: &Scope,
         descriptor: &PluginDescriptor,
         excluded_owner: Option<OwnerId>,
+        outside_scope_is_missing: bool,
     ) -> Result<Vec<PendingDependency>, KernelError> {
         let mut missing = Vec::new();
         for declaration in unique_requires(descriptor) {
-            match self.inner.scope.resolve_declaration(
+            match provider.resolve_declaration(
                 declaration.name(),
                 declaration.type_id(),
                 declaration.type_name(),
@@ -1235,8 +1494,14 @@ impl Kernel {
                 Err(error) => match error.code() {
                     crate::KernelErrorCode::ServiceNotFound => {
                         missing.push(PendingDependency::new(
-                            declaration,
-                            self.pending_reason(plugins, declaration),
+                            declaration.clone(),
+                            self.pending_reason(plugins, provider, declaration),
+                        ))
+                    }
+                    crate::KernelErrorCode::ServiceOutsideScope if outside_scope_is_missing => {
+                        missing.push(PendingDependency::new(
+                            declaration.clone(),
+                            self.pending_reason(plugins, provider, declaration),
                         ))
                     }
                     _ => return Err(error),
@@ -1248,18 +1513,28 @@ impl Kernel {
 
     fn dependency_status_locked(
         &self,
-        plugins: &BTreeMap<PluginId, PluginRecord>,
+        plugins: &BTreeMap<PluginKey, PluginRecord>,
+        provider: &Scope,
         descriptor: &PluginDescriptor,
         excluded_owner: Option<OwnerId>,
+        outside_scope_is_missing: bool,
     ) -> Result<Vec<PendingDependency>, KernelError> {
-        let missing = self.missing_required(plugins, descriptor, excluded_owner)?;
+        let missing = self.missing_required(
+            plugins,
+            provider,
+            descriptor,
+            excluded_owner,
+            outside_scope_is_missing,
+        )?;
+        let missing_services = missing
+            .iter()
+            .map(PendingDependency::service)
+            .collect::<BTreeSet<_>>();
         let mut resolved = lock(&self.inner.resolved_declarations);
+        let resolved_in_scope = resolved.entry(provider.id()).or_default();
         for declaration in unique_requires(descriptor) {
-            if !missing
-                .iter()
-                .any(|dependency| dependency.service() == declaration)
-            {
-                let _inserted = resolved.insert(declaration);
+            if !missing_services.contains(&declaration) {
+                let _inserted = resolved_in_scope.insert(declaration);
             }
         }
         Ok(missing)
@@ -1267,13 +1542,22 @@ impl Kernel {
 
     fn pending_reason(
         &self,
-        plugins: &BTreeMap<PluginId, PluginRecord>,
+        plugins: &BTreeMap<PluginKey, PluginRecord>,
+        provider: &Scope,
         declaration: ServiceDeclaration,
     ) -> PendingReason {
-        if lock(&self.inner.resolved_declarations).contains(&declaration) {
+        if lock(&self.inner.resolved_declarations)
+            .get(&provider.id())
+            .map(|resolved| resolved.contains(&declaration))
+            .unwrap_or(false)
+        {
             return PendingReason::ProviderRevoked;
         }
-        let declared = plugins.values().any(|record| {
+        let visible = provider.visible_scope_ids();
+        let declared = plugins.iter().any(|((scope, _), record)| {
+            if !visible.contains(scope) {
+                return false;
+            }
             let descriptor = record
                 .operation
                 .as_ref()
@@ -1290,13 +1574,13 @@ impl Kernel {
 
     fn release_operation(
         &self,
-        plugin: PluginId,
+        key: PluginKey,
         operation: OperationId,
         missing: Vec<PendingDependency>,
     ) {
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
-        if let Some(record) = plugins.get_mut(&plugin) {
+        if let Some(record) = plugins.get_mut(&key) {
             if let Some(slot) = record.operation.as_mut() {
                 if slot.id == operation {
                     slot.driving = false;
@@ -1307,10 +1591,10 @@ impl Kernel {
         }
     }
 
-    fn fail_operation(&self, plugin: PluginId, operation: OperationId, error: &KernelError) {
+    fn fail_operation(&self, key: PluginKey, operation: OperationId, error: &KernelError) {
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
-        let record = match plugins.get_mut(&plugin) {
+        let record = match plugins.get_mut(&key) {
             Some(record) => record,
             None => return,
         };
@@ -1328,7 +1612,7 @@ impl Kernel {
             return;
         }
         if error.code() == crate::KernelErrorCode::OperationCancelled {
-            let _removed = plugins.remove(&plugin);
+            let _removed = plugins.remove(&key);
             return;
         }
         record.state = PluginState::Failed;
@@ -1367,18 +1651,25 @@ impl Kernel {
         lifecycle::rollback(&effects, source).await
     }
 
-    /// Reconciles active plugins against the current visible services.
+    /// Reconciles active plugins against the services visible from their own
+    /// target provider scope.
     ///
     /// Returns whether an activation was revoked, which counts as progress for
-    /// a settle pass.
+    /// a settle pass. A service or declaration change in another isolated
+    /// scope is not visible here and therefore neither satisfies nor restarts
+    /// this record.
     async fn reconcile(&self) -> bool {
         let actions = {
             let _commit = lock(&self.inner.commit);
             let mut plugins = lock(&self.inner.plugins);
             let mut actions = Vec::new();
-            let ids = plugins.keys().copied().collect::<Vec<_>>();
-            for id in ids {
-                let record = match plugins.get_mut(&id) {
+            let keys = plugins.keys().cloned().collect::<Vec<_>>();
+            for key in keys {
+                let provider = match self.inner.scope.find_scope(key.0) {
+                    Ok(provider) => provider,
+                    Err(_) => continue,
+                };
+                let record = match plugins.get_mut(&key) {
                     Some(record) => record,
                     None => continue,
                 };
@@ -1390,7 +1681,7 @@ impl Kernel {
                 let mut unavailable = false;
                 let mut replaced = false;
                 for declaration in unique_requires(&descriptor) {
-                    match self.inner.scope.resolve_declaration(
+                    match provider.resolve_declaration(
                         declaration.name(),
                         declaration.type_id(),
                         declaration.type_name(),
@@ -1410,25 +1701,25 @@ impl Kernel {
                 }
                 if unavailable {
                     actions.push(CascadeAction::Revoke {
-                        plugin: id,
+                        key,
                         deactivate: descriptor.provider_unavailable_policy()
                             == ProviderUnavailablePolicy::Deactivate,
                     });
                 } else if replaced
                     && descriptor.provider_replace_policy() == ProviderReplacePolicy::Restart
                 {
-                    actions.push(CascadeAction::Restart { plugin: id });
+                    actions.push(CascadeAction::Restart { key });
                 }
             }
 
             let mut applied = Vec::new();
             for action in actions {
-                let record = match plugins.get_mut(&action.plugin()) {
+                let record = match plugins.get_mut(&action.key()) {
                     Some(record) => record,
                     None => continue,
                 };
                 match action {
-                    CascadeAction::Restart { plugin } => {
+                    CascadeAction::Restart { key } => {
                         if record.operation.is_none() {
                             let descriptor = record.descriptor.clone();
                             record.operation = Some(OperationSlot::new(
@@ -1438,11 +1729,11 @@ impl Kernel {
                                 descriptor,
                                 record.current.as_ref().map(|current| current.owner),
                             ));
-                            applied.push(CascadeAction::Restart { plugin });
+                            applied.push(CascadeAction::Restart { key });
                         }
                     }
                     CascadeAction::Drain { .. } => {}
-                    CascadeAction::Revoke { plugin, deactivate } => {
+                    CascadeAction::Revoke { key, deactivate } => {
                         let activation = match record.current.take() {
                             Some(activation) => activation,
                             None => continue,
@@ -1461,7 +1752,7 @@ impl Kernel {
                             ));
                             record.state = PluginState::Pending;
                         }
-                        applied.push(CascadeAction::Drain { plugin, activation });
+                        applied.push(CascadeAction::Drain { key, activation });
                     }
                 }
             }
@@ -1470,10 +1761,10 @@ impl Kernel {
 
         let mut progressed = false;
         for action in actions {
-            if let CascadeAction::Drain { plugin, activation } = action {
+            if let CascadeAction::Drain { key, activation } = action {
                 progressed = true;
                 let _drained = self
-                    .drain_activation(plugin, activation, None, Vec::new())
+                    .drain_activation(key, activation, None, Vec::new())
                     .await;
             }
         }
@@ -1483,7 +1774,7 @@ impl Kernel {
     /// Revokes, stops and drains one activation, returning its drain report.
     async fn drain_activation(
         &self,
-        plugin: PluginId,
+        key: PluginKey,
         activation: CurrentActivation,
         cancellation: Option<&Cancellation>,
         mut failures: Vec<KernelError>,
@@ -1519,13 +1810,14 @@ impl Kernel {
             }
             DrainOutcome::Cancelled { active_leases } => {
                 self.record_pending_drain(PendingDrain {
-                    plugin,
+                    scope_id: key.0,
+                    plugin: key.1.clone(),
                     generation,
                     effects,
                     failures,
                 });
                 Err(KernelError::drain_cancelled(
-                    plugin,
+                    key.1,
                     owner,
                     generation,
                     active_leases,
@@ -1534,33 +1826,36 @@ impl Kernel {
         }
     }
 
-    fn finish_unload(&self, plugin: PluginId) {
+    fn finish_unload(&self, key: PluginKey) {
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
         let removable = plugins
-            .get(&plugin)
+            .get(&key)
             .map(|record| record.state == PluginState::Unloading)
             .unwrap_or(false);
         if removable {
-            if let Some(record) = plugins.get_mut(&plugin) {
-                let _disposed = record.state.transition_to(PluginState::Disposed, plugin);
+            if let Some(record) = plugins.get_mut(&key) {
+                let _disposed = record
+                    .state
+                    .transition_to(PluginState::Disposed, key.1.clone());
             }
-            let _removed = plugins.remove(&plugin);
+            let _removed = plugins.remove(&key);
         }
     }
 
-    fn finish_pending_unload(&self, plugin: PluginId, generation: Generation) {
+    fn finish_pending_unload(&self, scope_id: ScopeId, plugin: PluginId, generation: Generation) {
+        let key = (scope_id, plugin.clone());
         let _commit = lock(&self.inner.commit);
         let mut plugins = lock(&self.inner.plugins);
         let removable = plugins
-            .get(&plugin)
+            .get(&key)
             .map(|record| record.state == PluginState::Unloading && record.generation == generation)
             .unwrap_or(false);
         if removable {
-            if let Some(record) = plugins.get_mut(&plugin) {
+            if let Some(record) = plugins.get_mut(&key) {
                 let _disposed = record.state.transition_to(PluginState::Disposed, plugin);
             }
-            let _removed = plugins.remove(&plugin);
+            let _removed = plugins.remove(&key);
         }
     }
 
@@ -1617,23 +1912,23 @@ impl fmt::Debug for OperationResult {
 
 enum CascadeAction {
     Restart {
-        plugin: PluginId,
+        key: PluginKey,
     },
     Revoke {
-        plugin: PluginId,
+        key: PluginKey,
         deactivate: bool,
     },
     Drain {
-        plugin: PluginId,
+        key: PluginKey,
         activation: CurrentActivation,
     },
 }
 
 impl CascadeAction {
-    fn plugin(&self) -> PluginId {
+    fn key(&self) -> PluginKey {
         match self {
-            Self::Restart { plugin } | Self::Revoke { plugin, .. } | Self::Drain { plugin, .. } => {
-                *plugin
+            Self::Restart { key } | Self::Revoke { key, .. } | Self::Drain { key, .. } => {
+                key.clone()
             }
         }
     }
@@ -1672,7 +1967,7 @@ impl fmt::Debug for Kernel {
 #[derive(Debug, Default)]
 pub struct SettlementReport {
     activated: Vec<PluginHandle>,
-    failed: Vec<(PluginId, KernelError)>,
+    failed: Vec<(ScopeId, PluginId, KernelError)>,
     pending: Vec<PendingOperation>,
 }
 
@@ -1682,8 +1977,9 @@ impl SettlementReport {
         &self.activated
     }
 
-    /// Returns the operations that failed, with the failure that stopped them.
-    pub fn failed(&self) -> &[(PluginId, KernelError)] {
+    /// Returns the operations that failed, with their target scope and the
+    /// failure that stopped them.
+    pub fn failed(&self) -> &[(ScopeId, PluginId, KernelError)] {
         &self.failed
     }
 
@@ -1731,8 +2027,9 @@ impl fmt::Debug for KernelDiagnostics {
 }
 
 /// A value snapshot of one plugin activation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginHandle {
+    scope_id: ScopeId,
     plugin: PluginId,
     version: PluginVersion,
     generation: Generation,
@@ -1740,14 +2037,22 @@ pub struct PluginHandle {
 }
 
 impl PluginHandle {
+    /// Returns the provider scope the activation targets.
+    ///
+    /// The same plugin name may be active in several isolated scopes, so this
+    /// identity is required together with [`PluginHandle::plugin`].
+    pub const fn scope_id(&self) -> ScopeId {
+        self.scope_id
+    }
+
     /// Returns the plugin identity.
-    pub const fn plugin(&self) -> PluginId {
-        self.plugin
+    pub fn plugin(&self) -> PluginId {
+        self.plugin.clone()
     }
 
     /// Returns the plugin version from the current descriptor.
-    pub const fn version(&self) -> PluginVersion {
-        self.version
+    pub fn version(&self) -> PluginVersion {
+        self.version.clone()
     }
 
     /// Returns the current generation.
@@ -1767,15 +2072,21 @@ impl PluginHandle {
 /// failed before creating effects, or a cancelled pending operation, has
 /// nothing to drain and returns `None`.
 pub struct UnloadOutcome {
+    scope_id: ScopeId,
     plugin: PluginId,
     generation: Generation,
     report: Option<DrainReport>,
 }
 
 impl UnloadOutcome {
+    /// Returns the provider scope the unloaded plugin targeted.
+    pub const fn scope_id(&self) -> ScopeId {
+        self.scope_id
+    }
+
     /// Returns the unloaded plugin identity.
-    pub const fn plugin(&self) -> PluginId {
-        self.plugin
+    pub fn plugin(&self) -> PluginId {
+        self.plugin.clone()
     }
 
     /// Returns the generation that was unloaded.
@@ -1793,6 +2104,7 @@ impl fmt::Debug for UnloadOutcome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("UnloadOutcome")
+            .field("scope", &self.scope_id)
             .field("plugin", &self.plugin)
             .field("generation", &self.generation)
             .field("report", &self.report)
@@ -1809,8 +2121,8 @@ pub struct ReloadOutcome {
 
 impl ReloadOutcome {
     /// Returns the new active plugin handle.
-    pub const fn handle(&self) -> PluginHandle {
-        self.handle
+    pub fn handle(&self) -> PluginHandle {
+        self.handle.clone()
     }
 
     /// Returns the generation that was replaced.
@@ -1840,15 +2152,21 @@ impl fmt::Debug for ReloadOutcome {
 /// `report` is `Some` when the activation owned an effect group. A plugin that
 /// never created effects reports `None`.
 pub struct PluginShutdownReport {
+    scope_id: ScopeId,
     plugin: PluginId,
     generation: Generation,
     report: Option<DrainReport>,
 }
 
 impl PluginShutdownReport {
+    /// Returns the provider scope the shutdown activation targeted.
+    pub const fn scope_id(&self) -> ScopeId {
+        self.scope_id
+    }
+
     /// Returns the plugin identity.
-    pub const fn plugin(&self) -> PluginId {
-        self.plugin
+    pub fn plugin(&self) -> PluginId {
+        self.plugin.clone()
     }
 
     /// Returns the generation that was drained.
@@ -1866,6 +2184,7 @@ impl fmt::Debug for PluginShutdownReport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PluginShutdownReport")
+            .field("scope", &self.scope_id)
             .field("plugin", &self.plugin)
             .field("generation", &self.generation)
             .field("report", &self.report)
@@ -1873,18 +2192,89 @@ impl fmt::Debug for PluginShutdownReport {
     }
 }
 
+type PluginKey = (ScopeId, PluginId);
+
 struct KernelInner {
     scope: Scope,
     events: Arc<EventRegistry>,
     commit: Mutex<()>,
-    plugins: Mutex<BTreeMap<PluginId, PluginRecord>>,
-    resolved_declarations: Mutex<BTreeSet<ServiceDeclaration>>,
+    plugins: Mutex<BTreeMap<PluginKey, PluginRecord>>,
+    resolved_declarations: Mutex<BTreeMap<ScopeId, BTreeSet<ServiceDeclaration>>>,
+    hooked_scopes: Mutex<BTreeSet<ScopeId>>,
     pending_drains: Mutex<Vec<PendingDrain>>,
     diagnostics: Arc<KernelDiagnosticsInner>,
     shutdown_complete: AtomicBool,
 }
 
 impl KernelInner {
+    /// Cancels records owned by `target` and synchronously revokes their
+    /// activations.
+    ///
+    /// A scope close hook cannot await, so it revokes effects, closes the
+    /// activation's private scope and records the revoked group for a later
+    /// [`Kernel::drain_pending`]. `cancel_all` is used by the root hook: an
+    /// ancestor close must wake every descendant operation before those child
+    /// scopes run their own hooks.
+    fn cleanup_scope(&self, target: ScopeId, cancel_all: bool) {
+        let mut watches = Vec::new();
+        let mut activations = Vec::new();
+        {
+            let _commit = lock(&self.commit);
+            let mut plugins = lock(&self.plugins);
+            if cancel_all {
+                for record in plugins.values_mut() {
+                    if let Some(mut operation) = record.operation.take() {
+                        if let Some(watch) = operation.watch.take() {
+                            watches.push(watch);
+                        }
+                    }
+                }
+            }
+            let keys = plugins
+                .keys()
+                .filter(|key| key.0 == target)
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in keys {
+                if let Some(mut record) = plugins.remove(&key) {
+                    if let Some(mut operation) = record.operation.take() {
+                        if let Some(watch) = operation.watch.take() {
+                            watches.push(watch);
+                        }
+                    }
+                    if let Some(activation) = record.current.take() {
+                        activations.push((key, activation));
+                    }
+                }
+            }
+            let _removed = lock(&self.resolved_declarations).remove(&target);
+        }
+
+        let _removed = lock(&self.hooked_scopes).remove(&target);
+        // Wakers and effect revoke callbacks run outside every kernel lock.
+        for watch in watches {
+            watch.cancel();
+        }
+        for (key, activation) in activations {
+            let CurrentActivation {
+                effects,
+                scope,
+                token,
+                ..
+            } = activation;
+            token.revoke();
+            effects.revoke();
+            scope.close();
+            lock(&self.pending_drains).push(PendingDrain {
+                scope_id: key.0,
+                plugin: key.1,
+                generation: effects.generation(),
+                effects,
+                failures: Vec::new(),
+            });
+        }
+    }
+
     fn cancel_all_operations(&self) {
         let watches = {
             let mut plugins = lock(&self.plugins);
@@ -1938,7 +2328,7 @@ impl Drop for KernelInner {
         if !graceful {
             for entry in &pending_drains {
                 lock(&self.diagnostics.skipped_drains).push(KernelError::drain_skipped(
-                    entry.plugin,
+                    entry.plugin.clone(),
                     entry.effects.owner(),
                     entry.effects.generation(),
                 ));
@@ -1972,6 +2362,7 @@ impl KernelDiagnosticsInner {
 }
 
 struct PendingDrain {
+    scope_id: ScopeId,
     plugin: PluginId,
     generation: Generation,
     effects: EffectGroup,
@@ -1979,6 +2370,7 @@ struct PendingDrain {
 }
 
 struct ShutdownActivation {
+    scope_id: ScopeId,
     plugin: PluginId,
     owner: Option<OwnerId>,
     generation: Generation,
@@ -2005,12 +2397,13 @@ impl PluginRecord {
         }
     }
 
-    fn handle(&self) -> PluginHandle {
+    fn handle(&self, scope_id: ScopeId) -> PluginHandle {
         let generation = match &self.current {
             Some(current) => current.generation,
             None => self.generation,
         };
         PluginHandle {
+            scope_id,
             plugin: self.descriptor.id(),
             version: self.descriptor.version(),
             generation,
@@ -2039,6 +2432,7 @@ struct OperationSlot {
     excluded_owner: Option<OwnerId>,
     driving: bool,
     waiting: bool,
+    initial_check: bool,
     cancelled: bool,
     watch: Option<Arc<WatchShared>>,
     missing: Vec<PendingDependency>,
@@ -2061,6 +2455,7 @@ impl OperationSlot {
             excluded_owner,
             driving: false,
             waiting: false,
+            initial_check: true,
             cancelled: false,
             watch: None,
             missing: Vec::new(),
@@ -2069,32 +2464,35 @@ impl OperationSlot {
 }
 
 fn known_descriptors(
-    plugins: &BTreeMap<PluginId, PluginRecord>,
-) -> BTreeMap<PluginId, PluginDescriptor> {
+    plugins: &BTreeMap<PluginKey, PluginRecord>,
+    provider: &Scope,
+) -> BTreeMap<PluginKey, PluginDescriptor> {
+    let visible = provider.visible_scope_ids();
     plugins
         .iter()
-        .map(|(plugin, record)| {
+        .filter(|((scope, _), _)| visible.contains(scope))
+        .map(|(key, record)| {
             let descriptor = record
                 .operation
                 .as_ref()
                 .map(|operation| operation.descriptor.clone())
                 .unwrap_or_else(|| record.descriptor.clone());
-            (*plugin, descriptor)
+            (key.clone(), descriptor)
         })
         .collect()
 }
 
-fn required_names(descriptor: &PluginDescriptor) -> BTreeSet<&'static str> {
+fn required_names(descriptor: &PluginDescriptor) -> BTreeSet<KernelName> {
     descriptor
         .requires()
         .iter()
-        .map(|declaration| declaration.name())
+        .map(|declaration| declaration.name_value().clone())
         .collect()
 }
 
 fn unique_requires(descriptor: &PluginDescriptor) -> Vec<ServiceDeclaration> {
     let mut unique = BTreeSet::new();
-    unique.extend(descriptor.requires().iter().copied());
+    unique.extend(descriptor.requires().iter().cloned());
     unique.into_iter().collect()
 }
 

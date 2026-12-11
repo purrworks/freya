@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
 use crate::error::KernelError;
-use crate::id::{Generation, OwnerId, ScopeId, ServiceId};
+use crate::id::{Generation, KernelName, OwnerId, ScopeId, ServiceId};
 use crate::scope::ScopeState;
 
 /// A type-safe key for registering and resolving one service.
 ///
 /// A key has two identities:
 ///
-/// - a stable service name (`&'static str`, used for duplicate detection,
+/// - a stable service name (a [`KernelName`], used for duplicate detection,
 ///   bridging and diagnostics);
 /// - the Rust type `T`, checked through [`TypeId`] and reported through
 ///   [`type_name`].
@@ -35,10 +35,13 @@ use crate::scope::ScopeState;
 /// Service values must be [`Send`] and [`Sync`] because resolution shares them
 /// across threads.
 ///
-/// The key is `Copy`, is not tied to a scope or registry, and does not carry
-/// a value by itself.
+/// The key is `Clone` rather than `Copy` because a runtime-created name owns
+/// or shares its text. [`ServiceKey::new`] remains a `const fn` for built-in
+/// static names; [`ServiceKey::from_name`] accepts a [`String`] or
+/// [`std::sync::Arc<str>`] without leaking it. The key is not tied to a scope
+/// or registry and does not carry a value by itself.
 pub struct ServiceKey<T: ?Sized + Send + Sync + 'static> {
-    name: &'static str,
+    name: KernelName,
     marker: PhantomData<fn() -> T>,
 }
 
@@ -51,15 +54,31 @@ impl<T: ?Sized + Send + Sync + 'static> ServiceKey<T> {
     /// and [`Scope::resolve`](crate::Scope::resolve).
     pub const fn new(name: &'static str) -> Self {
         Self {
-            name,
+            name: KernelName::new(name),
+            marker: PhantomData,
+        }
+    }
+
+    /// Creates a key from any name representation.
+    pub fn from_name(name: impl Into<KernelName>) -> Self {
+        Self {
+            name: name.into(),
             marker: PhantomData,
         }
     }
 
     /// Returns the stable service name used for registry lookups and
     /// diagnostics.
-    pub const fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub(crate) fn into_name(self) -> KernelName {
         self.name
+    }
+
+    pub(crate) fn name_value(&self) -> &KernelName {
+        &self.name
     }
 
     /// Returns the Rust type name used in diagnostics and type-mismatch
@@ -73,13 +92,22 @@ impl<T: ?Sized + Send + Sync + 'static> ServiceKey<T> {
     }
 }
 
-impl<T: ?Sized + Send + Sync + 'static> Copy for ServiceKey<T> {}
-
 impl<T: ?Sized + Send + Sync + 'static> Clone for ServiceKey<T> {
     fn clone(&self) -> Self {
-        *self
+        Self {
+            name: self.name.clone(),
+            marker: PhantomData,
+        }
     }
 }
+
+impl<T: ?Sized + Send + Sync + 'static> PartialEq for ServiceKey<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl<T: ?Sized + Send + Sync + 'static> Eq for ServiceKey<T> {}
 
 impl<T: ?Sized + Send + Sync + 'static> fmt::Debug for ServiceKey<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -107,7 +135,7 @@ impl<T: ?Sized + Send + Sync + 'static> fmt::Debug for ServiceKey<T> {
 /// Handles are cheap to clone and may be sent to other threads. They do not
 /// keep a lock and do not need to be returned to the scope.
 pub struct ServiceHandle<T: ?Sized + Send + Sync + 'static> {
-    name: &'static str,
+    name: KernelName,
     service_id: ServiceId,
     generation: Generation,
     scope_id: ScopeId,
@@ -118,8 +146,8 @@ pub struct ServiceHandle<T: ?Sized + Send + Sync + 'static> {
 
 impl<T: ?Sized + Send + Sync + 'static> ServiceHandle<T> {
     /// Returns the stable name of the service.
-    pub const fn name(&self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        self.name.as_str()
     }
 
     /// Returns the identity of the registration that produced this handle.
@@ -168,7 +196,7 @@ impl<T: ?Sized + Send + Sync + 'static> ServiceHandle<T> {
 impl<T: ?Sized + Send + Sync + 'static> Clone for ServiceHandle<T> {
     fn clone(&self) -> Self {
         Self {
-            name: self.name,
+            name: self.name.clone(),
             service_id: self.service_id,
             generation: self.generation,
             scope_id: self.scope_id,
@@ -215,7 +243,7 @@ impl<T: ?Sized + Send + Sync + 'static> fmt::Debug for ServiceHandle<T> {
 /// scope registry lock and does not need to be returned explicitly.
 #[derive(Debug)]
 pub struct ServiceLease {
-    name: &'static str,
+    name: KernelName,
     service_id: ServiceId,
     generation: Generation,
     scope_id: ScopeId,
@@ -225,8 +253,8 @@ pub struct ServiceLease {
 
 impl ServiceLease {
     /// Returns the stable name of the leased service.
-    pub const fn name(&self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        self.name.as_str()
     }
 
     /// Returns the identity of the leased registration.
@@ -401,7 +429,7 @@ fn lock_waiter(waiter: &Mutex<Option<Waker>>) -> std::sync::MutexGuard<'_, Optio
 
 pub(crate) struct ServiceEntry {
     pub(crate) id: ServiceId,
-    pub(crate) name: &'static str,
+    pub(crate) name: KernelName,
     pub(crate) type_id: TypeId,
     pub(crate) type_name: &'static str,
     pub(crate) value: Arc<dyn Any + Send + Sync>,
@@ -414,7 +442,7 @@ pub(crate) struct ServiceEntry {
 
 impl ServiceEntry {
     pub(crate) fn new<T>(
-        name: &'static str,
+        name: KernelName,
         value: Arc<T>,
         owner: Weak<ScopeState>,
         owner_id: ScopeId,
@@ -454,7 +482,7 @@ impl ServiceEntry {
         };
 
         Ok(ServiceHandle {
-            name: self.name,
+            name: self.name.clone(),
             service_id: self.id,
             generation: self.generation,
             scope_id: self.owner_id,
@@ -466,7 +494,7 @@ impl ServiceEntry {
 
     pub(crate) fn lease(&self) -> Option<ServiceLease> {
         self.lease_state.try_acquire().then(|| ServiceLease {
-            name: self.name,
+            name: self.name.clone(),
             service_id: self.id,
             generation: self.generation,
             scope_id: self.owner_id,
