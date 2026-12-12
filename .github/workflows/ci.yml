@@ -16,6 +16,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTDOCFLAGS: -D warnings
+  # The repository uses SHA-256; initialize every checkout with the same object format.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultObjectFormat
+  GIT_CONFIG_VALUE_0: sha256
 
 jobs:
   format:
