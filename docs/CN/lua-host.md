@@ -240,6 +240,11 @@ PENDING -> LOADING -> ACTIVE -> UNLOADING -> DISPOSED
 从注册表消费者的角度看，激活是原子的。包 setup 成功前，它的服务和工具不可公开发现。
 如果激活包含 Web 贡献，Host 可以等待 UI 扩展宿主确认。
 
+在当前已实现的 Lua 切片中，包入口注册的工具先暂存在其 `LuaToolSource` 中，只有 Kernel 提交
+该激活后才会被列出。失败或已回滚的激活因此不能替换它试图替换的旧 Generation 定义。一个
+Source 对同一工具名最多列出一个定义；旧 Generation Drain 期间由最新的已提交 Generation 应答。
+purr-kit Registry 在下一次 `Registry::refresh` 时看到这一变化。
+
 加载或激活失败时：
 
 1. 把包标记为 `FAILED`。

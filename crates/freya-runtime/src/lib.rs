@@ -13,10 +13,11 @@
 
 mod dispatcher;
 mod error;
+mod executor;
 mod identity;
 mod runtime;
 
 pub use error::{RuntimeError, RuntimeErrorCode};
-pub use freya_lua_host::CallContext;
+pub use freya_lua_host::{CallContext, HostValue};
 pub use identity::{AppInstanceId, RunId};
 pub use runtime::{AppStopReport, RunFuture, RunHandle, RunOutcome, Runtime, RuntimeHandle};

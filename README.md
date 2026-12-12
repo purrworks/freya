@@ -76,7 +76,16 @@ A first vertical slice now runs real Lua 5.4 packages through the kernel and pur
   propagation. It starts an app package and its private plugin packages in one kernel scope, runs
   cancellable Lua commands, dispatches model calls through a purr-kit `Provider` and tool calls
   through a per-instance purr-kit `Registry`, publishes a live run-completion event, and removes
-  services, tools and subscriptions when the instance stops.
+  services, tools and subscriptions when the instance stops. Model calls run on a Tokio host
+  executor owned by the runtime, so a provider future always has a real reactor; the realm thread
+  waits on a cancellable result, and `invoke_tool` is genuinely asynchronous. Dropping a `start_app`
+  future mid-mount removes its instance, plugins, tools and scope. The runtime re-exports
+  `CallContext` and `HostValue`.
+
+Third-party crates stay in the adapter layers: `mlua` in `freya-lua-host`, `async-trait` in the Lua
+host and plugin adapters, `serde_json` at the purr-kit tool/value seam, and Tokio
+(`rt-multi-thread`, `sync`, `time`, `macros`) only in `freya-runtime`. `freya-kernel` has no
+third-party dependency.
 
 Event logs, projections, jobs, subagents, the guarded tool dispatcher, host-trusted and worker
 sandbox trust modes, a general package manifest/module loader, LuaRocks, the profile system,

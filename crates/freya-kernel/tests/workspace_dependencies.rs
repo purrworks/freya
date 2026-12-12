@@ -168,6 +168,7 @@ fn workspace_crates_use_only_the_permitted_dependency_directions() {
             "freya-plugins",
             "purr-kit",
             "serde_json",
+            "tokio",
         ],
     );
     assert_dependencies(

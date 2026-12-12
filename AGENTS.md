@@ -243,6 +243,13 @@ that needs them. Do not let a dependency on Tauri, mlua or a vendor SDK leak int
 TypeScript runtime dependencies require the same scrutiny as Rust crates, especially in the trusted
 workspace and isolation application.
 
+Current ownership is fixed: `freya-lua-host` owns `mlua`; the Lua host and `freya-plugins` use
+`async-trait` for purr-kit's real async traits; `serde_json` is confined to the purr-kit tool/value
+seam; and `freya-runtime` owns the only async executor, Tokio with `rt-multi-thread`, `sync`, `time`
+and `macros`. The runtime keeps that Tokio runtime on a dedicated host thread, runs provider futures
+there and never polls one on a Lua realm thread. `freya-kernel` has no third-party dependency. A new
+crate or a wider feature set needs the same sign-off as any other dependency change.
+
 ### The compiler decides what the toolchain has
 
 Do not design around an uncertain API, feature flag, macro form or lint name. Settle it with a small

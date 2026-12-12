@@ -34,7 +34,7 @@ use crate::event::{
     SubscriptionScope, TransformHandlerFuture,
 };
 use crate::id::{Generation, OwnerId, PluginId, ScopeId};
-use crate::lifecycle::ActivationToken;
+use crate::lifecycle::{ActivationHandle, ActivationToken};
 use crate::plugin::ServiceDeclaration;
 use crate::scope::Scope;
 use crate::service::{LeasedService, ServiceEntry, ServiceHandle, ServiceKey};
@@ -179,6 +179,16 @@ impl PluginContext {
     /// Returns the generation that will own published registrations.
     pub const fn generation(&self) -> Generation {
         self.generation
+    }
+
+    /// Returns a cloneable view of this activation's commit and revoke state.
+    ///
+    /// The handle may outlive `Plugin::load`. A plugin uses it to keep its own
+    /// projections, such as a dynamic tool listing, invisible until the kernel
+    /// has committed the staged registrations, and to hide them again when the
+    /// activation is revoked.
+    pub fn activation(&self) -> ActivationHandle {
+        ActivationHandle::new(Arc::clone(&self.token))
     }
 
     /// Returns the effect group that owns every registration made here.

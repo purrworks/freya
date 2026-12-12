@@ -69,7 +69,14 @@ Supervisor，以及保留外部适配器稳定 Code 与消息、不谎报为 Ker
 - `freya-runtime` 拥有 `Runtime` / `RuntimeHandle`、`AppInstanceId`、`RunId` 和 `CallContext`
   传播。它在一个 Kernel Scope 中启动 App 包和私有 Plugin 包，运行可取消的 Lua 命令，通过
   purr-kit `Provider` 调用模型、通过每个 Instance 的 purr-kit `Registry` 调用工具，发布实时
-  Run 完成事件，并在 Instance 停止时移除服务、工具和订阅。
+  Run 完成事件，并在 Instance 停止时移除服务、工具和订阅。模型调用在 Runtime 拥有的 Tokio Host
+  Runtime 上执行，Provider Future 始终拥有真实 Reactor；Realm 线程等待可取消的结果，
+  `invoke_tool` 是真正异步的。挂载中途丢弃 `start_app` Future 会移除其 Instance、插件、工具与
+  Scope。Runtime 重新导出 `CallContext` 与 `HostValue`。
+
+第三方 crate 都留在适配器层：`freya-lua-host` 使用 `mlua`，Lua Host 与插件适配器使用
+`async-trait`，purr-kit 工具/值接缝使用 `serde_json`，Tokio（`rt-multi-thread`、`sync`、
+`time`、`macros`）只属于 `freya-runtime`。`freya-kernel` 没有第三方依赖。
 
 EventLog、Projection、Jobs、Subagent、Guarded Tool Dispatcher、Host Trusted 与 Worker Sandboxed
 信任模式、通用包 Manifest/模块加载器、LuaRocks、Profile 系统、Tauri/TUI 适配器、远程 UI 和完整

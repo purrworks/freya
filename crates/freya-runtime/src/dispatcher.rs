@@ -1,4 +1,19 @@
 //! The runtime implementation of the Lua host capability seam.
+//!
+//! `generate` hands the provider future to the runtime's Tokio host executor
+//! and waits on a oneshot result on the calling realm thread. The realm thread
+//! parks until either the host result arrives or the caller cancels; it never
+//! polls the provider future itself, so a `reqwest`/`hyper` future always runs
+//! with an ambient Tokio reactor.
+//!
+//! `invoke_tool` runs its purr-kit future on the calling realm thread. That is
+//! deliberate: Lua tools call back into their own realm, and a realm command
+//! enqueued from another executor worker would wait behind the owner thread
+//! that is already waiting for the tool. The tool future therefore blocks only
+//! the realm that dispatched it, never a host executor worker. Callers outside
+//! a realm use the genuinely asynchronous [`RuntimeHandle::invoke_tool`].
+//!
+//! [`RuntimeHandle::invoke_tool`]: crate::RuntimeHandle::invoke_tool
 
 use std::future::Future;
 use std::sync::Arc;
@@ -12,6 +27,7 @@ use freya_lua_host::{
 use purr_kit::inference::{FinishReason, ModelRef, ModelRequest};
 use purr_kit::message::{Content, Message, Part, ToolArguments, ToolName};
 use purr_kit::tool::CapSet;
+use tokio::sync::oneshot;
 
 use crate::runtime::{AppInstance, RuntimeState};
 
@@ -52,11 +68,13 @@ impl HostDispatcher for RuntimeDispatcher {
             ..ModelRequest::default()
         };
 
-        let generated = block_on_cancellable(
-            self.state.provider.generate(model_request),
-            context.cancellation(),
-        )?;
-        let response = generated.map_err(|error| {
+        let provider = self.state.provider.clone();
+        let receiver = self
+            .state
+            .host
+            .spawn(async move { provider.generate(model_request).await })?;
+        let generated = block_on_cancellable(host_result(receiver), context.cancellation())?;
+        let response = generated?.map_err(|error| {
             LuaHostError::new(
                 LuaHostErrorCode::HostFailed,
                 format!("the model provider failed: {error}"),
@@ -176,11 +194,27 @@ fn cancelled(message: &'static str) -> LuaHostError {
     LuaHostError::new(LuaHostErrorCode::Cancelled, message)
 }
 
+/// Drives one host result while observing the caller's cancellation token.
+///
+/// The receiver is a oneshot completed by a worker of the Tokio host executor,
+/// so the future never owns provider work. A sender that disappears means the
+/// host task panicked or the executor shut down; both are reported as a host
+/// failure rather than as cancellation.
+async fn host_result<T>(receiver: oneshot::Receiver<T>) -> Result<T, LuaHostError> {
+    receiver.await.map_err(|_| {
+        LuaHostError::new(
+            LuaHostErrorCode::HostFailed,
+            "the host executor dropped the model result",
+        )
+    })
+}
+
 /// Drives one host future while observing the caller's cancellation token.
 ///
 /// The thread parks until a waker fires; it never polls in a loop. A future
 /// that cannot be cancelled blocks this one calling realm thread only, not the
-/// host or another realm.
+/// host executor or another realm. Callers outside a realm await the async API
+/// instead of calling this function.
 pub(crate) fn block_on_cancellable<F>(
     future: F,
     cancellation: &Cancellation,
@@ -190,9 +224,9 @@ where
 {
     let mut future = Box::pin(future);
     let mut wait = Box::pin(cancellation.cancelled());
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut context = Context::from_waker(&waker);
     loop {
-        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-        let mut context = Context::from_waker(&waker);
         if let Poll::Ready(()) = wait.as_mut().poll(&mut context) {
             return Err(cancelled("the host operation was cancelled"));
         }

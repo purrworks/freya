@@ -5,6 +5,13 @@ import re
 import subprocess
 import sys
 
+# Capabilities Freya's Lua host requires from mlua. `error-send` is enabled by
+# `send` and `async`, so it is allowed but not required on its own. `default`
+# is allowed rather than required: the contract is the capability set, and a
+# crate may declare `default-features = false` without weakening it.
+REQUIRED_MLUA_FEATURES = {"async", "lua54", "send", "vendored"}
+ALLOWED_MLUA_FEATURES = REQUIRED_MLUA_FEATURES | {"default", "error-send"}
+
 
 def cargo_tree(*args: str) -> str:
     result = subprocess.run(
@@ -19,13 +26,20 @@ def cargo_tree(*args: str) -> str:
 def main() -> int:
     output = cargo_tree("-i", "mlua-sys")
     features = set(re.findall(r'mlua feature "([^"]+)"', output))
-    expected = {"default", "async", "error-send", "lua54", "send", "vendored"}
-    if features != expected:
-        print(
-            "unexpected mlua features: "
-            f"expected {sorted(expected)}, got {sorted(features)}",
-            file=sys.stderr,
-        )
+    missing = REQUIRED_MLUA_FEATURES - features
+    unexpected = features - ALLOWED_MLUA_FEATURES
+    if missing or unexpected:
+        if missing:
+            print(
+                f"missing required mlua features: {sorted(missing)}",
+                file=sys.stderr,
+            )
+        if unexpected:
+            print(
+                f"unexpected mlua features: {sorted(unexpected)}; "
+                f"allowed: {sorted(ALLOWED_MLUA_FEATURES)}",
+                file=sys.stderr,
+            )
         return 1
 
     purr_output = cargo_tree("-i", "purr-kit")
@@ -37,7 +51,10 @@ def main() -> int:
         )
         return 1
 
-    print("feature contracts OK: Lua 5.4 + vendored + async + send; purr-kit core only")
+    print(
+        "feature contracts OK: Lua 5.4 + vendored + async + send "
+        "(no features beyond the allowed set); purr-kit core only"
+    )
     return 0
 
 

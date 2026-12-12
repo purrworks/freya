@@ -6,7 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use crate::error::KernelError;
@@ -245,6 +245,13 @@ pub enum ScopeVisibility {
 /// [`KernelErrorCode::ScopeNotFound`](crate::KernelErrorCode::ScopeNotFound).
 /// Already issued handles remain valid snapshots.
 ///
+/// Two threads may race to close the same scope. Exactly one of them performs
+/// the closure; the other waits until the services, the close hooks and every
+/// descendant are finished, so its return carries the same postcondition. A
+/// close hook that re-enters `close` on the scope being closed returns
+/// immediately: the hook cannot wait for the call that is running it. A hook
+/// must not close an ancestor that another thread is concurrently closing.
+///
 /// # Change notification
 ///
 /// Every registration, replacement, removal and closure of a scope produces a
@@ -277,6 +284,8 @@ impl Scope {
             services: RwLock::new(BTreeMap::new()),
             bridges: RwLock::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
+            close_progress: Mutex::new(CloseProgress::default()),
+            close_done: Condvar::new(),
             index,
         });
         state.index.insert(&state);
@@ -420,6 +429,8 @@ impl Scope {
             services: RwLock::new(BTreeMap::new()),
             bridges: RwLock::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
+            close_progress: Mutex::new(CloseProgress::default()),
+            close_done: Condvar::new(),
             index: Arc::clone(&self.state.index),
         });
         state.index.insert(&state);
@@ -694,11 +705,24 @@ impl Scope {
         )))
     }
 
+    /// Publishes one activation's staged services and retires the listed owners.
+    ///
+    /// The push path applies the same type rule as [`Scope::replace`]: a staged
+    /// name that replaces a retiring registration must keep that registration's
+    /// Rust type, otherwise the whole set is rejected with
+    /// [`KernelErrorCode::ServiceTypeMismatch`](crate::KernelErrorCode::ServiceTypeMismatch)
+    /// before anything is mutated. A retiring registration whose name is not
+    /// staged again is removed with a [`ServiceChangeKind::Revoked`] change, so a
+    /// reload that shrinks its `provides` list is observable through the tree
+    /// revision instead of disappearing silently.
+    ///
+    /// Every emitted change is returned in publication order so the caller can
+    /// inspect what one commit produced.
     pub(crate) fn publish_staged(
         &self,
         entries: &[Arc<ServiceEntry>],
         retire_owners: &[OwnerId],
-    ) -> Result<(), KernelError> {
+    ) -> Result<Vec<ServiceChange>, KernelError> {
         let _mutation = self.mutation_guard();
         self.ensure_open()?;
 
@@ -723,14 +747,24 @@ impl Scope {
                         existing.owner_id,
                     ));
                 }
+                if existing.type_id != entry.type_id {
+                    return Err(KernelError::service_type_mismatch(
+                        entry.name.clone(),
+                        entry.type_name,
+                        existing.type_name,
+                        self.id(),
+                    ));
+                }
                 replacements.insert(entry.name.clone());
             }
         }
 
+        let mut retired = Vec::new();
         let mut services = write_lock(&self.state.services);
         services.retain(|_, entry| {
             if retire_owners.contains(&entry.owner_activation) {
                 entry.retire();
+                retired.push(Arc::clone(entry));
                 false
             } else {
                 true
@@ -742,6 +776,7 @@ impl Scope {
         drop(services);
         drop(_mutation);
 
+        let mut changes = Vec::with_capacity(entries.len() + retired.len());
         for entry in entries {
             let declaration =
                 ServiceDeclaration::new(entry.name.clone(), entry.type_id, entry.type_name);
@@ -750,16 +785,30 @@ impl Scope {
             } else {
                 ServiceChangeKind::Published
             };
-            self.state.index.emit(
+            changes.push(self.state.index.emit(
                 Some(declaration),
                 kind,
                 self.id(),
                 Some(entry.owner_activation),
                 Some(entry.generation),
-            );
+            ));
+        }
+        for entry in retired {
+            if staged_names.contains_key(&entry.name) {
+                continue;
+            }
+            let declaration =
+                ServiceDeclaration::new(entry.name.clone(), entry.type_id, entry.type_name);
+            changes.push(self.state.index.emit(
+                Some(declaration),
+                ServiceChangeKind::Revoked,
+                self.id(),
+                Some(entry.owner_activation),
+                Some(entry.generation),
+            ));
         }
 
-        Ok(())
+        Ok(changes)
     }
 
     pub(crate) fn retract_published(&self, entries: &[Arc<ServiceEntry>]) {
@@ -951,13 +1000,46 @@ impl Scope {
     /// bridges; and removes itself and its descendants from the tree index.
     /// Handles issued before closure remain valid value snapshots.
     ///
+    /// A concurrent caller blocks until the first closer has finished the
+    /// services, every close hook and every descendant, so its return means the
+    /// whole subtree is closed. A close hook that calls `close` on this same
+    /// scope re-enters without waiting; anything else would wait for its own
+    /// caller.
+    ///
     /// Closing a scope does not close its parent or its siblings. Registered
     /// close hooks run once each, after the scope is closed and outside every
     /// registry lock, so a hook may read the registry or wake a waiter.
     pub fn close(&self) {
+        let current = std::thread::current().id();
+        {
+            let mut progress = mutex_lock(&self.state.close_progress);
+            if progress.completed {
+                return;
+            }
+            if progress.owner == Some(current) {
+                return;
+            }
+            while progress.owner.is_some() && !progress.completed {
+                progress = match self.state.close_done.wait(progress) {
+                    Ok(progress) => progress,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            if progress.completed {
+                return;
+            }
+            progress.owner = Some(current);
+        }
+
         let children = {
             let _mutation = self.mutation_guard();
             if self.state.closed.swap(true, Ordering::AcqRel) {
+                // Only one caller can own the closure, so this is a defensive
+                // branch: the scope was already closed by another path. Still
+                // complete the progress so a waiter never blocks forever.
+                let mut progress = mutex_lock(&self.state.close_progress);
+                progress.completed = true;
+                self.state.close_done.notify_all();
                 return;
             }
 
@@ -982,6 +1064,10 @@ impl Scope {
                 Self { state: child }.close();
             }
         }
+
+        let mut progress = mutex_lock(&self.state.close_progress);
+        progress.completed = true;
+        self.state.close_done.notify_all();
     }
 
     fn ensure_open(&self) -> Result<(), KernelError> {
@@ -1193,7 +1279,16 @@ pub(crate) struct ScopeState {
     services: RwLock<ServiceMap>,
     bridges: RwLock<BridgeMap>,
     closed: AtomicBool,
+    close_progress: Mutex<CloseProgress>,
+    close_done: Condvar,
     index: Arc<ScopeIndex>,
+}
+
+/// Which caller owns the closure of one scope, and whether it finished.
+#[derive(Default)]
+struct CloseProgress {
+    owner: Option<std::thread::ThreadId>,
+    completed: bool,
 }
 
 impl ScopeState {
@@ -1393,6 +1488,38 @@ fn retire_map(lock: &RwLock<ServiceMap>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    fn expect_ok<T>(result: Result<T, KernelError>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("expected success, got {error}"),
+        }
+    }
+
+    fn expect_error<T>(result: Result<T, KernelError>) -> KernelError {
+        match result {
+            Ok(_) => panic!("expected an error, got a successful result"),
+            Err(error) => error,
+        }
+    }
+
+    fn staged<T: Send + Sync + 'static>(
+        scope: &Scope,
+        name: &str,
+        value: T,
+        owner: OwnerId,
+        generation: Generation,
+    ) -> Arc<ServiceEntry> {
+        expect_ok(scope.stage_service(
+            ServiceKey::<T>::from_name(name.to_owned()),
+            Arc::new(value),
+            owner,
+            generation,
+        ))
+    }
 
     #[test]
     fn creating_and_dropping_children_does_not_grow_the_parent_child_index() {
@@ -1411,5 +1538,172 @@ mod tests {
             "the parent retained {stored} child slots after repeated create/drop churn"
         );
         assert_eq!(root.live_child_count(), 0);
+    }
+
+    #[test]
+    fn publishing_a_smaller_staged_set_revokes_the_dropped_name_and_advances_the_revision() {
+        let root = Scope::new_root();
+        let child = expect_ok(root.create_child(ScopeVisibility::Inherit));
+        let owner = OwnerId::allocate();
+        let first = vec![
+            staged(&child, "kept", 1_u32, owner, Generation::allocate()),
+            staged(&child, "dropped", 2_u32, owner, Generation::allocate()),
+        ];
+        let changes = expect_ok(child.publish_staged(&first, &[]));
+        assert_eq!(
+            changes.iter().map(ServiceChange::kind).collect::<Vec<_>>(),
+            vec![ServiceChangeKind::Published, ServiceChangeKind::Published]
+        );
+        let revision = child.revision();
+        assert_eq!(revision, changes.last().map_or(0, ServiceChange::revision));
+
+        let replacement = staged(
+            &child,
+            "kept",
+            3_u32,
+            OwnerId::allocate(),
+            Generation::allocate(),
+        );
+        let changes = expect_ok(child.publish_staged(&[replacement], &[owner]));
+        assert_eq!(
+            changes.iter().map(ServiceChange::kind).collect::<Vec<_>>(),
+            vec![ServiceChangeKind::Replaced, ServiceChangeKind::Revoked]
+        );
+        let revoked = changes
+            .iter()
+            .find(|change| change.kind() == ServiceChangeKind::Revoked)
+            .unwrap_or_else(|| panic!("the shrinking publication emitted no Revoked change"));
+        assert_eq!(
+            revoked
+                .declaration()
+                .map(|declaration| declaration.name().to_owned()),
+            Some("dropped".to_owned())
+        );
+        assert_eq!(child.revision(), revision + 2);
+
+        let kept = expect_ok(child.resolve(ServiceKey::<u32>::from_name("kept")));
+        assert_eq!(*kept, 3);
+        let error = expect_error(child.resolve(ServiceKey::<u32>::from_name("dropped")));
+        assert_eq!(error.code(), crate::KernelErrorCode::ServiceNotFound);
+    }
+
+    #[test]
+    fn a_staged_replacement_cannot_change_the_service_type() {
+        let root = Scope::new_root();
+        let child = expect_ok(root.create_child(ScopeVisibility::Inherit));
+        let owner = OwnerId::allocate();
+        let entry = staged(&child, "typed", 7_u32, owner, Generation::allocate());
+        expect_ok(child.publish_staged(&[entry], &[]));
+        let revision = child.revision();
+
+        let wrong = staged(
+            &child,
+            "typed",
+            String::from("not a u32"),
+            OwnerId::allocate(),
+            Generation::allocate(),
+        );
+        let error = expect_error(child.publish_staged(&[wrong], &[owner]));
+        assert_eq!(error.code(), crate::KernelErrorCode::ServiceTypeMismatch);
+        assert_eq!(
+            child.revision(),
+            revision,
+            "a rejected publication must not advance the revision"
+        );
+        let kept = expect_ok(child.resolve(ServiceKey::<u32>::from_name("typed")));
+        assert_eq!(*kept, 7, "the old registration must stay visible");
+    }
+
+    #[test]
+    fn concurrent_close_callers_wait_until_the_tree_and_hooks_finish() {
+        let root = Scope::new_root();
+        let child = expect_ok(root.create_child(ScopeVisibility::Inherit));
+        let hook_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_runs = Arc::new(AtomicUsize::new(0));
+
+        let reentrant = root.clone();
+        let entered = Arc::clone(&hook_entered);
+        let release = Arc::clone(&hook_release);
+        let runs = Arc::clone(&hook_runs);
+        root.add_close_hook(move |_scope| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            // A hook that closes its own scope must return instead of waiting
+            // for the close call that is running it.
+            reentrant.close();
+            {
+                let mut guard = mutex_lock(&entered.0);
+                *guard = true;
+                entered.1.notify_all();
+            }
+            let mut guard = mutex_lock(&release.0);
+            while !*guard {
+                guard = match release.1.wait(guard) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        });
+
+        let first = {
+            let root = root.clone();
+            std::thread::spawn(move || root.close())
+        };
+        {
+            let mut guard = mutex_lock(&hook_entered.0);
+            while !*guard {
+                guard = match hook_entered.1.wait(guard) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        }
+
+        let (started, beginning) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        let second = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let _sent = started.send(());
+                root.close();
+                let _sent = finished.send(());
+            })
+        };
+        match beginning.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(error) => panic!("the second close thread did not start: {error}"),
+        }
+        assert!(
+            matches!(
+                completion.recv_timeout(Duration::from_millis(500)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "a concurrent close returned before the close hook finished"
+        );
+
+        {
+            let mut guard = mutex_lock(&hook_release.0);
+            *guard = true;
+            hook_release.1.notify_all();
+        }
+        match completion.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(_) => panic!("the concurrent close did not finish"),
+        }
+        match first.join() {
+            Ok(()) => {}
+            Err(_) => panic!("the first close thread panicked"),
+        }
+        match second.join() {
+            Ok(()) => {}
+            Err(_) => panic!("the second close thread panicked"),
+        }
+
+        assert_eq!(hook_runs.load(Ordering::SeqCst), 1);
+        assert!(root.is_closed());
+        assert!(child.is_closed());
+        assert_eq!(root.live_child_count(), 0);
+        // A later close is idempotent and returns immediately.
+        root.close();
     }
 }

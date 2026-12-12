@@ -250,6 +250,13 @@ Activation is atomic from the registry consumer's perspective. A service or tool
 discoverable until its package setup succeeds. If activation includes a web contribution, the host
 may wait for the UI extension host to acknowledge it.
 
+For the implemented Lua slice this means a tool registered by a package entry is staged in its
+`LuaToolSource` and becomes listable only after the kernel commits that activation. A failed or
+rolled-back activation therefore never replaces the definition of the generation it tried to
+replace. One source lists at most one definition per tool name; while an older generation drains,
+the newest committed generation answers. The purr-kit registry sees the change on the next
+`Registry::refresh`.
+
 A load or activation failure:
 
 1. Marks the package `FAILED`.

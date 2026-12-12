@@ -1204,3 +1204,85 @@ fn dropping_a_kernel_without_shutdown_records_a_skipped_drain_diagnostic() {
     expect_code(&skipped[0], KernelErrorCode::DrainSkipped);
     assert_code(scope.resolve(PROVIDED), KernelErrorCode::ScopeClosed);
 }
+
+const SHRINK_KEPT: ServiceKey<u32> = ServiceKey::new("test.shrink.kept");
+const SHRINK_DROPPED: ServiceKey<u32> = ServiceKey::new("test.shrink.dropped");
+const TYPED: ServiceKey<u32> = ServiceKey::new("test.typed.reload");
+const TYPED_TEXT: ServiceKey<String> = ServiceKey::new("test.typed.reload");
+
+#[test]
+fn a_reload_that_shrinks_its_provides_revokes_the_dropped_name() {
+    let kernel = Kernel::new();
+    let id = plugin_id("test.shrink");
+    let wide = factory(
+        descriptor(id.as_str(), "1.0.0")
+            .provide(SHRINK_KEPT)
+            .provide(SHRINK_DROPPED),
+        |context| {
+            let _kept = context.register(SHRINK_KEPT, Arc::new(10))?;
+            let _dropped = context.register(SHRINK_DROPPED, Arc::new(20))?;
+            Ok(())
+        },
+    );
+    let _mounted = expect_ok(ready(kernel.mount(wide)));
+    assert_eq!(expect_ok(kernel.resolve(SHRINK_DROPPED)).value(), &20);
+    let revision = kernel.scope().revision();
+
+    let narrow = factory(
+        descriptor(id.as_str(), "2.0.0").provide(SHRINK_KEPT),
+        |context| {
+            let _kept = context.register(SHRINK_KEPT, Arc::new(11))?;
+            Ok(())
+        },
+    );
+    let _outcome = expect_ok(ready(kernel.reload(narrow)));
+
+    assert_eq!(expect_ok(kernel.resolve(SHRINK_KEPT)).value(), &11);
+    assert_code(
+        kernel.scope().resolve(SHRINK_DROPPED),
+        KernelErrorCode::ServiceNotFound,
+    );
+    assert!(
+        kernel.scope().revision() > revision,
+        "a reload that removes a provided service must advance the tree revision"
+    );
+}
+
+#[test]
+fn a_reload_cannot_replace_a_provided_service_with_a_different_type() {
+    let kernel = Kernel::new();
+    let id = plugin_id("test.typed.reload");
+    let first = factory(descriptor(id.as_str(), "1.0.0").provide(TYPED), |context| {
+        let _handle = context.register(TYPED, Arc::new(1))?;
+        Ok(())
+    });
+    let mounted = expect_ok(ready(kernel.mount(first)));
+    let generation = mounted.generation();
+
+    let wrong = factory(
+        descriptor(id.as_str(), "2.0.0").provide(TYPED_TEXT),
+        |context| {
+            let _handle = context.register(TYPED_TEXT, Arc::new(String::from("two")))?;
+            Ok(())
+        },
+    );
+    let error = expect_err(ready(kernel.reload(wrong)));
+    expect_code(&error, KernelErrorCode::PluginLoadFailed);
+    match &error {
+        KernelError::PluginLoadFailed { source, .. } => {
+            expect_code(source, KernelErrorCode::ServiceTypeMismatch);
+        }
+        other => panic!("expected a plugin load failure, got {other}"),
+    }
+
+    let current = kernel
+        .plugin_handle(&id)
+        .unwrap_or_else(|| panic!("a rejected reload must keep the old activation"));
+    assert_eq!(current.state(), PluginState::Active);
+    assert_eq!(current.generation(), generation);
+    assert_eq!(expect_ok(kernel.resolve(TYPED)).value(), &1);
+    assert_code(
+        kernel.scope().resolve(TYPED_TEXT),
+        KernelErrorCode::ServiceTypeMismatch,
+    );
+}

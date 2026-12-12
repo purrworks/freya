@@ -107,6 +107,17 @@ leak 或 intern 名称来获得 `'static`。
 只发布 Descriptor `provides` 中声明的服务；未声明的发布会以 `PROVIDE_NOT_DECLARED` 使挂载失败
 并整体回滚。`Plugin::load` 接收这一受限上下文，暂存的服务与事件订阅和 `ACTIVE` 转换在同一个
 Commit 内发布，因此发布失败既不会留下可见服务，也不会留下仍在接收事件的订阅或 Active 记录。
+`PluginContext::activation` 暴露可克隆的 `ActivationHandle`，其 Commit 与撤销状态和 Kernel 记录
+一致；插件因此可以把自身投影（例如工具列表）暂存到 Commit 之后再公开，并在激活撤销时隐藏。
+
+发布路径和 `Scope::replace` 一样强制类型规则：替换旧 Generation 的暂存服务必须保持同名同 Rust
+类型，类型变化以 `SERVICE_TYPE_MISMATCH` 在修改任何状态前失败。Reload 的新 `provides` 集合变小
+时，未再次暂存的旧服务会收到 `Revoked` ServiceChange，并各自推进 Scope 树 Revision，因此移除
+不会静默发生。
+
+Scope 关闭是跨线程幂等的。一个调用方执行关闭；并发调用方等待服务、Close Hook 与全部后代完成
+后才返回，因此其返回意味着整棵子树已关闭。在被关闭 Scope 的 Close Hook 中再次调用该 Scope 的
+`close` 会立即返回，而不是等待自身调用方；Hook 不得关闭另一个线程正在关闭的祖先。
 
 依赖调度把当前 Activation 与 Pending Operation 分开。`PluginFactory` 为每次激活、重试、Reload
 与 Restart 创建新实例，重试不会复用已执行过 `load` 的 `Plugin`。必需服务缺失时 Operation 处于
@@ -184,7 +195,8 @@ Capability 授权。
 - `Runtime` 与可克隆的 `RuntimeHandle`。
 - `AppInstanceId` 与 `RunId`，与 Kernel 的 Plugin、Scope 标识分开。
 - `RuntimeHandle::start_app`：在 Kernel Root 下创建一个 `Inherit` 子 Scope，按 Provider 先于
-  依赖方的顺序挂载 App 包与私有 Plugin 包。
+  依赖方的顺序挂载 App 包与私有 Plugin 包；挂载中途丢弃该 Future 会同步移除半启动的 Instance、
+  撤销其插件、关闭其 Scope 并撤销其工具。
 - `RuntimeHandle::start_run` 与 `run`：携带 App、Instance、Run、Plugin 和取消身份的
   `CallContext` 调用 Lua App Command。
 - `RuntimeHandle::cancel_run` 与 `RunHandle::wait`：放弃 Run Handle 或 Wait Future 会取消 Run，
@@ -197,8 +209,15 @@ Capability 授权。
 每个 AppInstance 拥有一个 purr-kit `Registry`，由该 Instance 的 `LuaToolSource` 提供工具。
 Runtime 实现 `HostDispatcher`：`llm.generate` 构造真实 purr-kit `ModelRequest` 并调用注入的
 `Provider`，`tools.invoke` 构造真实 `ToolArguments` 并调用该 Instance 的 Registry（空
-Capability 集）。两者都在分发前后检查调用者身份、Instance 存活状态与取消。模型和工具调用在
-调用方 Realm 的 Owner 线程上通过停车等待执行，不会阻塞 Host 或其他 Realm。
+Capability 集）。两者都在分发前后检查调用者身份、Instance 存活状态与取消。
+
+模型调用交给 Runtime 拥有的 Tokio Host Runtime，Realm 线程通过可取消的 oneshot 等待结果。因此
+Provider Future 始终带着 Tokio Reactor 在 Host Worker 上运行，满足 `reqwest`/`hyper` Driver 的
+要求；Realm 线程停车等待结果或调用方取消。Lua 包发起的工具分发仍在所属 Realm 线程执行，因为
+Lua 工具会回调发起分发的 Realm，必须得到结构化的重入拒绝，而不是与正在等待它完成的 Owner 线程
+互相死锁；该等待只阻塞发起分发的 Realm。`RuntimeHandle::invoke_tool` 是真正异步的 API，在调用方
+Executor 上等待 purr-kit Future，不会停车阻塞调用线程。Runtime 重新导出 `CallContext` 与
+`HostValue`，前端不必为 Runtime 的输入输出类型直接依赖 `freya-lua-host`。
 
 成功 Run 会在 Instance Scope 发布一次 `freya.run.completed` 实时事件。它不是 EventLog：Token
 Delta、消息记录、Projection、Job、Subagent、Presentation Broker 授权、App 存储和审批处理仍是
@@ -234,9 +253,12 @@ Thread 和非有限数字都会被拒绝。
 Lua 服务以 `ServiceKey<dyn LuaService>` 发布，并用注入的 `CallContext` 调用；Notify Handler
 订阅 App Scope 子树；App Command 由 Runtime 调用。`LuaTool` 实现 purr-kit `Tool` 且 `needs`
 为空，`LuaToolSource` 实现 `Source`，因此 `Registry::refresh` 会随激活列出和移除 Lua 工具。
-每个 Realm 拥有自己的 Callback Registry。Unload 或 Scope Close 会撤销 EffectGroup、停止新调用、
-刷新 Tool Source 并关闭 Realm；Lua 错误转换为带稳定 Code 的结构化 `LuaHostError`，并以
-`ADAPTER_FAILED` 进入 Kernel，保留 `lua-host` 适配器名称、该 Code 与消息。
+包入口注册的工具先暂存在 Source 中，只有 Kernel Commit 该激活后才会被列出；失败的激活因此不能
+替换它试图替换的旧 Generation 定义。一个 Source 对同一工具名最多列出一个定义，旧 Generation
+Drain 期间由最新的已提交 Generation 应答。每个 Realm 拥有自己的 Callback Registry。Unload 或
+Scope Close 会撤销 EffectGroup、停止新调用、刷新 Tool Source 并关闭 Realm；Lua 错误转换为带稳定
+Code 的结构化 `LuaHostError`，并以 `ADAPTER_FAILED` 进入 Kernel，保留 `lua-host` 适配器名称、
+该 Code 与消息。
 
 本切片未实现：Host Trusted 与 Worker Sandboxed 信任模式、通用 Manifest 解析器、包级模块加载器
 与缓存、Lua Coroutine/Stream 异步续体、存储/网络/进程 Capability、UI 贡献、Projection、Job、
@@ -279,6 +301,21 @@ Tauri 与 TUI 共享 App 身份、Runtime 授权和生命周期，不会因为�
 
 默认 Agent Loop、Prompt 组装、工具和 Compaction 是 Lua Plugin；Chat 是 Lua App。Research 或
 Automation 是第二个参考 App，用于发现 Host 中意外隐藏的聊天假设。
+
+## 依赖边界
+
+每个第三方 crate 只有一个归属层和一条存在理由：
+
+| Crate         | 归属层                            | 存在理由                                                                | 边界                                                                              |
+| ------------- | --------------------------------- | ----------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `mlua`        | `freya-lua-host`                  | 唯一的 Lua 5.4 绑定，提供 vendored 解释器与 Owner 线程 Realm 执行       | 不得出现在 Kernel、Runtime 或前端适配器 API 中                                    |
+| `async-trait` | `freya-lua-host`、`freya-plugins` | 实现并消费 purr-kit 真实的异步 `Generator`、`Stream` 与 `Tool` trait    | 仅限适配器 crate；Kernel trait 使用手写的对象安全 Future                          |
+| `serde_json`  | `freya-lua-host`、`freya-runtime` | purr-kit 接缝处的工具参数/结果 JSON 与 `HostValue` 转换                 | 值以 `HostValue` 跨边界；Kernel 服务、事件或 DTO 不直接使用序列化值               |
+| `tokio`       | `freya-runtime`                   | 执行 Provider Future、提供真实 Reactor 并唤醒 Realm 等待的 Host Runtime | 仅启用 `rt-multi-thread`、`sync`、`time`、`macros`；不得泄漏进 Kernel 或 Lua Host |
+
+`freya-kernel` 没有第三方依赖。`freya-plugins` 使用 `async-trait` 实现 purr-kit trait。Runtime 在
+独立 Host 线程上拥有 Tokio Runtime，因此在异步上下文中丢弃 `Runtime` 不会 Panic，Provider
+Future 也绝不会运行在 Realm 线程上。
 
 ## purr-kit 集成与 Capability
 

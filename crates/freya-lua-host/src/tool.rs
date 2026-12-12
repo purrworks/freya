@@ -62,6 +62,15 @@ impl LuaTool {
         self.active.store(false, Ordering::Release);
     }
 
+    /// Returns whether this tool may appear in a source listing.
+    ///
+    /// A tool registered while its activation is still loading stays staged:
+    /// the source only lists it after the kernel commits the activation. A
+    /// tool whose activation failed, was replaced or was revoked stays hidden.
+    pub(crate) fn is_listed(&self) -> bool {
+        self.active.load(Ordering::Acquire) && self.runtime.is_active()
+    }
+
     fn ensure_active(&self) -> Result<(), Error> {
         if self.active.load(Ordering::Acquire) && !self.runtime.is_deactivated() {
             Ok(())
@@ -112,7 +121,14 @@ impl Tool for LuaTool {
 /// The tools one Lua package contributes to a purr-kit registry.
 ///
 /// One source may hold the tools of several plugin generations in one app
-/// scope. Revoking a generation makes its tools invisible on the next
+/// scope. A generation's tools are staged here when its package entry loads and
+/// become visible only after the kernel commits that activation; a failed
+/// activation therefore never replaces the tools of the generation it tried to
+/// replace. A listing has at most one tool per name: when a reload publishes a
+/// newer generation for a name, that generation answers and the older one stays
+/// hidden until its own revocation removes it.
+///
+/// Revoking a generation makes its tools invisible on the next
 /// [`Source::list`], which is what makes an unload observable through
 /// [`purr_kit::tool::Registry::refresh`].
 pub struct LuaToolSource {
@@ -159,9 +175,13 @@ impl LuaToolSource {
     }
 
     /// Returns the definitions currently listed by the source.
+    ///
+    /// The result follows the same rules as [`Source::list`]: a staged tool
+    /// whose activation has not committed is absent, and one tool name appears
+    /// at most once even while an older generation drains.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        lock(&self.tools)
-            .values()
+        self.listed()
+            .into_iter()
             .map(|tool| tool.definition.clone())
             .collect()
     }
@@ -169,6 +189,32 @@ impl LuaToolSource {
     /// Returns the source name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns the tools a listing may expose right now.
+    ///
+    /// At most one generation answers to one tool name. The newest listed
+    /// generation wins, so a reload never exposes the old and the new
+    /// definition side by side while the old activation drains.
+    fn listed(&self) -> Vec<Arc<LuaTool>> {
+        let tools = lock(&self.tools);
+        let mut listed: BTreeMap<String, (Generation, Arc<LuaTool>)> = BTreeMap::new();
+        for ((generation, name), tool) in tools.iter() {
+            if !tool.is_listed() {
+                continue;
+            }
+            let newer = match listed.get(name) {
+                Some((current, _)) => generation > current,
+                None => true,
+            };
+            if newer {
+                let _previous = listed.insert(name.clone(), (*generation, Arc::clone(tool)));
+            }
+        }
+        listed
+            .into_values()
+            .map(|(_, tool)| tool)
+            .collect::<Vec<_>>()
     }
 }
 
@@ -179,10 +225,10 @@ impl Source for LuaToolSource {
     }
 
     async fn list(&self) -> purr_kit::Result<Vec<Arc<dyn Tool>>> {
-        let tools = lock(&self.tools);
-        Ok(tools
-            .values()
-            .map(|tool| Arc::clone(tool) as Arc<dyn Tool>)
+        Ok(self
+            .listed()
+            .into_iter()
+            .map(|tool| tool as Arc<dyn Tool>)
             .collect())
     }
 }

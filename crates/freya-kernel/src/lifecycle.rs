@@ -129,11 +129,62 @@ pub(crate) struct Activation {
 /// read metadata it already holds, but it can no longer publish a service,
 /// subscribe to an event or emit one; those paths return
 /// [`KernelErrorCode::StaleGeneration`](crate::KernelErrorCode::StaleGeneration).
+#[derive(Debug)]
 pub(crate) struct ActivationToken {
     owner: OwnerId,
     generation: Generation,
     published: AtomicBool,
     revoked: AtomicBool,
+}
+
+/// A cloneable, read-only view of one activation's commit and revoke state.
+///
+/// A plugin may keep this handle after `Plugin::load` returns and use it to
+/// publish its own projections only after the kernel committed the activation.
+/// A handle obtained during `load` reports
+/// [`is_published`](Self::is_published) as `false` until the activation's
+/// services and subscriptions commit, and a failed or rolled-back activation
+/// never becomes published. Revocation is independent of publication: a
+/// published activation reports [`is_live`](Self::is_live) as `false` once the
+/// kernel revokes it.
+pub struct ActivationHandle {
+    token: Arc<ActivationToken>,
+}
+
+impl ActivationHandle {
+    pub(crate) fn new(token: Arc<ActivationToken>) -> Self {
+        Self { token }
+    }
+
+    /// Returns whether the activation's staged registrations have committed.
+    pub fn is_published(&self) -> bool {
+        self.token.is_published()
+    }
+
+    /// Returns whether the activation is both published and not revoked.
+    pub fn is_live(&self) -> bool {
+        self.token.is_live()
+    }
+}
+
+impl Clone for ActivationHandle {
+    fn clone(&self) -> Self {
+        Self {
+            token: Arc::clone(&self.token),
+        }
+    }
+}
+
+impl std::fmt::Debug for ActivationHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ActivationHandle")
+            .field("owner", &self.token.owner())
+            .field("generation", &self.token.generation())
+            .field("published", &self.token.is_published())
+            .field("revoked", &self.token.is_revoked())
+            .finish()
+    }
 }
 
 impl ActivationToken {

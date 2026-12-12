@@ -117,6 +117,21 @@ list. An undeclared publication fails the mount with `PROVIDE_NOT_DECLARED` and 
 activation back. `Plugin::load` receives that restricted context, and its staged services and event
 subscriptions are published together with the `ACTIVE` transition under one commit, so a failed
 publication leaves neither a visible service, a receiving subscription, nor an active record.
+`PluginContext::activation` exposes a cloneable `ActivationHandle`; it reports the same commit and
+revoke state as the kernel record, so a plugin can keep its own projections, such as a tool listing,
+staged until the commit and hide them again when the activation is revoked.
+
+Publication enforces the same type rule as `Scope::replace`: a staged service that replaces the
+retiring generation must keep its name and Rust type, and a type change fails with
+`SERVICE_TYPE_MISMATCH` before anything is mutated. A reload whose new `provides` set is smaller
+revokes every retired service that is not staged again, and each of those changes advances the
+scope-tree revision, so a removal is observable instead of disappearing silently.
+
+Closing a scope is idempotent across threads. One caller performs the closure; a concurrent caller
+waits until the services, the close hooks and every descendant are finished, so its return means the
+whole subtree is closed. A close hook that calls `close` on the scope being closed returns
+immediately instead of waiting for its own caller; a hook must not close an ancestor that another
+thread is concurrently closing.
 
 Dependency scheduling separates the current activation from the pending operation. A `PluginFactory`
 creates a fresh instance for every activation, retry, reload and restart, so a retried plugin is
@@ -214,6 +229,8 @@ slice owns:
 - `AppInstanceId` and `RunId` identities, distinct from kernel plugin and scope identities.
 - `RuntimeHandle::start_app`, which creates one `Inherit` child scope under the kernel root and
   mounts the app package and its private plugin packages, ordering providers before dependents.
+  Dropping that future mid-mount removes the half-started instance synchronously, revokes its
+  plugins, closes its scope and revokes its tools.
 - `RuntimeHandle::start_run` and `run`, which invoke a Lua app command with a `CallContext` carrying
   the app, instance, run, plugin and cancellation identity.
 - `RuntimeHandle::cancel_run` and `RunHandle::wait`; dropping a run handle or its wait future
@@ -228,8 +245,18 @@ Each app instance owns a purr-kit `Registry` backed by a `LuaToolSource` for tha
 runtime implements `HostDispatcher`: `llm.generate` builds a real purr-kit `ModelRequest` and calls
 the injected `Provider`, while `tools.invoke` builds real `ToolArguments` and calls that instance's
 registry with an empty capability set. Both operations check the caller's identity, require a live
-instance and observe cancellation before and after dispatch. Model and tool calls run on the calling
-realm's owner thread through a parking wait, so no host or other realm is blocked.
+instance and observe cancellation before and after dispatch.
+
+Model calls are handed to a Tokio host executor owned by the runtime, and the realm thread waits on
+a cancellable oneshot for the result. The provider future therefore runs on a Tokio worker with an
+ambient reactor, which is what `reqwest`/`hyper` drivers require; the realm thread parks until
+either the result or the caller's cancellation arrives. Tool dispatch from a Lua package still runs
+on that package's realm thread, because a Lua tool calls back into the realm that dispatched it and
+must receive the structured reentrancy rejection rather than deadlock against an owner thread that
+is already waiting for it. That wait blocks only the dispatching realm. `RuntimeHandle::invoke_tool`
+is a genuinely asynchronous API that awaits the purr-kit future on the caller's executor instead of
+parking its thread. The runtime re-exports `CallContext` and `HostValue`, so a frontend does not
+depend on `freya-lua-host` for the runtime's input and output types.
 
 A successful run publishes one `freya.run.completed` live event in the instance scope. This is not
 an event log: token deltas, message records, projections, jobs, subagents, presentation broker
@@ -270,11 +297,15 @@ registered. The narrow Lua SDK provides:
 Lua services are published as `ServiceKey<dyn LuaService>` and called with an injected
 `CallContext`; notify handlers subscribe to the app scope subtree; app commands are invoked by the
 runtime. `LuaTool` implements purr-kit's `Tool` with an empty `needs` list and `LuaToolSource`
-implements `Source`, so `Registry::refresh` lists and removes Lua tools with their activation. Each
-realm owns its callback registry. Unload or scope close revokes the effect group, stops new calls,
-refreshes the tool source and closes the realm; Lua errors become structured `LuaHostError` values
-with stable codes, and they cross into the kernel as `ADAPTER_FAILED` carrying the `lua-host`
-adapter name, that code and the message.
+implements `Source`, so `Registry::refresh` lists and removes Lua tools with their activation. A
+tool registered by a package entry is staged in its source and becomes listable only after the
+kernel commits that activation; a failed activation therefore cannot replace the definition of the
+generation it tried to replace. One source lists at most one definition per tool name, and the
+newest committed generation answers while an older generation drains. Each realm owns its callback
+registry. Unload or scope close revokes the effect group, stops new calls, refreshes the tool source
+and closes the realm; Lua errors become structured `LuaHostError` values with stable codes, and they
+cross into the kernel as `ADAPTER_FAILED` carrying the `lua-host` adapter name, that code and the
+message.
 
 Not implemented in this slice: Host Trusted and Worker Sandboxed trust modes, a general manifest
 parser, a package-local module loader and cache, Lua coroutines/streams and async continuations,
@@ -323,6 +354,21 @@ plugin managers or separate app instances merely because their rendering technol
 The default agent loop, prompt assembly, tools and compaction are Lua plugins. Chat is a Lua app.
 Research or Automation is a second reference app used to detect accidental chat-specific host
 assumptions.
+
+## Dependency boundaries
+
+Each third-party crate has one owner and one reason to exist:
+
+| Crate         | Owner                             | Reason                                                                                       | Boundary                                                                                             |
+| ------------- | --------------------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `mlua`        | `freya-lua-host`                  | The only Lua 5.4 binding, with the vendored interpreter and the owner-thread realm execution | Must not appear in the kernel, runtime or frontend adapter APIs                                      |
+| `async-trait` | `freya-lua-host`, `freya-plugins` | Implement and consume purr-kit's real async `Generator`, `Stream` and `Tool` traits          | Adapter crates only; kernel traits are hand-written object-safe futures                              |
+| `serde_json`  | `freya-lua-host`, `freya-runtime` | Tool argument/result JSON and `HostValue` conversion at the purr-kit seam                    | Values cross as `HostValue`; no serialized kernel service, event or DTO uses it directly             |
+| `tokio`       | `freya-runtime`                   | The host runtime that executes provider futures with a real reactor and wakes realm waiters  | `rt-multi-thread`, `sync`, `time` and `macros` only; no Tokio type leaks into the kernel or Lua host |
+
+`freya-kernel` has no third-party dependency. `freya-plugins` uses `async-trait` to implement
+purr-kit traits. The runtime owns the Tokio runtime on a dedicated host thread, so dropping a
+`Runtime` from an async context does not panic and a provider future never runs on a realm thread.
 
 ## purr-kit integration and capabilities
 

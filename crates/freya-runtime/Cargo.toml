@@ -12,6 +12,7 @@ freya-lua-host = { path = "../freya-lua-host" }
 freya-plugins = { path = "../freya-plugins" }
 purr-kit = { git = "https://github.com/purrworks/purr-kit", rev = "aa379c65062dfbc21ed55ae1e187669080f369a6", default-features = false }
 serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 [lints]
 workspace = true

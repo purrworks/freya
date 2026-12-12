@@ -19,8 +19,9 @@ use purr_kit::inference::Provider;
 use purr_kit::message::{ToolArguments, ToolDefinition, ToolName};
 use purr_kit::tool::{CapSet, Registry};
 
-use crate::dispatcher::{block_on_cancellable, RuntimeDispatcher};
+use crate::dispatcher::RuntimeDispatcher;
 use crate::error::{RuntimeError, RuntimeErrorCode};
+use crate::executor::HostExecutor;
 use crate::identity::{AppInstanceId, RunId};
 
 /// A cancellable Lua application run.
@@ -34,6 +35,10 @@ pub struct Runtime {
 
 impl Runtime {
     /// Creates a runtime with the default App Managed Lua budget.
+    ///
+    /// The runtime starts its Tokio host executor here, so provider futures
+    /// always have a real reactor even though Lua realms run on plain owner
+    /// threads.
     pub fn new(provider: Provider) -> Self {
         let state = Arc::new(RuntimeState::new(
             provider,
@@ -101,6 +106,7 @@ struct RuntimeInner {
 pub(crate) struct RuntimeState {
     pub(crate) kernel: Kernel,
     pub(crate) provider: Provider,
+    pub(crate) host: HostExecutor,
     pub(crate) instances: Mutex<BTreeMap<KernelName, Arc<AppInstance>>>,
     runs: Mutex<BTreeMap<KernelName, RunRecord>>,
     next_instance: AtomicU64,
@@ -118,6 +124,7 @@ impl RuntimeState {
         Self {
             kernel: Kernel::new(),
             provider,
+            host: HostExecutor::start(),
             instances: Mutex::new(BTreeMap::new()),
             runs: Mutex::new(BTreeMap::new()),
             next_instance: AtomicU64::new(1),
@@ -353,6 +360,48 @@ impl AppStopReport {
     }
 }
 
+/// Removes an app instance whose [`RuntimeHandle::start_app`] future was
+/// dropped before it finished mounting.
+///
+/// The guard runs the synchronous part of [`RuntimeHandle::abort_start`]: mark
+/// the instance stopped, remove it from the active table, revoke its tools and
+/// close its scope. Closing the scope runs the kernel close hook, which removes
+/// every plugin record and revokes its effects synchronously, so an abandoned
+/// mount leaves no instance, plugin record or open scope behind. Effects whose
+/// cleanup needs an await stay in the kernel's pending drains for the next
+/// [`Kernel::drain_pending`](freya_kernel::Kernel::drain_pending).
+struct StartGuard {
+    state: Arc<RuntimeState>,
+    instance: Arc<AppInstance>,
+    armed: bool,
+}
+
+impl StartGuard {
+    fn new(state: Arc<RuntimeState>, instance: Arc<AppInstance>) -> Self {
+        Self {
+            state,
+            instance,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.instance.stopped.store(true, Ordering::Release);
+        let _removed = lock(&self.state.instances).remove(self.instance.id.as_name());
+        self.instance.tool_source.revoke_all();
+        self.instance.scope.close();
+    }
+}
+
 impl RuntimeHandle {
     /// Starts one app and its private plugin packages.
     ///
@@ -361,6 +410,11 @@ impl RuntimeHandle {
     /// required-service cycle between the packages is rejected before any
     /// scope is created. A failure unmounts every package started so far and
     /// closes the app scope.
+    ///
+    /// Dropping this future before it completes removes the half-started
+    /// instance synchronously: its plugins are revoked, its scope is closed and
+    /// its tools are no longer listed. No caller receives an instance identity
+    /// for that abandoned mount.
     pub async fn start_app(
         &self,
         app: LuaPackage,
@@ -413,6 +467,7 @@ impl RuntimeHandle {
             let mut instances = lock(&state.instances);
             let _previous = instances.insert(instance.id.as_name().clone(), Arc::clone(&instance));
         }
+        let mut guard = StartGuard::new(Arc::clone(&state), Arc::clone(&instance));
 
         for (package, is_app) in ordered {
             let factory: Arc<dyn PluginFactory> = if is_app {
@@ -434,12 +489,14 @@ impl RuntimeHandle {
                 Ok(handle) => lock(&instance.mounted).push(handle.plugin()),
                 Err(error) => {
                     self.abort_start(&instance).await;
+                    guard.disarm();
                     return Err(error.into());
                 }
             }
         }
 
         let _refresh = instance.registry.refresh().await;
+        guard.disarm();
         Ok(id)
     }
 
@@ -706,15 +763,11 @@ impl RuntimeHandle {
             RuntimeError::new(RuntimeErrorCode::InvalidArgument, error.to_string())
         })?;
         let capabilities = CapSet::new();
-        let cancellation = Cancellation::new();
-        let content = block_on_cancellable(
-            instance
-                .registry
-                .call(&name, &capabilities.view(), &arguments),
-            &cancellation,
-        )
-        .map_err(|error| RuntimeError::new(RuntimeErrorCode::ToolFailed, error.to_string()))?
-        .map_err(|error| RuntimeError::new(RuntimeErrorCode::ToolFailed, error.to_string()))?;
+        let content = instance
+            .registry
+            .call(&name, &capabilities.view(), &arguments)
+            .await
+            .map_err(|error| RuntimeError::new(RuntimeErrorCode::ToolFailed, error.to_string()))?;
         let text = content.as_text();
         match HostValue::from_json_str(&text, &self.inner.state.value_limits) {
             Ok(value) => Ok(value),
@@ -825,6 +878,79 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), RuntimeErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn dropping_the_start_future_mid_mount_removes_the_instance_plugins_and_scope() {
+        use std::task::{Context, Poll, Waker};
+
+        let generator = match ScriptedGenerator::with_text("scripted/model", "hi") {
+            Ok(generator) => generator,
+            Err(error) => panic!("{error}"),
+        };
+        let runtime = Runtime::new(Provider::new(Arc::new(generator)));
+        let state = Arc::clone(&runtime.handle.inner.state);
+        let app = LuaPackage::new("lua.dropped", "1.0.0").with_source(
+            freya_lua_host::PackageSource::inline(
+                r#"freya.app.command("run", function() return { ready = true } end)"#,
+                "@lua.dropped/init.lua",
+            ),
+        );
+
+        let handle = runtime.handle();
+        let mut start = Box::pin(handle.start_app(app, Vec::new()));
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        assert!(
+            matches!(start.as_mut().poll(&mut context), Poll::Pending),
+            "the first poll must only start the mount"
+        );
+        let scope = {
+            let instances = lock(&state.instances);
+            let instance = instances
+                .values()
+                .next()
+                .unwrap_or_else(|| panic!("the mount did not register its instance"));
+            instance.scope.id()
+        };
+        assert!(
+            !state.kernel.snapshot().plugins().is_empty(),
+            "the mount must have started a plugin record before it is dropped"
+        );
+
+        drop(start);
+
+        assert!(
+            lock(&state.instances).is_empty(),
+            "a dropped start future must remove its instance"
+        );
+        assert!(
+            state.kernel.snapshot().plugins().is_empty(),
+            "a dropped start future must revoke every mounted plugin"
+        );
+        assert!(
+            state.kernel.scope().find_scope(scope).is_err(),
+            "a dropped start future must close the app scope"
+        );
+    }
+
+    #[test]
+    fn dropping_the_runtime_inside_an_async_context_shuts_the_host_executor_down() {
+        let generator = match ScriptedGenerator::with_text("scripted/model", "hi") {
+            Ok(generator) => generator,
+            Err(error) => panic!("{error}"),
+        };
+        let session = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(session) => session,
+            Err(error) => panic!("the test runtime could not start: {error}"),
+        };
+        session.block_on(async {
+            let runtime = Runtime::new(Provider::new(Arc::new(generator)));
+            drop(runtime);
+        });
     }
 
     #[test]

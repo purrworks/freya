@@ -36,7 +36,8 @@
 //!   restarts, waits or deactivates when its provider changes;
 //! - transactional activation with a private child scope under the target
 //!   provider scope, declared-provider publication, staged rollback and atomic
-//!   `ACTIVE` commit;
+//!   `ACTIVE` commit; [`ActivationHandle`] is the read-only commit and revoke
+//!   view a plugin may keep after `Plugin::load` to stage its own projections;
 //! - the [`PluginState`] lifecycle with explicit illegal-transition errors;
 //! - [`KernelSnapshot`], a unified read-only diagnostics view of the scope
 //!   tree, its services, plugin records, pending operations, pending drains,
@@ -118,7 +119,7 @@ pub use kernel::{
     Kernel, KernelDiagnostics, PluginHandle, PluginShutdownReport, ReloadOutcome, SettlementReport,
     UnloadOutcome,
 };
-pub use lifecycle::PluginState;
+pub use lifecycle::{ActivationHandle, PluginState};
 pub use plugin::{
     Plugin, PluginDescriptor, PluginFactory, PluginFactoryFn, PluginFuture, PluginVersion,
     ProviderReplacePolicy, ProviderUnavailablePolicy, ServiceDeclaration,

@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use freya_kernel::{
-    Cancellation, Effect, EventEnvelope, EventHandlerContext, EventKey, Generation, KernelError,
-    Plugin, PluginContext, PluginDescriptor, PluginFactory, PluginFuture, PluginId, PluginVersion,
-    ScopeId, ServiceKey, SubscriptionScope,
+    ActivationHandle, Cancellation, Effect, EventEnvelope, EventHandlerContext, EventKey,
+    Generation, KernelError, Plugin, PluginContext, PluginDescriptor, PluginFactory, PluginFuture,
+    PluginId, PluginVersion, ScopeId, ServiceKey, SubscriptionScope,
 };
 
 use crate::bridge::{CallContext, HostDispatcher};
@@ -43,6 +43,7 @@ pub struct LuaPackageRuntime {
     plugin: PluginId,
     generation: Generation,
     base_context: CallContext,
+    activation: ActivationHandle,
     active: AtomicBool,
 }
 
@@ -53,6 +54,7 @@ impl LuaPackageRuntime {
         plugin: PluginId,
         generation: Generation,
         base_context: CallContext,
+        activation: ActivationHandle,
     ) -> Self {
         Self {
             realm,
@@ -60,6 +62,7 @@ impl LuaPackageRuntime {
             plugin,
             generation,
             base_context,
+            activation,
             active: AtomicBool::new(true),
         }
     }
@@ -75,8 +78,15 @@ impl LuaPackageRuntime {
     }
 
     /// Returns whether this runtime still accepts callbacks.
+    ///
+    /// A runtime that finished loading but whose activation has not committed
+    /// yet is not active: its staged services and tool listing must stay
+    /// invisible until the kernel publishes the activation.
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire) && !self.realm.is_closed() && !self.realm.is_failed()
+        self.active.load(Ordering::Acquire)
+            && self.activation.is_live()
+            && !self.realm.is_closed()
+            && !self.realm.is_failed()
     }
 
     pub(crate) fn is_deactivated(&self) -> bool {
@@ -274,27 +284,32 @@ pub struct LuaPluginFactory {
 #[derive(Default)]
 struct RuntimeSlot {
     runtimes: BTreeMap<Generation, Arc<LuaPackageRuntime>>,
-    current: Option<Generation>,
 }
 
 impl RuntimeSlot {
     fn set(&mut self, generation: Generation, runtime: Arc<LuaPackageRuntime>) {
         let _previous = self.runtimes.insert(generation, runtime);
-        self.current = Some(generation);
     }
 
     fn clear(&mut self, generation: Generation) {
         if let Some(runtime) = self.runtimes.remove(&generation) {
             runtime.deactivate();
         }
-        if self.current == Some(generation) {
-            self.current = self.runtimes.keys().next_back().copied();
-        }
     }
 
+    /// Returns the newest runtime a caller may use.
+    ///
+    /// A generation that finished loading but whose activation has not
+    /// committed is not active, so a reload keeps serving the previous
+    /// generation until the new one commits. The tracked newest runtime is the
+    /// fallback once nothing is active, which preserves the structured
+    /// `REALM_CLOSED` error for a stopped package.
     fn current(&self) -> Option<Arc<LuaPackageRuntime>> {
-        self.current
-            .and_then(|generation| self.runtimes.get(&generation).cloned())
+        self.runtimes
+            .values()
+            .rev()
+            .find(|runtime| runtime.is_active())
+            .cloned()
             .or_else(|| self.runtimes.values().next_back().cloned())
     }
 }
@@ -334,11 +349,11 @@ impl LuaPluginFactory {
         self
     }
 
-    /// Returns the current generation's runtime, if this package is loaded.
+    /// Returns the newest usable generation's runtime, if this package is loaded.
     ///
-    /// A reload keeps the previous generation's runtime active until that
-    /// activation is stopped, because the kernel keeps the old generation
-    /// serving while the new one is loading.
+    /// A reload keeps the previous generation's runtime serving while the new
+    /// one loads; the new runtime answers only after the kernel commits its
+    /// activation, and the old one stops on the reload's drain.
     pub fn package_runtime(&self) -> Option<Arc<LuaPackageRuntime>> {
         lock(&self.runtime).current()
     }
@@ -423,6 +438,7 @@ impl LuaPlugin {
             plugin_id.clone(),
             generation,
             base_context.clone(),
+            context.activation(),
         ));
         lock(&self.runtime).set(generation, Arc::clone(&runtime));
         self.generation = Some(generation);
