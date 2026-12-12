@@ -1,12 +1,22 @@
 //! Application and run supervision for Freya hosts.
 //!
-//! This crate owns app installation and lifecycle, app instances, runs,
-//! durable event logs, projections, guarded tool dispatch and UI broker
-//! authorization. It drives the kernel and the Lua host through their public
-//! contracts without accessing Lua state directly.
+//! The runtime owns app instances, runs and the composition root that binds
+//! the kernel, the Lua host and purr-kit. It is UI-independent: Tauri, WebView,
+//! DOM and terminal-rendering types do not belong here.
 //!
-//! The crate is UI-independent: Tauri, WebView and DOM types do not belong
-//! here. It may depend on `freya-kernel` and `freya-lua-host`.
-//!
-//! The crate currently contains no runtime API. It establishes the workspace
-//! boundary and the dependency direction that later milestones implement.
+//! The implemented vertical slice starts an app package and ordered private
+//! plugin packages in their own kernel scope, runs Lua commands with a
+//! [`CallContext`], dispatches model and tool calls
+//! through purr-kit, publishes live run events and removes every registration
+//! when an instance stops. Durable event logs, projections, jobs, subagents,
+//! frontend brokers and the full profile system remain later milestones.
+
+mod dispatcher;
+mod error;
+mod identity;
+mod runtime;
+
+pub use error::{RuntimeError, RuntimeErrorCode};
+pub use freya_lua_host::CallContext;
+pub use identity::{AppInstanceId, RunId};
+pub use runtime::{AppStopReport, RunFuture, RunHandle, RunOutcome, Runtime, RuntimeHandle};

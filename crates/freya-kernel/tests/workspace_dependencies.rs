@@ -150,9 +150,30 @@ fn assert_dependencies(crate_name: &str, expected: &[&str]) {
 fn workspace_crates_use_only_the_permitted_dependency_directions() {
     assert_workspace_members();
     assert_dependencies("freya-kernel", &[]);
-    assert_dependencies("freya-lua-host", &["freya-kernel"]);
-    assert_dependencies("freya-runtime", &["freya-kernel", "freya-lua-host"]);
-    assert_dependencies("freya-plugins", &["freya-kernel"]);
+    assert_dependencies(
+        "freya-lua-host",
+        &[
+            "async-trait",
+            "freya-kernel",
+            "mlua",
+            "purr-kit",
+            "serde_json",
+        ],
+    );
+    assert_dependencies(
+        "freya-runtime",
+        &[
+            "freya-kernel",
+            "freya-lua-host",
+            "freya-plugins",
+            "purr-kit",
+            "serde_json",
+        ],
+    );
+    assert_dependencies(
+        "freya-plugins",
+        &["async-trait", "freya-kernel", "purr-kit"],
+    );
 }
 
 #[test]
@@ -179,6 +200,24 @@ fn workspace_crates_inherit_the_workspace_lint_configuration() {
         assert!(
             table_has_value(&manifest, "package", "publish", "false"),
             "{crate_name} must not be publishable while it is only a scaffold"
+        );
+    }
+}
+
+#[test]
+fn workspace_crates_share_the_verified_msrv() {
+    let root = read_root_manifest();
+    assert!(table_has_value(
+        &root,
+        "workspace.package",
+        "rust-version",
+        "1.90"
+    ));
+    for crate_name in WORKSPACE_CRATES {
+        let manifest = read_manifest(crate_name);
+        assert!(
+            table_has_value(&manifest, "package", "rust-version.workspace", "true"),
+            "{crate_name} must inherit the workspace rust-version"
         );
     }
 }

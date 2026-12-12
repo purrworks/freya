@@ -2,11 +2,16 @@
 name = "freya-lua-host"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
+async-trait = "0.1"
 freya-kernel = { path = "../freya-kernel" }
+mlua = { version = "0.12.3", features = ["lua54", "vendored", "async", "send"] }
+purr-kit = { git = "https://github.com/purrworks/purr-kit", rev = "aa379c65062dfbc21ed55ae1e187669080f369a6", default-features = false }
+serde_json = "1"
 
 [lints]
 workspace = true

@@ -1,0 +1,233 @@
+//! purr-kit tool and source adapters for Lua package callbacks.
+//!
+//! A source-listed Lua tool declares no purr-kit capability: its authority is
+//! the runtime's guarded dispatcher, not a `Binding`. The registry still owns
+//! the listing, call routing and refresh semantics.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use freya_kernel::Generation;
+use purr_kit::message::{Content, ToolArguments, ToolDefinition, ToolName};
+use purr_kit::tool::{Binding, Source, Tool};
+use purr_kit::{Error, ErrorKind};
+
+use crate::bridge::CallContext;
+use crate::error::{LuaHostError, LuaHostErrorCode};
+use crate::plugin::LuaPackageRuntime;
+use crate::value::{HostValue, ValueLimits};
+
+/// One Lua callback exposed as a purr-kit tool.
+pub(crate) struct LuaTool {
+    definition: ToolDefinition,
+    runtime: Arc<LuaPackageRuntime>,
+    callback: u64,
+    active: AtomicBool,
+    context: CallContext,
+    value_limits: ValueLimits,
+}
+
+impl LuaTool {
+    /// Creates a tool endpoint.
+    ///
+    /// A definition that is not a valid purr-kit tool is rejected before the
+    /// endpoint exists.
+    pub(crate) fn new(
+        definition: ToolDefinition,
+        runtime: Arc<LuaPackageRuntime>,
+        callback: u64,
+        context: CallContext,
+        value_limits: ValueLimits,
+    ) -> Result<Self, LuaHostError> {
+        definition.validate().map_err(|error| {
+            LuaHostError::new(
+                LuaHostErrorCode::RegistrationInvalid,
+                format!("a Lua tool definition is invalid: {error}"),
+            )
+        })?;
+        Ok(Self {
+            definition,
+            runtime,
+            callback,
+            active: AtomicBool::new(true),
+            context,
+            value_limits,
+        })
+    }
+
+    /// Stops accepting new calls. Already running calls finish in the realm.
+    pub(crate) fn deactivate(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn ensure_active(&self) -> Result<(), Error> {
+        if self.active.load(Ordering::Acquire) && !self.runtime.is_deactivated() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::Cancelled,
+                "the Lua tool is no longer registered",
+            ))
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for LuaTool {
+    fn definition(&self) -> ToolDefinition {
+        self.definition.clone()
+    }
+
+    async fn execute(
+        &self,
+        _binding: Binding<'_>,
+        arguments: &ToolArguments,
+    ) -> purr_kit::Result<Content> {
+        self.ensure_active()?;
+        if self.runtime.is_on_owner_thread() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "a Lua tool cannot be invoked reentrantly from its own realm",
+            ));
+        }
+        let arguments =
+            HostValue::from_json_str(arguments.raw(), &self.value_limits).map_err(tool_error)?;
+        let result = self
+            .runtime
+            .call_callback(self.callback, arguments, self.context.clone())
+            .await
+            .map_err(tool_error)?;
+        let text = serde_json::to_string(&result.to_json()).map_err(|error| {
+            Error::new(
+                ErrorKind::Internal,
+                format!("a Lua tool result is not valid JSON: {error}"),
+            )
+        })?;
+        Ok(Content::text(text))
+    }
+}
+
+/// The tools one Lua package contributes to a purr-kit registry.
+///
+/// One source may hold the tools of several plugin generations in one app
+/// scope. Revoking a generation makes its tools invisible on the next
+/// [`Source::list`], which is what makes an unload observable through
+/// [`purr_kit::tool::Registry::refresh`].
+pub struct LuaToolSource {
+    name: String,
+    tools: Mutex<BTreeMap<(Generation, String), Arc<LuaTool>>>,
+}
+
+impl LuaToolSource {
+    /// Creates an empty source with a stable report name.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            tools: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Adds one tool under its owning generation.
+    pub(crate) fn register(&self, generation: Generation, tool: Arc<LuaTool>) {
+        let name = tool.definition.name.as_str().to_owned();
+        let _previous = lock(&self.tools).insert((generation, name), tool);
+    }
+
+    /// Removes every tool owned by `generation` and deactivates held handles.
+    pub(crate) fn revoke(&self, generation: Generation) {
+        let mut tools = lock(&self.tools);
+        let keys = tools
+            .keys()
+            .filter(|(owner, _)| *owner == generation)
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(tool) = tools.remove(&key) {
+                tool.deactivate();
+            }
+        }
+    }
+
+    /// Removes every tool in this source.
+    pub fn revoke_all(&self) {
+        let removed = std::mem::take(&mut *lock(&self.tools));
+        for tool in removed.into_values() {
+            tool.deactivate();
+        }
+    }
+
+    /// Returns the definitions currently listed by the source.
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        lock(&self.tools)
+            .values()
+            .map(|tool| tool.definition.clone())
+            .collect()
+    }
+
+    /// Returns the source name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+#[async_trait]
+impl Source for LuaToolSource {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn list(&self) -> purr_kit::Result<Vec<Arc<dyn Tool>>> {
+        let tools = lock(&self.tools);
+        Ok(tools
+            .values()
+            .map(|tool| Arc::clone(tool) as Arc<dyn Tool>)
+            .collect())
+    }
+}
+
+/// Builds the purr-kit definition for a registration batch entry.
+pub(crate) fn tool_definition(
+    name: &str,
+    description: &str,
+    input_schema: serde_json::Value,
+) -> Result<ToolDefinition, LuaHostError> {
+    let name = ToolName::new(name).map_err(|error| {
+        LuaHostError::new(
+            LuaHostErrorCode::RegistrationInvalid,
+            format!("a Lua tool name is invalid: {error}"),
+        )
+    })?;
+    let definition = ToolDefinition {
+        name,
+        description: description.to_owned(),
+        input_schema,
+    };
+    definition.validate().map_err(|error| {
+        LuaHostError::new(
+            LuaHostErrorCode::RegistrationInvalid,
+            format!("a Lua tool definition is invalid: {error}"),
+        )
+    })?;
+    Ok(definition)
+}
+
+fn tool_error(error: LuaHostError) -> Error {
+    let kind = match error.code() {
+        LuaHostErrorCode::Cancelled | LuaHostErrorCode::RealmClosed => ErrorKind::Cancelled,
+        LuaHostErrorCode::ValueInvalid | LuaHostErrorCode::ValueLimitExceeded => ErrorKind::Invalid,
+        LuaHostErrorCode::InstructionLimit
+        | LuaHostErrorCode::MemoryLimit
+        | LuaHostErrorCode::RealmFailed => ErrorKind::Unavailable,
+        _ => ErrorKind::Internal,
+    };
+    Error::new(kind, error.to_string())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}

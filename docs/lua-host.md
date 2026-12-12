@@ -5,8 +5,13 @@
   <a href="CN/lua-host.md">简体中文</a>
 </p>
 
-Status: target design. The `freya-lua-host` crate boundary exists, but none of the Lua host APIs or
-behaviour in this document is implemented yet.
+Status: target design with an implemented first slice. App Managed realms, bounded Lua package
+loading, `HostValue`, the narrow `freya.context` / `freya.events` / `freya.tools` / `freya.llm` /
+`freya.app` SDK, service and notify registration, purr-kit tool listing and instruction/memory
+limits exist. Host Trusted and Worker Sandboxed modes, the general module loader, coroutine/stream
+async continuations, storage/network/process capabilities, UI, projections, jobs, subagents and the
+rest of the target SDK are not implemented. The runtime and architecture documents describe the
+implemented vertical slice precisely.
 
 This document owns the design of `freya-lua-host`: the boundary between Rust's authority and Lua's
 application behaviour. The higher-level application architecture remains in
@@ -48,9 +53,10 @@ The Lua host must not grow a second service registry, plugin manager or capabili
 ## Responsibility boundaries
 
 ```text
-Tauri and TypeScript
-  |-- desktop windows and trusted workspace
-  |-- sandboxed app and plugin UI
+Frontend adapters
+  |-- Tauri desktop windows and trusted TypeScript workspace
+  |-- planned TUI rendering through direct Rust calls
+  |-- sandboxed desktop web UI
   |
   v
 freya-runtime
@@ -453,7 +459,8 @@ Opaque handles cannot be forged by constructing similar Lua tables.
 
 ## Apps, instances and UI
 
-An app may contain a Lua host half and an optional TypeScript web half:
+An app may contain a Lua host half, frontend-neutral semantic UI contributions and an optional
+TypeScript web half:
 
 ```text
 research-app/
@@ -463,13 +470,16 @@ research-app/
 ```
 
 They share package identity, version and logical lifecycle, but not a JavaScript or Lua realm. The
-web half remains sandboxed and uses the runtime broker.
+web half remains sandboxed and uses the runtime broker on the desktop frontend.
 
-Lua apps do not manipulate the DOM. They register descriptors for pages, panels, commands, tool
-renderers, settings and approval handlers. The broker attaches unforgeable app and instance identity
-to UI calls and revokes them during unload.
+Lua apps do not manipulate the DOM or terminal backends. They register descriptors for pages,
+panels, commands, tool renderers, settings and approval handlers. Semantic descriptors are
+frontend-neutral; an optional TypeScript bundle is explicitly desktop-only and is never executed by
+the TUI. Packages declare supported frontend capabilities and any semantic fallback. The broker
+attaches unforgeable app and instance identity to UI calls and revokes them during unload.
 
-Generic platform operations use app-independent Tauri commands:
+Generic platform operations are app-independent across frontends. The Tauri adapter maps them to
+commands and channels; the TUI calls the same runtime contract directly:
 
 ```text
 list_apps
@@ -591,7 +601,8 @@ errors. A plugin stuck in `PENDING` must be diagnosable without reading its sour
 4. **Service bridge**: `provide` / `inject`, scoped proxies, generations and dependent reload.
 5. **Tool and model slice**: one Lua tool, a fake provider and a Lua default loop.
 6. **App runtime**: apps, instances, runs, generic event logs and projections.
-7. **Tauri integration**: generic app commands, Channels and the TypeScript chat UI.
+7. **Frontend integration**: generic app operations and streams, the Tauri reference UI and a
+   frontend-neutral semantic UI contract that a later TUI can consume without changing the host.
 8. **Capability completion**: CallContext propagation, storage isolation and delegated authority.
 9. **Second reference app**: Research or Automation to prove the runtime is not chat-specific.
 10. **Worker realms**: separate-process isolation only when untrusted apps earn the requirement.
@@ -606,8 +617,9 @@ Lua chat app
   -> fake LLM provider
   -> Lua tool
   -> Rust capability check
-  -> Tauri Channel
-  -> TypeScript UI
+  -> runtime stream
+  -> Tauri reference UI
+  -> later TUI through the same runtime contract
   -> unload the plugin
   -> verify tools, events, tasks and UI authority disappear
 ```

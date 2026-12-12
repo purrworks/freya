@@ -5,21 +5,32 @@
   <a href="architecture.md">简体中文</a>
 </p>
 
-本文描述 freya 正在朝之构建的架构。Workspace 和 Crate 边界已经存在，但下述服务与执行行为
-尚未实现。代码继续落地后，本文必须描述真实的目录和契约，而不是继续描述计划。
+本文描述 freya 正在朝之构建的架构，以及已经落地的垂直切片。Kernel 实现了类型化、带作用域的
+服务注册表、服务 Lease、可逆 Effect、带每次激活私有子 Scope 的事务化插件激活、服务声明的发布
+校验、带 Pending Operation 与 Provider 变化策略的依赖调度、有作用域实时事件、可取消且可恢复的
+Drain 与 Shutdown、Panic 隔离，以及带 `cancel_pending` 与 `settle_pending` 的
+`mount` / `unload` / `reload` Supervisor。`freya-lua-host` 在有界 Owner 线程上运行 App Managed Lua
+5.4 包，并暴露窄范围 Lua SDK。`freya-runtime` 启动 AppInstance 与 Run，通过 purr-kit 分发
+模型和工具调用，并在停止时移除 Instance 注册。前端适配器、持久 EventLog、Projection、Job、
+Subagent、Worker Sandbox 和通用 Package/Profile 系统尚未实现。代码继续落地后，本文必须描述
+真实的目录和契约，而不是继续描述计划。
 
-Freya 是本地 AI 应用平台，不是限定 Persona 的 Agent 或 CLI。**Rust + purr-kit + Tauri**
-构成宿主和能力基础；**Lua 5.4** 实现应用与应用层插件；**TypeScript** 实现受信任桌面工作台
-和沙箱化 Web UI。
+Freya 是本地 AI 应用平台，不是限定 Persona 的 Agent 或 CLI。**Rust + purr-kit** 构成 UI 无关
+的宿主和能力基础；**Lua 5.4** 实现应用与应用层插件；**Tauri 2 + TypeScript** 提供一种桌面
+前端；规划中的 **TUI** 提供另一种。任何前端都不是平台特权组合根。
 
 ## 分层
 
 ```text
-Tauri 2 桌面外壳
-  |-- 受信任 TypeScript 工作台与 App Launcher
-  |-- 沙箱化 TypeScript / JavaScript App 和插件 UI
+可替换前端适配器
+  |-- Tauri 2 桌面端
+  |     |-- 受信任 TypeScript 工作台与 App Launcher
+  |     `-- 沙箱化 TypeScript / JavaScript Web UI
   |
-  | 带版本 Commands / Channels / Events
+  `-- TUI（规划中）
+        `-- 通过直接 Rust 调用进行终端渲染
+  |
+  | 共享 RuntimeHandle、带版本 DTO 和有序流
   v
 freya-runtime
   |-- AppManager / AppInstance / Run
@@ -51,7 +62,8 @@ purr-kit
 
 核心边界：
 
-> Rust 拥有权限、生命周期和执行；Lua 拥有应用行为；TypeScript 拥有 Web 展示。
+> Rust 拥有权限、生命周期和执行；Lua 拥有应用行为；可替换前端拥有展示。Tauri 与 TUI 消费
+> 同一应用契约，任何前端都不拥有 App 逻辑。
 
 ## 平台对象模型
 
@@ -84,6 +96,76 @@ Conversation Session 和 Persona 属于 Chat App，不是平台顶层组合模�
 - Generation 与 Lease，避免替换时释放仍被旧调用使用的服务。
 - 有作用域的实时事件和可诊断生命周期。
 
+已实现的 Kernel 切片覆盖服务、依赖、生命周期、激活、Effect、事件与 Generation/Lease 职责。
+
+插件、服务、事件与版本身份使用共享的 `KernelName`：内建插件可保留静态字面量与 `const`
+服务/事件 Key，动态安装的 Package 可从 `String` 或 `Arc<str>` 创建同一身份。文本相同的静态
+与拥有型名称语义相等；注册表、依赖图、事件索引与诊断都使用这一表示，动态 Package 无需
+leak 或 intern 名称来获得 `'static`。
+
+每次激活在目标 Provider Scope 下拥有私有子 Scope：`PluginContext` 把私有注册留在该子 Scope，
+只发布 Descriptor `provides` 中声明的服务；未声明的发布会以 `PROVIDE_NOT_DECLARED` 使挂载失败
+并整体回滚。`Plugin::load` 接收这一受限上下文，暂存的服务与事件订阅和 `ACTIVE` 转换在同一个
+Commit 内发布，因此发布失败既不会留下可见服务，也不会留下仍在接收事件的订阅或 Active 记录。
+
+依赖调度把当前 Activation 与 Pending Operation 分开。`PluginFactory` 为每次激活、重试、Reload
+与 Restart 创建新实例，重试不会复用已执行过 `load` 的 `Plugin`。必需服务缺失时 Operation 处于
+`PENDING`，记录报告缺失的声明与 `PendingReason`，并通过一个 Waiter 接收 Scope 树中任何注册的
+唤醒，无论该注册来自其他插件还是宿主直接调用 `Scope::register`。类型冲突、被 Scope 隔离隐藏的
+Provider、自依赖与强依赖环会立即以 `SERVICE_TYPE_MISMATCH`、`SERVICE_OUTSIDE_SCOPE`、
+`SELF_DEPENDENCY` 或 `DEPENDENCY_CYCLE` 失败。`load` 期间依赖消失会回滚暂存集合并让 Operation
+重新 `PENDING`；真正的加载错误进入 `FAILED` 且不会自动重试。Reload 与 Restart 在新 Generation
+发布前保持旧 Generation 服务，每个插件同时只能有一个 Operation。Descriptor 策略决定依赖者在必需
+Provider 被替换或消失时的行为：保留、按最新 Generation 重启一次、转为 Pending 或停用；Optional
+注入不参与上述任何动作。
+
+插件记录按 `(Provider Scope, PluginId)` 定位，因此同一 Package 可分别部署到 Sibling App Scope。
+`mount_in`、`reload_in`、`unload_in` 与 `cancel_pending_in` 指定 Kernel Scope 树中的一个存活
+Scope；根 Scope 的 `mount`、`reload`、`unload` 与 `cancel_pending` 仍是便捷入口。依赖校验、
+Pending 原因与 Provider 策略只使用目标 Scope 可见的服务与该 Scope 拥有的声明；外部或已关闭
+Scope 返回 `SCOPE_NOT_FOUND`；Scope 关闭会取消其 Pending Operation，并撤销其 Activation、
+服务与订阅，不影响 Root 或 Sibling。`PendingOperation`、`PluginHandle`、依赖步骤与 Shutdown
+报告都会报告目标 Scope。插件记录持有目标 Provider Scope 的句柄，因此宿主丢弃 Scope 句柄后，
+Pending 记录仍能被父级 Close 找到并清理。调用方丢弃 `mount_in` 或 `reload_in` Future 会取消该
+Future 启动的 Operation：Pending Mount 被移除，Reload 的当前 Generation 继续服务，已加载但
+未提交的 Generation 不会迟到发布。Kernel 不声称能中断插件在 Load Future 之外启动的工作。
+
+实时事件由名称、Payload 类型与分发模式共同确定。Notify、Transform 与 Intercept 链按订阅顺序串行
+执行，慢 Handler 形成背压而不是隐藏任务。订阅默认隔离到精确 Scope，需显式选择 Subtree；关闭
+Scope 会撤销挂载于其上的订阅。订阅在加载期暂存，与服务同一次 Commit 发布，随 EffectGroup 或句柄
+Drop 撤销，并通过 Handler Lease Drain，运行中的 Handler 未完成时不会声称已清理。事件身份、Scope、
+Owner、Generation、序号与 Trace 随 Envelope 传递，重入与嵌套深度按 Key 设上限，取消在 Handler
+之间生效且不声称能中断正在运行的 Handler。
+
+替换 Generation 时，旧句柄与 Lease 保持有效，旧 EffectGroup 按注册逆序 Drain。同一个 Group 的
+多个并发 Drain 中只有一者驱动清理，其余等待并拿到相同的最终报告，每个清理回调只执行一次。
+unload/reload、`drain_pending`、`settle_pending` 与 `shutdown` 接受可选 Cancellation；被取消的
+Drain 会把已 Revoke 的 Group 留在 Kernel 的 Pending Drain 中，以 `DRAIN_CANCELLED` 报告仍存活的
+Lease 数，后续 Drain 或 Shutdown 在 Lease 释放后完成清理。被取消的 Shutdown 可恢复，并继续拒绝
+新的 Mount 与 Emit；前一次 Shutdown 尚未 Stop/Drain 完成时，第二次调用会等待而不是假报完成。
+`Drop` 只 Revoke 并记录 `DRAIN_SKIPPED` 诊断。
+
+Plugin Factory、Load/Stop Hook 与事件 Handler 都经 `catch_unwind` 调用。Panic 会变成
+`PLUGIN_PANICKED` 或 `EVENT_HANDLER_PANICKED`，且不会把 Payload 复制进错误：Load Panic 回滚并
+标记 `FAILED`，Reload Panic 保留旧 Generation，Stop Panic 被记录后继续 Drain，Transform 或
+Intercept Panic 停止链并 Fail Closed。Handler 需要卸载自身激活时，通过
+`EventHandlerContext` 提交请求，Kernel 在分发返回、Handler Lease 释放后执行 Unload；在 Handler
+中同步卸载自己的 Owner 会等待该 Lease，因此不受支持。
+
+Kernel 不拥有 Executor，因此 `mount` 与 `reload` 驱动调用者请求的 Operation，并顺带推进因此就绪
+的其余 Operation；宿主直接修改服务或在 Kernel 调用之外观察到 Provider 恢复时，调用
+`settle_pending` 驱动剩余 Restart。Drain 与 Shutdown 都没有 Kernel 定时器，超时策略由上层
+Supervisor 负责。Cancellation Token 支持多个并发 Waiter，各自注册并移除自己的 Waker。
+
+`Kernel::snapshot` 返回一个只读的 `KernelSnapshot`：Scope 树及每个 Scope 拥有的服务、
+每个 `(Scope, Plugin)` 记录的当前 Generation 与 Pending Operation、每个仍在等待 Drain 的已撤销
+EffectGroup、实时事件订阅和 Shutdown 阶段。采集期间持有 Kernel Commit 锁读取插件记录，因此同一
+记录只会贡献一个 Generation 与它的 Pending Operation，不会混合不同 Generation。返回值拥有全部
+数据，不持有 Kernel 锁、插件记录、服务值、事件 Payload 或 Panic Payload，因此 Kernel 继续
+Mount、Reload、Unload 时快照仍然可读。Pending Operation 报告缺失声明及其 `PendingReason`；
+Pending Drain 报告来源、尚未执行的清理和阻塞它的活跃 Lease 数，Supervisor 因此能解释
+Pending、Drain 或 Shutdown 为何等待。
+
 子 Scope 可以表示 App 或 Instance，但这些词汇仍属于 Runtime。Scope 可见性不能替代
 Capability 授权。
 
@@ -91,38 +173,65 @@ Capability 授权。
 
 ## Runtime
 
-`freya-runtime` 拥有应用用例和执行身份：
+`freya-runtime` 是 UI 无关的组合根和执行监督层。已实现切片拥有：
 
-- 通过 Host Package Service 安装、启动和停止 App。
-- AppInstance 与 Run 监督、取消和 deadline。
-- 通用持久 EventLog 和带版本 Projection。
-- UI Broker 和 App 私有存储命名空间。
-- 携带完整 CallContext 的 Guarded Tool Dispatcher。
-- Job 与 Subagent 服务。
-- 供 Tauri 和未来适配器使用的带版本 DTO。
+- `Runtime` 与可克隆的 `RuntimeHandle`。
+- `AppInstanceId` 与 `RunId`，与 Kernel 的 Plugin、Scope 标识分开。
+- `RuntimeHandle::start_app`：在 Kernel Root 下创建一个 `Inherit` 子 Scope，按 Provider 先于
+  依赖方的顺序挂载 App 包与私有 Plugin 包。
+- `RuntimeHandle::start_run` 与 `run`：携带 App、Instance、Run、Plugin 和取消身份的
+  `CallContext` 调用 Lua App Command。
+- `RuntimeHandle::cancel_run` 与 `RunHandle::wait`：放弃 Run Handle 或 Wait Future 会取消 Run，
+  丢弃迟到的 Lua 结果。
+- `RuntimeHandle::stop_app`：取消该 Instance 的活跃 Run，逆序卸载包、关闭 App Scope、Drain 已撤销
+  Effect、刷新 Instance 的 purr-kit Registry，并报告是否仍列出工具。
+- 垂直切片与测试使用的 `call_service`、`invoke_tool`、`tool_definitions`、`emit` 和
+  `app_runtime`。
 
-Runtime 驱动 Kernel 和 Lua Host，但不直接访问 Lua State，也不实现默认 Agent Loop、Prompt
-策略或 App 专属工作流。
+每个 AppInstance 拥有一个 purr-kit `Registry`，由该 Instance 的 `LuaToolSource` 提供工具。
+Runtime 实现 `HostDispatcher`：`llm.generate` 构造真实 purr-kit `ModelRequest` 并调用注入的
+`Provider`，`tools.invoke` 构造真实 `ToolArguments` 并调用该 Instance 的 Registry（空
+Capability 集）。两者都在分发前后检查调用者身份、Instance 存活状态与取消。模型和工具调用在
+调用方 Realm 的 Owner 线程上通过停车等待执行，不会阻塞 Host 或其他 Realm。
+
+成功 Run 会在 Instance Scope 发布一次 `freya.run.completed` 实时事件。它不是 EventLog：Token
+Delta、消息记录、Projection、Job、Subagent、Presentation Broker 授权、App 存储和审批处理仍是
+后续里程碑。Runtime 不实现默认 Agent Loop 或 App 专属工作流。
 
 ## Lua Host
 
-`freya-lua-host` 拥有 Lua 5.4 执行桥，完整语义见 [Lua Host 设计](lua-host.md)。
+`freya-lua-host` 拥有 Lua 5.4 执行桥。完整目标语义见 [Lua Host 设计](lua-host.md)；当前实现
+只覆盖 App Managed。
 
-核心职责：
+每次 Plugin 激活在独立 Owner 线程上获得一个 Lua Realm。命令通过有界
+`std::sync::mpsc` 队列进入，通过通知槽完成；调用方不接触 Lua State，异步 Future 也不会自旋
+等待。Realm 加载显式标准库白名单（table、string、math、utf8、coroutine），移除 `io`、`os`、
+`debug`、`package`、`require`、字节码/文本加载器以及 `dofile`/`loadfile`，并设置内存限制和
+指令 Hook。指令或内存耗尽只终止该 Realm，其他 Realm 仍可用。
 
-- 每个 Lua Realm 一个 Owner 和有界调度器。
-- 包级模块加载和按 Generation 隔离的模块缓存。
-- Host Trusted、App Managed 和 Worker Sandboxed 信任模式。
-- Rust 拥有的注册和 Callback 清理。
-- 受检查的同 Realm 与跨 Realm 服务调用。
-- 可取消异步 Host Function 和有界 Stream Handle。
-- HostValue 转换、Schema、资源限制和诊断。
-- Context、App、事件、工具、模型、存储、Projection、UI、Job 和 Subagent 的 Lua SDK。
+跨边界唯一值模型是 `HostValue`：Null、Bool、Integer、有限 Float、UTF-8 String、顺序 Array 和
+字符串键 Map，并受深度、条目数与字符串长度限制。循环引用、混合或稀疏表、Function、Userdata、
+Thread 和非有限数字都会被拒绝。
 
-受信任 Host 插件可以共享 Realm 进行组合；App 默认使用独立 Realm。Effect 隔离不是 App 间
-安全边界。
+运行时构造的 `LuaPackage` 携带包 ID、版本、入口源码或文件路径，以及声明的提供/依赖服务名。
+`LuaPluginFactory` 把它变成 Kernel `PluginFactory`；`Plugin::load` 启动 Realm、执行入口并发布
+入口注册的内容。窄范围 Lua SDK 提供：
 
-Lua App 不访问 Tauri、DOM 或裸 purr-kit 对象，只调用有作用域的 Host API。
+- `freya.context.register_service(name, callback)`。
+- `freya.events.on(name, callback)`，Payload 为 `HostValue`，并带事件身份元数据。
+- `freya.tools.register(definition, callback)` 与 `freya.tools.invoke(name, arguments)`。
+- `freya.llm.generate(request)`。
+- `freya.app.command(name, callback)`。
+
+Lua 服务以 `ServiceKey<dyn LuaService>` 发布，并用注入的 `CallContext` 调用；Notify Handler
+订阅 App Scope 子树；App Command 由 Runtime 调用。`LuaTool` 实现 purr-kit `Tool` 且 `needs`
+为空，`LuaToolSource` 实现 `Source`，因此 `Registry::refresh` 会随激活列出和移除 Lua 工具。
+每个 Realm 拥有自己的 Callback Registry。Unload 或 Scope Close 会撤销 EffectGroup、停止新调用、
+刷新 Tool Source 并关闭 Realm；Lua 错误转换为带稳定 Code 的结构化 `LuaHostError`。
+
+本切片未实现：Host Trusted 与 Worker Sandboxed 信任模式、通用 Manifest 解析器、包级模块加载器
+与缓存、Lua Coroutine/Stream 异步续体、存储/网络/进程 Capability、UI 贡献、Projection、Job、
+Subagent、审批 Handler 以及目标 SDK 的其余部分。
 
 ## App 与 Plugin 共用 Lua 基础
 
@@ -140,8 +249,24 @@ research-app/
   `-- web/index.tsx
 ```
 
-两个半部共享包身份、版本和逻辑生命周期，但不共享 JavaScript 或 Lua Realm。Web 半部使用
-沙箱化 Runtime Broker。
+两个半部共享包身份、版本和逻辑生命周期，但不共享 JavaScript 或 Lua Realm。Web 半部在桌面
+前端使用沙箱化 Runtime Broker。
+
+## 展示契约与前端能力
+
+可移植应用契约由带类型 App Command、查询、持久事件和带版本 Projection 组成。前端渲染这些
+契约，不需要了解 Lua 或 purr-kit 的实现。
+
+UI 贡献按能力分开：
+
+- **语义贡献**描述页面、面板、命令、工具结果、审批和结构化数据，不包含 HTML、CSS 或终端
+  类型。前端可以为这些共享贡献提供自己的渲染器。
+- **桌面 Web 贡献**是可选 TypeScript Bundle，使用桌面沙箱 Broker，TUI 不加载或执行它们。
+- Package 显式声明支持哪些前端能力。不支持的富 UI 必须明确报告，或使用有文档的语义降级；
+  Host 不能假装 Web 代码已经在终端执行。
+
+Tauri 与 TUI 共享 App 身份、Runtime 授权和生命周期，不会因为渲染技术不同就建立第二套插件
+管理器或额外创建 App Instance。
 
 默认 Agent Loop、Prompt 组装、工具和 Compaction 是 Lua Plugin；Chat 是 Lua App。Research 或
 Automation 是第二个参考 App，用于发现 Host 中意外隐藏的聊天假设。
@@ -158,14 +283,21 @@ purr-kit 提供消息、推理、工具、技能、搜索和沙箱底层接缝�
   Source 与直接 Binding 语义。
 
 purr-kit 基础 Tool 执行不携带 Freya AppInstance、Run、UI Stream 或 CallContext，这些属于
-Freya Guarded Runtime Pipeline。
+Freya Guarded Runtime Pipeline。当前切片保持该分离：`ScriptedGenerator` 实现真实 `Generator`
+与 `Stream` trait，`LuaToolSource` 列出不声明 Capability 的 Lua 工具，Runtime 在检查调用者
+Instance 与取消后才分发工具调用。
+
+完整 Guarded Dispatcher（Schema 校验、工具调用权限、UI 进度和持久结果）尚未实现；Runtime 当前
+执行身份、存活与取消检查，然后把执行委托给 purr-kit Registry。
 
 服务调用保留调用者身份。高权限被调用方不会隐式扩大低权限调用者授权；Manifest 中的
 Capability 请求不等于授权。
 
-## 桌面 IPC 与 UI 隔离
+## 前端适配器与隔离
 
-Tauri Command 是启动 App、发送 App 命令、取消 Run 和处理审批等通用平台操作。安装 App 不应
+### Tauri 桌面端
+
+Tauri Command 暴露启动 App、发送 App 命令、取消 Run 和处理审批等通用平台操作。安装 App 不应
 要求新增 Rust Command。
 
 - **Commands** 承载请求—响应操作。
@@ -177,6 +309,12 @@ WebView 中，绝不进入受信任工作台的 JavaScript Realm，也没有 Nod
 
 Broker 把消息 Port 绑定到不可伪造的 Package/Instance 身份，校验 Schema，并在卸载时撤销权限。
 Tauri Window ACL 不能替代 Runtime 的 App 级授权。
+
+### 终端 UI
+
+TUI 适配器直接调用 `freya-runtime`，渲染相同的命令、查询、事件流和 Projection，不模拟
+Tauri IPC，也不执行 TypeScript 插件 Bundle。语义 UI 贡献可以共享；Web 专属能力不受支持时
+必须明确报告。终端能力与 Prompt 策略属于 TUI 适配器，App 授权仍由 Runtime 负责。
 
 ## 持久状态与 Projection
 
@@ -194,8 +332,9 @@ EventLog 保存完整消息、工具结果和工作流迁移等语义事实。�
 ```text
 apps/
   desktop/
-    src/                    受信任 TypeScript 工作台和 UI 扩展宿主
-    src-tauri/              freya-desktop：Tauri 适配器与组合根
+    src/                    受信任 TypeScript 工作台和 Web 扩展宿主
+    src-tauri/              freya-desktop：Tauri 适配器与桌面组合根
+  tui/                      规划中的终端适配器与渲染器
 crates/
   freya-kernel/             Context、Scope、Service、Plugin、Effect 和实时事件
   freya-lua-host/           Lua 5.4 Realm、加载器、异步桥和 Lua SDK
@@ -213,28 +352,48 @@ skills/
 
 ## 格式化
 
-Rust 使用 `rustfmt`；入库 Markdown、TypeScript / JavaScript、JSON、YAML、HTML 和 CSS 使用
-Prettier。
+最低支持的 Rust 工具链为 1.90，CI 同时检查该版本和 stable。Rust 使用 `rustfmt`；入库
+Markdown、TypeScript / JavaScript、JSON、YAML、HTML 和 CSS 使用 Prettier。
 
 ```sh
 pnpm install
+make setup
 make fmt
 make fmt-check
+make feature-check
+make doc
+make supply-chain
 make ci
 ```
 
-`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试和禁止警告的 Clippy。
+`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试、Clippy、特性检查、Rustdoc
+和 cargo-deny，所有警告均按错误处理。首次克隆后运行 `make setup`，同时安装 JavaScript 工具链
+和固定版本的 cargo-deny。
 
 `docs/plans/` 和 `docs/design-notes/` 是忽略的本地工作笔记，不是发布产物或格式门禁输入。
+
+## 持续集成
+
+GitHub Actions 与本地门禁一致。`CI Required` 是 `main` 的必需检查，聚合格式检查、锁定检查、
+测试、Clippy、Rustdoc、特性与锁文件契约、cargo-deny、Windows/macOS 测试，以及 Rust 1.90 和
+stable。
+
+未来前端检查属于对应实现里程碑：Tauri 系统依赖与桌面构建、TUI 冒烟测试、TypeScript
+lint/typecheck/build、Web 插件沙箱测试，以及打包或签名。在这些实现存在之前，不添加空的
+前端 Job。
 
 ## 里程碑
 
 1. 建立 Workspace、工具链、依赖方向和验证门禁。
 2. 实现 Kernel Service、Scope、事务生命周期和可逆 Effect。
 3. 实现 Lua Realm、App Managed 加载、值转换和异步桥。
+   （已实现 App Managed Realm、加载与值转换；Coroutine/Stream 异步续体尚未实现。）
 4. 接入 Guarded Tool 和 Fake Inference Provider，运行 Lua 默认 Loop。
-5. 增加 AppInstance、Run、EventLog、Projection 和最小桌面工作台。
-6. 完成 Lua App/Plugin Package 生命周期和沙箱 UI Broker。
-7. 在不修改 Host 的情况下运行 Chat 和第二个非聊天参考 App。
-8. 增加 Job、Subagent、热重载以及完整故障与安全测试。
-9. 只有不可信 App 产生真实需求时才增加 Worker Sandboxed Realm。
+   （已实现 Scripted Provider、Lua 工具、Lua App Command 与 Runtime 分发；Guarded Dispatcher
+   与默认 Loop 尚未实现。）
+5. 增加 AppInstance、Run、EventLog、Projection 和前端无关应用契约。
+   （已实现 AppInstance、Run 与取消；EventLog 与 Projection 尚未实现。）
+6. 增加 Tauri 参考适配器，完成 Lua App/Plugin 生命周期和沙箱 Web UI Broker。
+7. 在不修改 Host 和共享语义 UI 的情况下运行 Chat 与第二个非聊天参考 App。
+8. 在不修改 Runtime 契约的情况下增加 TUI 适配器，然后加入 Job 与 Subagent 服务。
+9. 增加热重载、完整故障与安全测试；只有不可信 App 产生真实需求时才增加 Worker Sandboxed Realm。

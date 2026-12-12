@@ -17,11 +17,13 @@
   session log and the agent loop itself are plugins behind one mechanism, replaceable from
   configuration. There is no privileged core to patch.
 
-The desktop shell uses **Tauri 2**. A trusted TypeScript workspace hosts isolated app and plugin UI
-contributions. The Rust kernel and runtime own services, apps, instances and runs, while **Lua 5.4**
+Presentation is replaceable. A **Tauri 2** desktop adapter hosts a trusted TypeScript workspace and
+isolated web UI contributions; a planned **TUI** adapter will use the same runtime through direct
+Rust calls. The Rust kernel and runtime own services, apps, instances and runs, while **Lua 5.4**
 implements both launchable apps and application-level plugins. A package may combine a Lua host half
 with an optional TypeScript web half without sharing a script realm or bypassing the
-capability-checked runtime API.
+capability-checked runtime API. Web-only UI is an explicit desktop capability, not a requirement for
+every frontend.
 
 Chat is the first reference app; a second non-chat app validates that the host is a general AI
 application platform rather than a persona-specific harness.
@@ -34,16 +36,47 @@ executable itself is still `freya`.
 
 ## Formatting
 
-Install the JavaScript tooling with `pnpm install`, then run `make fmt` to format Rust with
-`rustfmt` and the documentation and Web sources with Prettier. Use `make fmt-check` to check without
-modifying files. Run `make ci` for the complete current gate: formatting, locked Cargo check, tests
-and Clippy with warnings denied.
+Rust 1.90 or newer is required. Run `make setup` once per clone to install JavaScript tooling and
+the pinned cargo-deny. Use `make fmt` to format Rust with `rustfmt` and the documentation and Web
+sources with Prettier. Use `make fmt-check` to check without modifying files. Run `make doc` for
+rustdoc and `make ci` for the complete current gate: formatting, locked Cargo check, tests, Clippy,
+feature checks, rustdoc and cargo-deny with warnings denied.
+
+## Continuous integration
+
+`CI Required` runs on GitHub for every pull request and is required on `main`. It covers the local
+gate, feature and lock contracts, cargo-deny, Windows/macOS tests, and Rust 1.90 plus stable.
 
 ## Status
 
-Workspace scaffold stage. The four Rust crates and verification gates exist, but no functional
-platform APIs have landed. The target architecture is in
-[docs/architecture.md](docs/architecture.md).
+Early implementation stage. The four Rust crates and verification gates exist. The kernel provides a
+typed, scoped service registry, service leases, reversible effects, transactional plugin activation
+with per-activation private scopes and declared service publication, dependency scheduling with
+pending operations and provider-change policies, scoped live events, cancellable and resumable
+drains and shutdown, panic isolation, runtime-owned names, a unified read-only `Kernel::snapshot`,
+and a `mount` / `unload` / `reload` supervisor that targets any live provider scope.
+
+A first vertical slice now runs real Lua 5.4 packages through the kernel and purr-kit:
+
+- `freya-lua-host` owns one App Managed realm per plugin activation on a dedicated thread with a
+  bounded command queue, an explicit standard-library whitelist, instruction and memory limits, and
+  bounded `HostValue` conversion. A runtime-named `LuaPackage` mounts as a kernel plugin and may
+  register services, notify handlers, app commands and purr-kit tools; Lua code can call the
+  injected `llm.generate` and `tools.invoke` host operations. A `LuaToolSource` exposes Lua tools to
+  a purr-kit registry and removes them when the activation is revoked.
+- `freya-plugins` ships a deterministic `ScriptedGenerator` that implements purr-kit's real
+  `Generator` and `Stream` traits.
+- `freya-runtime` owns `Runtime` / `RuntimeHandle`, `AppInstanceId`, `RunId` and `CallContext`
+  propagation. It starts an app package and its private plugin packages in one kernel scope, runs
+  cancellable Lua commands, dispatches model calls through a purr-kit `Provider` and tool calls
+  through a per-instance purr-kit `Registry`, publishes a live run-completion event, and removes
+  services, tools and subscriptions when the instance stops.
+
+Event logs, projections, jobs, subagents, the guarded tool dispatcher, host-trusted and worker
+sandbox trust modes, a general package manifest/module loader, LuaRocks, the profile system,
+Tauri/TUI adapters, remote UI, and the full Lua SDK remain later milestones. The target architecture
+is in [docs/architecture.md](docs/architecture.md); the Lua host contract is in
+[docs/lua-host.md](docs/lua-host.md).
 
 ## License
 
