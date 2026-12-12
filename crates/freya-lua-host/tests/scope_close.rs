@@ -83,6 +83,7 @@ fn app_managed_realms_hide_ambient_library_doors() {
         "return loadfile",
         "return require",
         "return collectgarbage",
+        "return coroutine",
     ] {
         let value = expect_ok(block_on(realm.eval(
             expression,
@@ -95,5 +96,33 @@ fn app_managed_realms_hide_ambient_library_doors() {
             "expression was reachable: {expression}"
         );
     }
+    realm.shutdown();
+}
+
+#[test]
+fn app_managed_realms_keep_the_allowed_library_extensions() {
+    let host = LuaHost::new(test_dispatcher());
+    let realm = expect_ok(host.start_realm());
+    let value = expect_ok(block_on(realm.eval(
+        r#"
+        return {
+            table.concat({ "a", "b" }, "-"),
+            string.upper("ab"),
+            math.floor(2.9),
+            utf8.len("hé"),
+        }
+        "#,
+        "@test/allowed-libraries",
+        CallContext::new(),
+    )));
+    assert_eq!(
+        value,
+        HostValue::Array(vec![
+            HostValue::String("a-b".to_owned()),
+            HostValue::String("AB".to_owned()),
+            HostValue::Integer(2),
+            HostValue::Integer(2),
+        ])
+    );
     realm.shutdown();
 }

@@ -5,12 +5,12 @@
 //! submit bounded commands and wait on a completion notification; they never
 //! hold a Lua value, poll a flag or re-enter the realm.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 
@@ -159,7 +159,7 @@ impl<T> ResponseSlot<T> {
 #[derive(Clone)]
 pub struct RealmHandle {
     shared: Arc<RealmShared>,
-    commands: SyncSender<RealmCommand>,
+    commands: Arc<RealmCommandSender>,
 }
 
 impl RealmHandle {
@@ -169,7 +169,8 @@ impl RealmHandle {
         dispatcher: Arc<dyn HostDispatcher>,
     ) -> Result<Self, LuaHostError> {
         limits.validate()?;
-        let (commands, receiver) = sync_channel(limits.queue_capacity);
+        let commands = Arc::new(RealmQueue::new(limits.queue_capacity));
+        let thread_commands = Arc::clone(&commands);
         let (ready_sender, ready_receiver) = sync_channel(1);
         let shared = Arc::new(RealmShared {
             closed: AtomicBool::new(false),
@@ -180,7 +181,15 @@ impl RealmHandle {
         let thread_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("freya-lua-realm".to_owned())
-            .spawn(move || realm_thread(limits, dispatcher, thread_shared, receiver, ready_sender))
+            .spawn(move || {
+                realm_thread(
+                    limits,
+                    dispatcher,
+                    thread_shared,
+                    thread_commands,
+                    ready_sender,
+                )
+            })
             .map_err(|error| {
                 LuaHostError::new(
                     LuaHostErrorCode::Internal,
@@ -199,7 +208,10 @@ impl RealmHandle {
             )
         })?;
         match ready {
-            Ok(()) => Ok(Self { shared, commands }),
+            Ok(()) => Ok(Self {
+                shared,
+                commands: Arc::new(RealmCommandSender { queue: commands }),
+            }),
             Err(error) => {
                 shared.closed.store(true, Ordering::Release);
                 shared.failed.store(true, Ordering::Release);
@@ -255,18 +267,26 @@ impl RealmHandle {
 
     /// Stops accepting new invocations and asks the realm thread to exit.
     ///
-    /// A call that was already queued before the close may still run. The
-    /// bounded queue means the close request cannot overtake queued work.
+    /// Closing marks the queue closed without waiting for a free slot, so it
+    /// never blocks even when the queue is full. A call that was already
+    /// accepted before the close may still run before the thread exits. This
+    /// does not interrupt an invocation already running on the owner thread;
+    /// use [`Self::shutdown`] to wait for it.
     pub fn close(&self) {
         if self.shared.closed.swap(true, Ordering::AcqRel) {
             return;
         }
         // Marking the handle closed first is what makes new calls fail
-        // immediately; this send only lets the thread release its Lua state.
-        let _sent = self.commands.send(RealmCommand::Close);
+        // immediately; closing the queue only lets the thread release its Lua
+        // state after the work it already accepted.
+        self.commands.close();
     }
 
     /// Closes the realm and waits for its thread to release the Lua state.
+    ///
+    /// The close itself never waits for queue capacity, but the join waits for
+    /// a command already executing on the owner thread. A host operation that
+    /// ignores its cancellation signal is not interrupted.
     ///
     /// A caller must not invoke this from inside the realm's own thread.
     pub fn shutdown(&self) {
@@ -340,11 +360,11 @@ impl RealmHandle {
         }
         match self.commands.try_send(command) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(LuaHostError::new(
+            Err(RealmQueueSendError::Full) => Err(LuaHostError::new(
                 LuaHostErrorCode::QueueFull,
                 "the Lua realm command queue is full",
             )),
-            Err(TrySendError::Disconnected(_)) => Err(LuaHostError::new(
+            Err(RealmQueueSendError::Closed) => Err(LuaHostError::new(
                 LuaHostErrorCode::RealmClosed,
                 "the Lua realm thread has stopped",
             )),
@@ -374,7 +394,104 @@ enum RealmCommand {
     Load(LoadCommand),
     Eval(EvalCommand),
     Call(CallCommand),
-    Close,
+}
+
+/// The owner thread's bounded command queue.
+///
+/// The capacity bounds accepted commands only. Closing flips
+/// `RealmQueueState::closed` and wakes the owner without taking a slot, so a
+/// full queue can never make a close block.
+struct RealmQueue {
+    state: Mutex<RealmQueueState>,
+    ready: Condvar,
+}
+
+struct RealmQueueState {
+    commands: VecDeque<RealmCommand>,
+    capacity: usize,
+    closed: bool,
+}
+
+enum RealmQueueSendError {
+    Full,
+    Closed,
+}
+
+impl RealmQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(RealmQueueState {
+                commands: VecDeque::new(),
+                capacity,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn try_send(&self, command: RealmCommand) -> Result<(), RealmQueueSendError> {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return Err(RealmQueueSendError::Closed);
+        }
+        if state.commands.len() >= state.capacity {
+            return Err(RealmQueueSendError::Full);
+        }
+        state.commands.push_back(command);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        self.ready.notify_all();
+    }
+
+    fn recv(&self) -> Option<RealmCommand> {
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(command) = state.commands.pop_front() {
+                return Some(command);
+            }
+            if state.closed {
+                return None;
+            }
+            state = match self.ready.wait(state) {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+
+    fn try_recv(&self) -> Option<RealmCommand> {
+        lock(&self.state).commands.pop_front()
+    }
+}
+
+/// Keeps the queue closed after the last handle is dropped.
+///
+/// The owner thread holds its own `Arc<RealmQueue>`, so dropping the last
+/// handle must signal the queue explicitly instead of relying on an mpsc
+/// sender disconnect.
+struct RealmCommandSender {
+    queue: Arc<RealmQueue>,
+}
+
+impl RealmCommandSender {
+    fn try_send(&self, command: RealmCommand) -> Result<(), RealmQueueSendError> {
+        self.queue.try_send(command)
+    }
+
+    fn close(&self) {
+        self.queue.close();
+    }
+}
+
+impl Drop for RealmCommandSender {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 
 struct LoadCommand {
@@ -475,14 +592,11 @@ fn realm_thread(
     limits: RealmLimits,
     dispatcher: Arc<dyn HostDispatcher>,
     shared: Arc<RealmShared>,
-    commands: Receiver<RealmCommand>,
+    commands: Arc<RealmQueue>,
     ready: SyncSender<Result<(), LuaHostError>>,
 ) {
     *lock(&shared.owner_thread) = Some(std::thread::current().id());
-    let lua = match Lua::new_with(
-        StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
-        LuaOptions::default(),
-    ) {
+    let lua = match Lua::new_with(app_managed_libraries(), LuaOptions::default()) {
         Ok(lua) => lua,
         Err(error) => {
             let _sent = ready.send(Err(LuaHostError::new(
@@ -518,7 +632,7 @@ fn realm_thread(
 
     let _sent = ready.send(Ok(()));
     let mut fatal = false;
-    while let Ok(command) = commands.recv() {
+    while let Some(command) = commands.recv() {
         match command {
             RealmCommand::Load(command) => {
                 let result = run_load(&lua, &sdk_state, &meter, &command);
@@ -541,7 +655,6 @@ fn realm_thread(
                 }
                 command.response.complete(result);
             }
-            RealmCommand::Close => break,
         }
         if fatal {
             shared.failed.store(true, Ordering::Release);
@@ -549,6 +662,9 @@ fn realm_thread(
         }
     }
 
+    // Closing before the drain makes a concurrent try_send fail with a closed
+    // queue instead of adding a command after the final drain.
+    commands.close();
     lock(&sdk_state.current).take();
     lock(&sdk_state.collecting).take();
     lock(&sdk_state.callbacks).clear();
@@ -557,10 +673,10 @@ fn realm_thread(
 
 /// Answers every command that was accepted but will never run.
 ///
-/// A fatal limit or a queued close must not leave a caller waiting on a
-/// response slot that the owner thread will never complete.
-fn fail_queued_commands(commands: &Receiver<RealmCommand>) {
-    while let Ok(command) = commands.try_recv() {
+/// A fatal limit stops the owner thread before the queue drains; every
+/// remaining response is completed so that no caller waits forever.
+fn fail_queued_commands(commands: &RealmQueue) {
+    while let Some(command) = commands.try_recv() {
         match command {
             RealmCommand::Load(command) => command.response.complete(Err(LuaHostError::new(
                 LuaHostErrorCode::RealmClosed,
@@ -574,9 +690,18 @@ fn fail_queued_commands(commands: &Receiver<RealmCommand>) {
                 LuaHostErrorCode::RealmClosed,
                 "the Lua realm stopped before this callback ran",
             ))),
-            RealmCommand::Close => {}
         }
     }
+}
+
+/// App Managed realms load only these extension libraries.
+///
+/// `coroutine` is deliberately absent: this slice has no continuation bridge
+/// that runs a coroutine under the realm instruction hook. Exposing it would
+/// let package code start an untracked loop that never returns to the command
+/// loop, leaving close, shutdown and every queued caller waiting forever.
+fn app_managed_libraries() -> StdLib {
+    StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8
 }
 
 fn install_instruction_hook(lua: &Lua, meter: &Arc<InstructionMeter>) -> Result<(), LuaHostError> {
@@ -754,6 +879,34 @@ mod tests {
             limits.validate().map_err(|error| error.code()),
             Err(LuaHostErrorCode::InvalidConfig)
         );
+    }
+
+    fn queued_eval() -> RealmCommand {
+        RealmCommand::Eval(EvalCommand {
+            source: "return 1".to_owned(),
+            chunk_name: "@test/queued".to_owned(),
+            context: CallContext::new(),
+            response: Arc::new(ResponseSlot::new()),
+        })
+    }
+
+    #[test]
+    fn closing_a_full_queue_does_not_need_a_free_slot() {
+        let queue = RealmQueue::new(1);
+        assert!(queue.try_send(queued_eval()).is_ok());
+        assert!(matches!(
+            queue.try_send(queued_eval()),
+            Err(RealmQueueSendError::Full)
+        ));
+
+        queue.close();
+
+        assert!(matches!(
+            queue.try_send(queued_eval()),
+            Err(RealmQueueSendError::Closed)
+        ));
+        assert!(queue.try_recv().is_some());
+        assert!(queue.recv().is_none());
     }
 
     #[test]

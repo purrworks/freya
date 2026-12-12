@@ -59,11 +59,13 @@ and a `mount` / `unload` / `reload` supervisor that targets any live provider sc
 A first vertical slice now runs real Lua 5.4 packages through the kernel and purr-kit:
 
 - `freya-lua-host` owns one App Managed realm per plugin activation on a dedicated thread with a
-  bounded command queue, an explicit standard-library whitelist, instruction and memory limits, and
-  bounded `HostValue` conversion. A runtime-named `LuaPackage` mounts as a kernel plugin and may
-  register services, notify handlers, app commands and purr-kit tools; Lua code can call the
-  injected `llm.generate` and `tools.invoke` host operations. A `LuaToolSource` exposes Lua tools to
-  a purr-kit registry and removes them when the activation is revoked.
+  bounded command queue, a standard-library whitelist limited to `table`, `string`, `math` and
+  `utf8`, instruction and memory limits, and bounded `HostValue` conversion. The ambient `dofile`,
+  `loadfile`, `load`, `require`, `collectgarbage` and `print` doors are removed, and this slice
+  provides no `coroutine` library or async continuation. A runtime-named `LuaPackage` mounts as a
+  kernel plugin and may register services, notify handlers, app commands and purr-kit tools; Lua
+  code can call the injected `llm.generate` and `tools.invoke` host operations. A `LuaToolSource`
+  exposes Lua tools to a purr-kit registry and removes them when the activation is revoked.
 - `freya-plugins` ships a deterministic `ScriptedGenerator` that implements purr-kit's real
   `Generator` and `Stream` traits.
 - `freya-runtime` owns `Runtime` / `RuntimeHandle`, `AppInstanceId`, `RunId` and `CallContext`

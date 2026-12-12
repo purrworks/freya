@@ -8,10 +8,12 @@
 Status: target design with an implemented first slice. App Managed realms, bounded Lua package
 loading, `HostValue`, the narrow `freya.context` / `freya.events` / `freya.tools` / `freya.llm` /
 `freya.app` SDK, service and notify registration, purr-kit tool listing and instruction/memory
-limits exist. Host Trusted and Worker Sandboxed modes, the general module loader, coroutine/stream
-async continuations, storage/network/process capabilities, UI, projections, jobs, subagents and the
-rest of the target SDK are not implemented. The runtime and architecture documents describe the
-implemented vertical slice precisely.
+limits exist. The implemented App Managed standard-library policy is narrow: only `table`, `string`,
+`math` and `utf8` are loaded, and no `coroutine` library or async continuation is available. Host
+Trusted and Worker Sandboxed modes, the general module loader, coroutine/stream async continuations,
+storage/network/process capabilities, UI, projections, jobs, subagents and the rest of the target
+SDK are not implemented. The runtime and architecture documents describe the implemented vertical
+slice precisely.
 
 This document owns the design of `freya-lua-host`: the boundary between Rust's authority and Lua's
 application behaviour. The higher-level application architecture remains in
@@ -438,6 +440,12 @@ App Managed realms default to:
 Path traversal, absolute-path imports and escaping the package module root are rejected. Native C
 modules are disabled by default because they can crash the process and bypass Lua-level controls.
 
+Implemented slice: App Managed realms load only the `table`, `string`, `math` and `utf8` extension
+libraries. The base-library and package-loader `dofile`, `loadfile`, `load`, `require`,
+`collectgarbage` and `print` entries are removed. `coroutine` is not loaded because this slice has
+no continuation bridge that keeps coroutine execution under the realm instruction hook; it stays
+absent until the async bridge accounts for continuations.
+
 ## Lua SDK surface
 
 The initial SDK remains narrow:
@@ -590,6 +598,8 @@ errors. A plugin stuck in `PENDING` must be diagnosable without reading its sour
 
 - Package module loading cannot escape its root or load native modules by default.
 - App Managed code cannot bypass capabilities through `io`, `os`, `debug` or bytecode loading.
+- A coroutine cannot execute outside the realm instruction budget; the library is absent until
+  tracked continuations exist.
 - Instruction and memory exhaustion fail the realm without corrupting other realms.
 - Reload cleans module caches, drains old generations and restores only explicit state.
 

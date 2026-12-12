@@ -10,8 +10,11 @@
 //!
 //! - one App Managed Lua 5.4 realm per plugin activation on a dedicated owner
 //!   thread with a bounded command queue and notification-based completion;
-//! - an explicit standard-library whitelist, an instruction hook and a memory
-//!   limit;
+//! - an explicit standard-library whitelist limited to `table`, `string`,
+//!   `math` and `utf8`, with the ambient `dofile`, `loadfile`, `load`,
+//!   `require`, `collectgarbage` and `print` entries removed, plus an
+//!   instruction hook and a memory limit; no `coroutine` library or async
+//!   continuation is exposed;
 //! - [`HostValue`] conversion that rejects cycles, mixed or sparse tables,
 //!   non-finite numbers, functions and userdata;
 //! - [`LuaPackage`] and [`LuaPluginFactory`], which mount a runtime-named Lua

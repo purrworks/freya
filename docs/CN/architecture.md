@@ -203,11 +203,13 @@ Delta、消息记录、Projection、Job、Subagent、Presentation Broker 授权�
 `freya-lua-host` 拥有 Lua 5.4 执行桥。完整目标语义见 [Lua Host 设计](lua-host.md)；当前实现
 只覆盖 App Managed。
 
-每次 Plugin 激活在独立 Owner 线程上获得一个 Lua Realm。命令通过有界
-`std::sync::mpsc` 队列进入，通过通知槽完成；调用方不接触 Lua State，异步 Future 也不会自旋
-等待。Realm 加载显式标准库白名单（table、string、math、utf8、coroutine），移除 `io`、`os`、
-`debug`、`package`、`require`、字节码/文本加载器以及 `dofile`/`loadfile`，并设置内存限制和
-指令 Hook。指令或内存耗尽只终止该 Realm，其他 Realm 仍可用。
+每次 Plugin 激活在独立 Owner 线程上获得一个 Lua Realm。命令通过有界命令队列进入，通过通知槽
+完成；调用方不接触 Lua State，异步 Future 也不会自旋等待。Close 只把队列标记为关闭，不等待
+空位，因此队列满也不会阻塞卸载；已经接受的命令仍会在 Owner 线程退出前执行。Realm 加载显式
+标准库白名单，仅限 `table`、`string`、`math` 与 `utf8`，移除 `io`、`os`、`debug`、`package`、
+字节码加载以及 `dofile`/`loadfile`/`load`/`require`/`collectgarbage`/`print` 等环境入口，并
+设置内存限制和指令 Hook。本切片不提供 `coroutine` 库或异步续体，因为 coroutine 会
+绕开指令 Hook。指令或内存耗尽只终止该 Realm，其他 Realm 仍可用。
 
 跨边界唯一值模型是 `HostValue`：Null、Bool、Integer、有限 Float、UTF-8 String、顺序 Array 和
 字符串键 Map，并受深度、条目数与字符串长度限制。循环引用、混合或稀疏表、Function、Userdata、
@@ -387,7 +389,8 @@ lint/typecheck/build、Web 插件沙箱测试，以及打包或签名。在这�
 1. 建立 Workspace、工具链、依赖方向和验证门禁。
 2. 实现 Kernel Service、Scope、事务生命周期和可逆 Effect。
 3. 实现 Lua Realm、App Managed 加载、值转换和异步桥。
-   （已实现 App Managed Realm、加载与值转换；Coroutine/Stream 异步续体尚未实现。）
+   （已实现 App Managed Realm、加载与值转换；未加载 `coroutine` 库，Coroutine/Stream 异步续体
+   尚未实现。）
 4. 接入 Guarded Tool 和 Fake Inference Provider，运行 Lua 默认 Loop。
    （已实现 Scripted Provider、Lua 工具、Lua App Command 与 Runtime 分发；Guarded Dispatcher
    与默认 Loop 尚未实现。）

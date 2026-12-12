@@ -56,9 +56,11 @@ Supervisor。
 第一条垂直切片已经把真实 Lua 5.4 包接入 Kernel 与 purr-kit：
 
 - `freya-lua-host` 为每次插件激活在独立线程上拥有一个 App Managed Realm，使用有界命令队列、
-  显式标准库白名单、指令与内存限制，以及有界的 `HostValue` 转换。运行时命名的 `LuaPackage`
-  作为 Kernel 插件挂载，可以注册服务、Notify Handler、App Command 和 purr-kit 工具；Lua 代码
-  可以调用注入的 `llm.generate` 与 `tools.invoke`。`LuaToolSource` 把 Lua 工具暴露给 purr-kit
+  仅限 `table`、`string`、`math` 与 `utf8` 的标准库白名单、指令与内存限制，以及有界的
+  `HostValue` 转换。`dofile`、`loadfile`、`load`、`require`、`collectgarbage` 与 `print` 等
+  环境入口已移除；本切片不提供 `coroutine` 库或异步续体。运行时命名的 `LuaPackage` 作为
+  Kernel 插件挂载，可以注册服务、Notify Handler、App Command 和 purr-kit 工具；Lua 代码可以
+  调用注入的 `llm.generate` 与 `tools.invoke`。`LuaToolSource` 把 Lua 工具暴露给 purr-kit
   Registry，并在激活撤销时移除它们。
 - `freya-plugins` 提供确定性的 `ScriptedGenerator`，实现 purr-kit 真实的 `Generator` 与
   `Stream` trait。

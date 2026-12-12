@@ -235,12 +235,15 @@ implement the default agent loop or app-specific workflows.
 [lua-host.md](lua-host.md); the implemented slice is App Managed only.
 
 Each plugin activation gets one Lua realm on a dedicated owner thread. Commands arrive through a
-bounded `std::sync::mpsc` queue and complete through a notification slot; no caller touches the Lua
-state and no async future spins while waiting. The realm loads an explicit standard-library
-whitelist (table, string, math, utf8 and coroutine), removes `io`, `os`, `debug`, `package`,
-`require`, bytecode/text loaders and `dofile`/`loadfile`, and enforces a memory limit plus an
-instruction hook. Instruction or memory exhaustion terminates that realm and leaves other realms
-usable.
+bounded command queue and complete through a notification slot; no caller touches the Lua state and
+no async future spins while waiting. Closing marks the queue closed without waiting for capacity, so
+a full queue cannot block unload; work already accepted still runs before the owner thread exits.
+The realm loads an explicit standard-library whitelist limited to `table`, `string`, `math` and
+`utf8`, removes `io`, `os`, `debug`, `package`, bytecode loading and the ambient
+`dofile`/`loadfile`/`load`/`require`/`collectgarbage`/`print` doors, and enforces a memory limit
+plus an instruction hook. The `coroutine` library and async continuations are not provided in this
+slice, because a coroutine would run outside the instruction hook. Instruction or memory exhaustion
+terminates that realm and leaves other realms usable.
 
 `HostValue` is the only value model crossing the boundary: null, bool, integer, finite float, UTF-8
 string, sequential array and string-keyed map, with depth, item and string-size limits. Cycles,
@@ -438,8 +441,8 @@ packaging or signing. No empty frontend jobs are added before those implementati
 1. Establish the workspace, toolchain, dependency directions and verification gates.
 2. Implement kernel services, scopes, transactional lifecycle and reversible effects.
 3. Implement Lua Realms, App Managed loading, value conversion and the async bridge. (App Managed
-   realm, loading and value conversion are implemented; coroutine/stream async continuations are
-   not.)
+   realm, loading and value conversion are implemented; the `coroutine` library is not loaded and
+   coroutine/stream async continuations are not implemented.)
 4. Connect guarded tools and a fake inference provider; run a Lua default loop. (A scripted
    provider, Lua tools, a Lua app command and runtime dispatch are implemented; the guarded
    dispatcher and default loop are not.)
