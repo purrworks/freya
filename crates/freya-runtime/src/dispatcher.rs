@@ -16,7 +16,7 @@
 //! [`RuntimeHandle::invoke_tool`]: crate::RuntimeHandle::invoke_tool
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 use freya_kernel::Cancellation;
@@ -32,8 +32,25 @@ use tokio::sync::oneshot;
 use crate::runtime::{AppInstance, RuntimeState};
 
 /// One runtime capability dispatcher shared by every Lua realm.
+///
+/// A realm thread outlives the `RuntimeHandle` that created it until its
+/// owning realm is dropped, so it must not keep the runtime state alive. The
+/// dispatcher holds a weak reference and upgrades it per call: a call that
+/// arrives after the runtime dropped reports `HOST_UNAVAILABLE` instead of
+/// resurrecting the runtime or leaking its executor and realm threads.
 pub(crate) struct RuntimeDispatcher {
-    pub(crate) state: Arc<RuntimeState>,
+    pub(crate) state: Weak<RuntimeState>,
+}
+
+impl RuntimeDispatcher {
+    fn state(&self) -> Result<Arc<RuntimeState>, LuaHostError> {
+        self.state.upgrade().ok_or_else(|| {
+            LuaHostError::new(
+                LuaHostErrorCode::HostUnavailable,
+                "the runtime that owns this Lua realm has been dropped",
+            )
+        })
+    }
 }
 
 impl HostDispatcher for RuntimeDispatcher {
@@ -42,7 +59,8 @@ impl HostDispatcher for RuntimeDispatcher {
         request: HostLlmRequest,
         context: &CallContext,
     ) -> Result<HostLlmResponse, LuaHostError> {
-        let instance: Arc<AppInstance> = self.state.running_instance(context)?;
+        let state = self.state()?;
+        let instance: Arc<AppInstance> = state.running_instance(context)?;
         if context.is_cancelled() {
             return Err(cancelled("the model call was cancelled before dispatch"));
         }
@@ -68,9 +86,8 @@ impl HostDispatcher for RuntimeDispatcher {
             ..ModelRequest::default()
         };
 
-        let provider = self.state.provider.clone();
-        let receiver = self
-            .state
+        let provider = state.provider.clone();
+        let receiver = state
             .host
             .spawn(async move { provider.generate(model_request).await })?;
         let generated = block_on_cancellable(host_result(receiver), context.cancellation())?;
@@ -94,7 +111,7 @@ impl HostDispatcher for RuntimeDispatcher {
         for part in &response.message.content.0 {
             if let Part::ToolCall { call } = part {
                 let arguments =
-                    HostValue::from_json_str(call.arguments.raw(), &self.state.value_limits)?;
+                    HostValue::from_json_str(call.arguments.raw(), &state.value_limits)?;
                 tool_calls.push(HostToolCall {
                     id: call.id.clone(),
                     name: call.name.as_str().to_owned(),
@@ -117,7 +134,8 @@ impl HostDispatcher for RuntimeDispatcher {
         arguments: &HostValue,
         context: &CallContext,
     ) -> Result<HostValue, LuaHostError> {
-        let instance: Arc<AppInstance> = self.state.running_instance(context)?;
+        let state = self.state()?;
+        let instance: Arc<AppInstance> = state.running_instance(context)?;
         if context.is_cancelled() {
             return Err(cancelled("the tool call was cancelled before dispatch"));
         }
@@ -168,7 +186,7 @@ impl HostDispatcher for RuntimeDispatcher {
                 "the app instance stopped while the tool call was running",
             ));
         }
-        Ok(content_to_value(&content, &self.state.value_limits))
+        Ok(content_to_value(&content, &state.value_limits))
     }
 }
 
@@ -246,5 +264,28 @@ impl Wake for ThreadWaker {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.0.unpark();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dispatcher_whose_runtime_dropped_reports_host_unavailable() {
+        let dispatcher = RuntimeDispatcher { state: Weak::new() };
+        let context = CallContext::new();
+
+        let generated = match dispatcher.generate(HostLlmRequest::new("hello"), &context) {
+            Ok(_) => panic!("a dispatcher without a runtime must not generate"),
+            Err(error) => error,
+        };
+        assert_eq!(generated.code(), LuaHostErrorCode::HostUnavailable);
+
+        let invoked = match dispatcher.invoke_tool("search", &HostValue::Null, &context) {
+            Ok(_) => panic!("a dispatcher without a runtime must not invoke a tool"),
+            Err(error) => error,
+        };
+        assert_eq!(invoked.code(), LuaHostErrorCode::HostUnavailable);
     }
 }

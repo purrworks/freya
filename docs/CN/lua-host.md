@@ -275,6 +275,10 @@ Lua disposer 只是便利接口，绝不是唯一清理机制。
 服务注册具有 generation。旧 Run 可以保留旧 generation 到安全边界，新 Run 解析到替代实现。
 Agent Loop 在 turn boundary 替换，不能在 turn 中途释放它的 callback。
 
+Revoke 与 Close 是同步操作，可能等待 Realm 命令、Close Hook、Effect 清理或 Realm Owner 线程结束。
+UI 输入或绘制线程不得内联执行 Unload、`stop_app`、Scope 关闭或 Kernel Shutdown；前端应把它们
+交给 Host Executor 或专用命令 Task，并保持渲染响应。
+
 ## 异步执行与取消
 
 Lua async function 是等待 Rust 工作的 coroutine：
@@ -299,6 +303,10 @@ Lua handler
 
 后台 Task 属于 EffectGroup。包卸载或 App 停止会取消任务、关闭流、终止子进程，并以取消
 结果恢复等待中的 continuation。孤儿 Task 和不可取消的阻塞原生调用都不是合法 Host 行为。
+
+Lua 指令 Hook 不是墙钟 Deadline。它只在 VM 指令之间运行，Lua 调用的阻塞 C 库函数可以在预算
+之外持续到返回。需要受限调用的 Host 必须自行提供 Deadline 或可中断的原生操作，无法强制执行时
+必须 Fail Closed。
 
 ## CallContext 与 capability 传播
 

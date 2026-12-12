@@ -288,6 +288,11 @@ A service registration has a generation. An old run may retain the old generatio
 boundary, while new runs resolve the replacement. An agent loop is replaced at a turn boundary; its
 callbacks are not freed in the middle of a turn.
 
+Revoke and close are synchronous and may wait for a realm command, a close hook, an effect cleanup
+or the realm owner thread to stop. A UI input or paint thread must not run unload, `stop_app`, scope
+close or kernel shutdown inline; the frontend dispatches them to a host executor or dedicated
+command task and keeps rendering responsive.
+
 ## Async execution and cancellation
 
 Lua async functions are coroutines waiting on Rust work:
@@ -313,6 +318,11 @@ Every async operation must define:
 Background tasks belong to an `EffectGroup`. Package unload or app stop cancels tasks, closes
 streams, terminates child processes and resumes pending continuations with cancellation. Orphan
 Tasks and uncancellable blocking native calls are not valid host behaviour.
+
+The Lua instruction hook is not a wall-clock deadline. It runs between VM instructions, so a
+blocking C library function called from Lua can exceed the budget until it returns. A host that
+needs a bounded call supplies its own deadline or an interruptible native operation, and fails
+closed when it cannot enforce one.
 
 ## CallContext and capability propagation
 

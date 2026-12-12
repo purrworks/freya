@@ -843,7 +843,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::{HostDispatcher, HostLlmRequest, HostLlmResponse};
     use std::sync::mpsc::channel;
+    use std::time::Duration;
 
     fn block_on<F: Future>(future: F) -> F::Output {
         let mut future = Box::pin(future);
@@ -922,5 +924,73 @@ mod tests {
         let output = block_on(future);
         assert_eq!(output, 7);
         let _joined = sender.join();
+    }
+
+    struct RecordingDispatcher {
+        finished: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl HostDispatcher for RecordingDispatcher {
+        fn generate(
+            &self,
+            _request: HostLlmRequest,
+            _context: &CallContext,
+        ) -> Result<HostLlmResponse, LuaHostError> {
+            Err(LuaHostError::new(
+                LuaHostErrorCode::HostUnavailable,
+                "the recording dispatcher has no model provider",
+            ))
+        }
+
+        fn invoke_tool(
+            &self,
+            _name: &str,
+            _arguments: &HostValue,
+            _context: &CallContext,
+        ) -> Result<HostValue, LuaHostError> {
+            Err(LuaHostError::new(
+                LuaHostErrorCode::HostUnavailable,
+                "the recording dispatcher has no tools",
+            ))
+        }
+    }
+
+    impl Drop for RecordingDispatcher {
+        fn drop(&mut self) {
+            let mut finished = lock(&self.finished.0);
+            *finished = true;
+            self.finished.1.notify_all();
+        }
+    }
+
+    #[test]
+    fn dropping_the_last_realm_handle_stops_the_owner_thread() {
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let dispatcher = Arc::new(RecordingDispatcher {
+            finished: Arc::clone(&finished),
+        });
+        let host = crate::LuaHost::new(dispatcher.clone());
+        let realm = match host.start_realm() {
+            Ok(realm) => realm,
+            Err(error) => panic!("the realm did not start: {error}"),
+        };
+
+        drop(host);
+        drop(realm);
+        drop(dispatcher);
+
+        let stopped = lock(&finished.0);
+        let (stopped, _timeout) =
+            match finished
+                .1
+                .wait_timeout_while(stopped, Duration::from_secs(10), |stopped| !*stopped)
+            {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        assert!(
+            *stopped,
+            "the realm owner thread did not stop after its last handle was dropped"
+        );
     }
 }

@@ -161,7 +161,10 @@ Plugin Factory、Load/Stop Hook 与事件 Handler 都经 `catch_unwind` 调用�
 标记 `FAILED`，Reload Panic 保留旧 Generation，Stop Panic 被记录后继续 Drain，Transform 或
 Intercept Panic 停止链并 Fail Closed。Handler 需要卸载自身激活时，通过
 `EventHandlerContext` 提交请求，Kernel 在分发返回、Handler Lease 释放后执行 Unload；在 Handler
-中同步卸载自己的 Owner 会等待该 Lease，因此不受支持。
+中同步卸载自己的 Owner 会等待该 Lease，因此不受支持。Close Hook 与 Effect 撤销回调使用同一
+隔离边界：Close Hook Panic 记录为不含 Payload 的内部关闭失败，Scope 仍会关闭全部后代并唤醒所有
+并发关闭方；Effect 撤销回调 Panic 以 `revoke` 阶段的 `PLUGIN_PANICKED` 进入该 Group 的下一次
+Drain 报告，其余撤销回调仍继续执行。
 
 Kernel 之外的适配器报告失败时，它不属于 Kernel 不变量 Bug，Kernel 不会改写这个分类。
 `KernelError::AdapterFailed` 保留适配器名称、该适配器自己的稳定 Code 和消息，并报告
@@ -219,6 +222,11 @@ Lua 工具会回调发起分发的 Realm，必须得到结构化的重入拒绝�
 Executor 上等待 purr-kit Future，不会停车阻塞调用线程。Runtime 重新导出 `CallContext` 与
 `HostValue`，前端不必为 Runtime 的输入输出类型直接依赖 `freya-lua-host`。
 
+`stop_app`、经由它触发的 Scope 关闭以及 Kernel Shutdown 都可能等待 Realm 命令、Close Hook 或
+Effect Drain 完成。UI 输入或绘制线程不得内联执行这些操作；前端应把它们交给 Host Executor 或
+专用命令 Task，并在结果返回前保持渲染响应。丢弃 `Runtime` 还会 Join 它的 Tokio Host Executor
+线程，因此清理也应走同一条非 UI 路径。
+
 成功 Run 会在 Instance Scope 发布一次 `freya.run.completed` 实时事件。它不是 EventLog：Token
 Delta、消息记录、Projection、Job、Subagent、Presentation Broker 授权、App 存储和审批处理仍是
 后续里程碑。Runtime 不实现默认 Agent Loop 或 App 专属工作流。
@@ -234,7 +242,10 @@ Delta、消息记录、Projection、Job、Subagent、Presentation Broker 授权�
 标准库白名单，仅限 `table`、`string`、`math` 与 `utf8`，移除 `io`、`os`、`debug`、`package`、
 字节码加载以及 `dofile`/`loadfile`/`load`/`require`/`collectgarbage`/`print` 等环境入口，并
 设置内存限制和指令 Hook。本切片不提供 `coroutine` 库或异步续体，因为 coroutine 会
-绕开指令 Hook。指令或内存耗尽只终止该 Realm，其他 Realm 仍可用。
+绕开指令 Hook。指令或内存耗尽只终止该 Realm，其他 Realm 仍可用。指令 Hook 只在 Lua VM 指令
+之间运行；Lua 调用的阻塞 C 库函数不在这一计数范围内，Hook 无法抢占它，也不构成真实墙钟
+Deadline。需要时间上界的 Host 必须自行提供 Deadline 或使用可中断的原生调用，两者都不可用时
+必须 Fail Closed。
 
 跨边界唯一值模型是 `HostValue`：Null、Bool、Integer、有限 Float、UTF-8 String、顺序 Array 和
 字符串键 Map，并受深度、条目数与字符串长度限制。循环引用、混合或稀疏表、Function、Userdata、

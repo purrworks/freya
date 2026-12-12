@@ -16,6 +16,10 @@
 
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -28,6 +32,8 @@ type HostTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 pub(crate) struct HostExecutor {
     tasks: Option<mpsc::UnboundedSender<HostTask>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    finished: Arc<AtomicBool>,
 }
 
 impl HostExecutor {
@@ -38,27 +44,42 @@ impl HostExecutor {
     /// instead of silently running the future on the caller's thread.
     pub(crate) fn start() -> Self {
         let (tasks, mut receiver) = mpsc::unbounded_channel::<HostTask>();
+        #[cfg(test)]
+        let finished = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let thread_finished = Arc::clone(&finished);
         let thread = std::thread::Builder::new()
             .name("freya-host-executor".to_owned())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                if let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
                 {
-                    Ok(runtime) => runtime,
-                    Err(_) => return,
-                };
-                runtime.block_on(async {
-                    while let Some(task) = receiver.recv().await {
-                        runtime.spawn(task);
-                    }
-                });
+                    runtime.block_on(async {
+                        while let Some(task) = receiver.recv().await {
+                            runtime.spawn(task);
+                        }
+                    });
+                }
+                #[cfg(test)]
+                thread_finished.store(true, Ordering::Release);
             })
             .ok();
         Self {
             tasks: Some(tasks),
             thread: Mutex::new(thread),
+            #[cfg(test)]
+            finished,
         }
+    }
+
+    /// Returns the flag the executor thread sets when it has stopped.
+    ///
+    /// This exists so a lifecycle test can prove the dedicated thread ended
+    /// without polling a join handle or sleeping.
+    #[cfg(test)]
+    pub(crate) fn finished(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.finished)
     }
 
     /// Schedules `future` on a host worker and returns its result receiver.

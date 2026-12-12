@@ -45,10 +45,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use crate::cancel::Cancellation;
-use crate::error::KernelError;
+use crate::error::{KernelError, PanicStage};
 use crate::id::{Generation, KernelName, OwnerId, PluginId};
 use crate::lifecycle::PluginState;
 use crate::service::LeaseState;
+use crate::unwind::catch_sync;
 
 /// The future returned by one effect's asynchronous cleanup.
 pub type EffectCleanupFuture =
@@ -123,9 +124,10 @@ impl Effect {
         self.description.as_str()
     }
 
-    fn run_revoke(&mut self) {
-        if let Some(revoke) = self.revoke.take() {
-            revoke();
+    fn run_revoke(&mut self) -> bool {
+        match self.revoke.take() {
+            Some(revoke) => catch_sync(revoke).is_ok(),
+            None => true,
         }
     }
 
@@ -1041,11 +1043,22 @@ impl EffectGroupInner {
         };
 
         let mut effects = effects;
+        let mut failures = Vec::new();
         for effect in &mut effects {
-            effect.run_revoke();
+            if !effect.run_revoke() {
+                // The payload is discarded by `catch_sync`; the report only
+                // keeps the plugin arrival point and stage.
+                failures.push(KernelError::plugin_panicked(
+                    self.plugin.clone(),
+                    self.generation,
+                    PanicStage::Revoke,
+                ));
+            }
         }
 
-        lock(&self.drain_state).effects = effects;
+        let mut drain_state = lock(&self.drain_state);
+        drain_state.failures.extend(failures);
+        drain_state.effects = effects;
     }
 }
 

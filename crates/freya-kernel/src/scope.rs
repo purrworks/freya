@@ -13,6 +13,7 @@ use crate::error::KernelError;
 use crate::id::{Generation, KernelName, OwnerId, ScopeId, ServiceId};
 use crate::plugin::ServiceDeclaration;
 use crate::service::{LeasedService, ServiceEntry, ServiceHandle, ServiceKey};
+use crate::unwind::{catch_sync, PanicPayload};
 
 type ServiceMap = BTreeMap<KernelName, Arc<ServiceEntry>>;
 type BridgeMap = BTreeMap<KernelName, Arc<BridgeEntry>>;
@@ -1030,16 +1031,20 @@ impl Scope {
             }
             progress.owner = Some(current);
         }
+        // The guard owns completion, not just the happy path. A panic from a
+        // path this function does not isolate (a poisoned kernel lock, a
+        // broken invariant) still wakes every waiter instead of leaving them
+        // parked forever on a scope whose owner unwound.
+        let _completion = CloseOwnerGuard {
+            state: Arc::clone(&self.state),
+        };
 
         let children = {
             let _mutation = self.mutation_guard();
             if self.state.closed.swap(true, Ordering::AcqRel) {
                 // Only one caller can own the closure, so this is a defensive
-                // branch: the scope was already closed by another path. Still
-                // complete the progress so a waiter never blocks forever.
-                let mut progress = mutex_lock(&self.state.close_progress);
-                progress.completed = true;
-                self.state.close_done.notify_all();
+                // branch: the scope was already closed by another path. The
+                // guard still completes the progress for any waiter.
                 return;
             }
 
@@ -1056,7 +1061,9 @@ impl Scope {
             .index
             .emit(None, ServiceChangeKind::ScopeClosed, self.id(), None, None);
         for hook in close_hooks {
-            hook(self.id());
+            if catch_sync(|| hook(self.id())).is_err() {
+                self.record_close_hook_panic();
+            }
         }
 
         for child in children {
@@ -1064,10 +1071,11 @@ impl Scope {
                 Self { state: child }.close();
             }
         }
+    }
 
+    fn record_close_hook_panic(&self) {
         let mut progress = mutex_lock(&self.state.close_progress);
-        progress.completed = true;
-        self.state.close_done.notify_all();
+        progress.failures.push(PanicPayload);
     }
 
     fn ensure_open(&self) -> Result<(), KernelError> {
@@ -1289,6 +1297,22 @@ pub(crate) struct ScopeState {
 struct CloseProgress {
     owner: Option<std::thread::ThreadId>,
     completed: bool,
+    failures: Vec<PanicPayload>,
+}
+
+/// Completes one scope closure when the owning call exits for any reason.
+struct CloseOwnerGuard {
+    state: Arc<ScopeState>,
+}
+
+impl Drop for CloseOwnerGuard {
+    fn drop(&mut self) {
+        let mut progress = mutex_lock(&self.state.close_progress);
+        progress.owner = None;
+        progress.completed = true;
+        drop(progress);
+        self.state.close_done.notify_all();
+    }
 }
 
 impl ScopeState {
@@ -1612,6 +1636,106 @@ mod tests {
         );
         let kept = expect_ok(child.resolve(ServiceKey::<u32>::from_name("typed")));
         assert_eq!(*kept, 7, "the old registration must stay visible");
+    }
+
+    #[test]
+    fn a_panicking_close_hook_still_closes_descendants_and_wakes_waiters() {
+        let root = Scope::new_root();
+        let child = expect_ok(root.create_child(ScopeVisibility::Inherit));
+        let key = ServiceKey::<u32>::from_name("child.service");
+        let _handle = expect_ok(child.register(key.clone(), Arc::new(7_u32)));
+
+        let hook_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::clone(&hook_entered);
+        let release = Arc::clone(&hook_release);
+        root.add_close_hook(move |_scope| {
+            {
+                let mut guard = mutex_lock(&entered.0);
+                *guard = true;
+                entered.1.notify_all();
+            }
+            let mut guard = mutex_lock(&release.0);
+            while !*guard {
+                guard = match release.1.wait(guard) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            panic!("close-hook-secret-payload");
+        });
+
+        let first = {
+            let root = root.clone();
+            std::thread::spawn(move || root.close())
+        };
+        {
+            let mut guard = mutex_lock(&hook_entered.0);
+            while !*guard {
+                guard = match hook_entered.1.wait(guard) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        }
+
+        let (finished, completion) = mpsc::channel();
+        let second = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                root.close();
+                let _sent = finished.send(());
+            })
+        };
+        assert!(
+            matches!(
+                completion.recv_timeout(Duration::from_millis(500)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "a concurrent close returned before the panicking hook finished"
+        );
+
+        {
+            let mut guard = mutex_lock(&hook_release.0);
+            *guard = true;
+            hook_release.1.notify_all();
+        }
+        match first.join() {
+            Ok(()) => {}
+            Err(_) => panic!("a caught close-hook panic escaped the closing thread"),
+        }
+        match completion.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(_) => panic!("the waiting close did not finish after the hook panicked"),
+        }
+        match second.join() {
+            Ok(()) => {}
+            Err(_) => panic!("the waiting close thread panicked"),
+        }
+
+        assert!(root.is_closed());
+        assert!(
+            child.is_closed(),
+            "a hook panic must not skip child closure"
+        );
+        assert_eq!(
+            expect_error(child.resolve(key)).code(),
+            crate::KernelErrorCode::ScopeClosed
+        );
+        let recorded = mutex_lock(&root.state.close_progress).failures.len();
+        assert_eq!(recorded, 1, "the close-hook panic must be recorded once");
+
+        // A second close is idempotent, and an unrelated scope tree still works.
+        root.close();
+        let other = Scope::new_root();
+        let other_child = expect_ok(other.create_child(ScopeVisibility::Inherit));
+        let _other_handle = expect_ok(other_child.register(
+            ServiceKey::<u32>::from_name("other.service"),
+            Arc::new(9_u32),
+        ));
+        other.close();
+        assert!(other.is_closed());
+        assert!(other_child.is_closed());
     }
 
     #[test]

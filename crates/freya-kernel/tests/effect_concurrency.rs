@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use freya_kernel::{
     Cancellation, DrainOutcome, DrainReport, Effect, EffectGroup, EffectGroupState, Generation,
-    KernelError, KernelErrorCode, OwnerId, PluginId,
+    KernelError, KernelErrorCode, OwnerId, PanicStage, PluginId,
 };
 
 fn plugin_id(name: &'static str) -> PluginId {
@@ -296,5 +296,49 @@ fn a_cancelled_drain_resumes_and_still_aggregates_every_failure() {
     let report: DrainReport = ready(group.drain());
     assert_eq!(report.failures().len(), 1);
     expect_code(&report.failures()[0], KernelErrorCode::ServiceNotFound);
+    assert_eq!(group.state(), EffectGroupState::Disposed);
+}
+
+#[test]
+fn a_panicking_revoke_still_runs_the_remaining_revocations_without_leaking_its_payload() {
+    let group = EffectGroup::new(
+        plugin_id("test.revoke-panic"),
+        OwnerId::allocate(),
+        Generation::allocate(),
+    );
+    let revoked = Arc::new(AtomicUsize::new(0));
+    expect_ok(group.add(Effect::new(
+        "panicking",
+        || panic!("revoke-secret-payload"),
+        || Box::pin(async { Ok::<(), KernelError>(()) }),
+    )));
+    let remaining = Arc::clone(&revoked);
+    expect_ok(group.add(Effect::new(
+        "remaining",
+        move || {
+            remaining.fetch_add(1, Ordering::SeqCst);
+        },
+        || Box::pin(async { Ok::<(), KernelError>(()) }),
+    )));
+
+    group.revoke();
+    assert_eq!(
+        revoked.load(Ordering::SeqCst),
+        1,
+        "a panicking revoke must not skip the remaining revoke callbacks"
+    );
+
+    let report = ready(group.drain());
+    assert_eq!(report.failures().len(), 1, "{report:?}");
+    expect_code(&report.failures()[0], KernelErrorCode::PluginPanicked);
+    match &report.failures()[0] {
+        KernelError::PluginPanicked { stage, .. } => assert_eq!(*stage, PanicStage::Revoke),
+        other => panic!("expected PLUGIN_PANICKED, got {other}"),
+    }
+    let rendered = format!("{report:?}");
+    assert!(
+        !rendered.contains("revoke-secret-payload"),
+        "the panic payload leaked into the drain report: {rendered}"
+    );
     assert_eq!(group.state(), EffectGroupState::Disposed);
 }

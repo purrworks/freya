@@ -45,7 +45,7 @@ impl Runtime {
             RealmLimits::default().value_limits,
         ));
         let lua_host = LuaHost::new(Arc::new(RuntimeDispatcher {
-            state: Arc::clone(&state),
+            state: Arc::downgrade(&state),
         }));
         Self::assemble(state, lua_host)
     }
@@ -62,7 +62,7 @@ impl Runtime {
         let state = Arc::new(RuntimeState::new(provider, limits.value_limits));
         let lua_host = LuaHost::with_limits(
             Arc::new(RuntimeDispatcher {
-                state: Arc::clone(&state),
+                state: Arc::downgrade(&state),
             }),
             limits,
         )
@@ -951,6 +951,56 @@ mod tests {
             let runtime = Runtime::new(Provider::new(Arc::new(generator)));
             drop(runtime);
         });
+    }
+
+    #[test]
+    fn dropping_a_runtime_with_a_mounted_app_releases_its_state_and_host_threads() {
+        let generator = match ScriptedGenerator::with_text("scripted/model", "hi") {
+            Ok(generator) => generator,
+            Err(error) => panic!("{error}"),
+        };
+        let runtime = Runtime::new(Provider::new(Arc::new(generator)));
+        let state_weak = Arc::downgrade(&runtime.handle.inner.state);
+        let executor_finished = runtime.handle.inner.state.host.finished();
+        let session = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(session) => session,
+            Err(error) => panic!("the test runtime could not start: {error}"),
+        };
+        let app = LuaPackage::new("lua.dropped-runtime", "1.0.0").with_source(
+            freya_lua_host::PackageSource::inline(
+                r#"freya.app.command("run", function() return { ready = true } end)"#,
+                "@lua.dropped-runtime/init.lua",
+            ),
+        );
+        let instance = match session.block_on(runtime.start_app(app, Vec::new())) {
+            Ok(instance) => instance,
+            Err(error) => panic!("the app did not start: {error}"),
+        };
+        let realm = match runtime.app_runtime(&instance) {
+            Some(realm) => realm,
+            None => panic!("the started app has no Lua realm"),
+        };
+        let realm_weak = Arc::downgrade(&realm);
+        drop(realm);
+
+        drop(runtime);
+        drop(session);
+
+        assert!(
+            state_weak.upgrade().is_none(),
+            "dropping the runtime must release the state even while an app is mounted"
+        );
+        assert!(
+            realm_weak.upgrade().is_none(),
+            "dropping the state must drop the app realm handle"
+        );
+        assert!(
+            executor_finished.load(std::sync::atomic::Ordering::Acquire),
+            "dropping the state must join the Tokio host executor thread"
+        );
     }
 
     #[test]

@@ -12,6 +12,21 @@ import sys
 REQUIRED_MLUA_FEATURES = {"async", "lua54", "send", "vendored"}
 ALLOWED_MLUA_FEATURES = REQUIRED_MLUA_FEATURES | {"default", "error-send"}
 
+# `freya-runtime` owns the only async executor. It needs the multi-thread
+# runtime, synchronization primitives, timers and macros; `rt` and
+# `tokio-macros` are activated transitively by those features. `default` is
+# allowed rather than required, but `full` and every unlisted feature are
+# rejected so a convenience feature cannot silently widen the runtime.
+ALLOWED_TOKIO_FEATURES = {
+    "default",
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "tokio-macros",
+}
+
 
 def cargo_tree(*args: str) -> str:
     result = subprocess.run(
@@ -51,9 +66,21 @@ def main() -> int:
         )
         return 1
 
+    tokio_output = cargo_tree("-i", "tokio")
+    tokio_features = set(re.findall(r'tokio feature "([^"]+)"', tokio_output))
+    unexpected_tokio = tokio_features - ALLOWED_TOKIO_FEATURES
+    if unexpected_tokio:
+        print(
+            f"unexpected tokio features: {sorted(unexpected_tokio)}; "
+            f"allowed: {sorted(ALLOWED_TOKIO_FEATURES)}",
+            file=sys.stderr,
+        )
+        return 1
+
     print(
         "feature contracts OK: Lua 5.4 + vendored + async + send "
-        "(no features beyond the allowed set); purr-kit core only"
+        "(no features beyond the allowed set); purr-kit core only; "
+        "tokio runtime/sync/time/macros without full or extra features"
     )
     return 0
 

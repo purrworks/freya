@@ -188,6 +188,10 @@ recorded while drain continues, and a transform or intercept panic stops the cha
 A handler that must unload its own activation requests that through its `EventHandlerContext`; the
 kernel runs the unload after the dispatch releases the handler lease. Synchronously unloading the
 handler's own owner from inside the handler is unsupported because it would wait on that lease.
+Close hooks and effect revoke callbacks use the same boundary. A panicking close hook is recorded as
+an internal close failure without its payload, and the scope still closes its descendants and wakes
+every concurrent closer; a panicking effect revoke is reported as `PLUGIN_PANICKED` with the
+`revoke` stage in the group's next drain report while the remaining revoke callbacks still run.
 
 A failure an adapter outside the kernel reports is not a kernel invariant bug, so the kernel does
 not relabel it. `KernelError::AdapterFailed` carries the adapter name, that adapter's own stable
@@ -258,6 +262,12 @@ is a genuinely asynchronous API that awaits the purr-kit future on the caller's 
 parking its thread. The runtime re-exports `CallContext` and `HostValue`, so a frontend does not
 depend on `freya-lua-host` for the runtime's input and output types.
 
+`stop_app`, a scope close reached through it, and kernel shutdown can wait for a realm command, a
+close hook or an effect drain to finish. A UI input or paint thread must not run those operations
+inline; a frontend moves them to a host executor or dedicated command task and keeps rendering
+responsive while the result arrives. Dropping a `Runtime` also joins its Tokio host executor thread,
+so teardown belongs on that same non-UI path.
+
 A successful run publishes one `freya.run.completed` live event in the instance scope. This is not
 an event log: token deltas, message records, projections, jobs, subagents, presentation broker
 authorization, app storage and approval handling remain later milestones. The runtime does not
@@ -277,7 +287,10 @@ The realm loads an explicit standard-library whitelist limited to `table`, `stri
 `dofile`/`loadfile`/`load`/`require`/`collectgarbage`/`print` doors, and enforces a memory limit
 plus an instruction hook. The `coroutine` library and async continuations are not provided in this
 slice, because a coroutine would run outside the instruction hook. Instruction or memory exhaustion
-terminates that realm and leaves other realms usable.
+terminates that realm and leaves other realms usable. The hook runs between Lua VM instructions; a
+blocking C library function called from Lua executes outside that accounting, so the hook cannot
+preempt it and does not provide a real wall-clock deadline. A host that needs a time bound supplies
+its own deadline or uses an interruptible native call and fails closed when neither is available.
 
 `HostValue` is the only value model crossing the boundary: null, bool, integer, finite float, UTF-8
 string, sequential array and string-keyed map, with depth, item and string-size limits. Cycles,

@@ -172,6 +172,9 @@ pub enum PanicStage {
     Load,
     /// [`Plugin::stop`](crate::Plugin::stop) panicked.
     Stop,
+    /// An effect's synchronous revoke callback panicked during unload or
+    /// scope closure.
+    Revoke,
 }
 
 impl PanicStage {
@@ -181,6 +184,7 @@ impl PanicStage {
             Self::Create => "create",
             Self::Load => "load",
             Self::Stop => "stop",
+            Self::Revoke => "revoke",
         }
     }
 }
