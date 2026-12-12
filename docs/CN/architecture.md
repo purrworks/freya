@@ -357,14 +357,18 @@ Prettier。
 
 ```sh
 pnpm install
+make setup
 make fmt
 make fmt-check
+make feature-check
 make doc
+make supply-chain
 make ci
 ```
 
-`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试、Clippy 和 Rustdoc，所有
-警告均按错误处理。
+`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试、Clippy、特性检查、Rustdoc
+和 cargo-deny，所有警告均按错误处理。首次克隆后运行 `make setup`，同时安装 JavaScript 工具链
+和固定版本的 cargo-deny。
 
 `docs/plans/` 和 `docs/design-notes/` 是忽略的本地工作笔记，不是发布产物或格式门禁输入。
 

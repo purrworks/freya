@@ -83,10 +83,38 @@ jobs:
           toolchain: stable
       - run: cargo doc --workspace --no-deps --locked
 
+  feature-check:
+    name: Feature and Lock Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - run: cargo metadata --locked --format-version 1 > /dev/null
+      - run: python3 scripts/check_features.py
+      - run: git diff --check
+      - run: git diff --exit-code
+
+  supply-chain:
+    name: Supply Chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - run: cargo install cargo-deny --version 0.21.0 --locked
+      - run: cargo deny check advisories licenses bans sources
+      - run: git diff --check
+      - run: git diff --exit-code
+
   required:
     name: CI Required
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [format, check, test, clippy, docs]
+    needs: [format, check, test, clippy, docs, feature-check, supply-chain]
     steps:
       - run: echo "All required CI checks passed"

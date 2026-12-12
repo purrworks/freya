@@ -25,19 +25,22 @@ Lua packages; chat personas are app data, not the platform's top-level abstracti
 Current repository-wide commands:
 
 ```bash
-pnpm install    # once per clone, or when the frontend lockfile changes
+make setup      # once per clone: pnpm dependencies and pinned cargo-deny
 make fmt        # write formatting: rustfmt, then Prettier
 make fmt-check  # check formatting without modifying files
 make check      # cargo check --workspace --locked
 make test       # cargo test --workspace --locked
 make lint       # clippy for all workspace targets, warnings as errors
+make feature-check # locked metadata, feature contracts and diff checks
 make doc        # workspace rustdoc, warnings as errors
+make supply-chain # cargo-deny advisories, licenses, bans and sources
 make ci         # the complete current gate
 ```
 
-`make ci` runs formatting checks, locked Cargo check, tests, Clippy and rustdoc. Run the checks for
-every package touched by a change once those packages and their scripts exist. Do not claim that a
-build, test or lint ran when its manifest or entry point does not exist.
+`make ci` runs formatting checks, locked Cargo check, tests, Clippy, feature checks, rustdoc and
+cargo-deny. Run the checks for every package touched by a change once those packages and their
+scripts exist. Do not claim that a build, test or lint ran when its manifest or entry point does not
+exist.
 
 `cargo build` succeeding is not sufficient evidence: lints and behaviour tests carry rules that a
 build does not check.

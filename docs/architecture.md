@@ -407,14 +407,18 @@ Prettier.
 
 ```sh
 pnpm install
+make setup
 make fmt
 make fmt-check
+make feature-check
 make doc
+make supply-chain
 make ci
 ```
 
-`make ci` is the current complete gate: formatting, locked Cargo check, tests, Clippy and rustdoc
-with warnings denied.
+`make ci` is the current complete gate: formatting, locked Cargo check, tests, Clippy, feature
+checks, rustdoc and cargo-deny with warnings denied. Run `make setup` once per clone to install the
+pinned cargo-deny as well as the JavaScript tooling.
 
 Local working notes under `docs/plans/` and `docs/design-notes/` are ignored and are not release
 artifacts or formatting-gate inputs.

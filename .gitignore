@@ -13,6 +13,7 @@
 !/README_CN.md
 !/Cargo.toml
 !/Cargo.lock
+!/deny.toml
 !/package.json
 !/pnpm-lock.yaml
 !/pnpm-workspace.yaml
@@ -23,6 +24,7 @@
 !/crates/
 !/docs/
 !/packages/
+!/scripts/
 !/personas/
 !/plugins/
 !/skills/

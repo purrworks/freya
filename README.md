@@ -36,10 +36,11 @@ executable itself is still `freya`.
 
 ## Formatting
 
-Install the JavaScript tooling with `pnpm install`, then run `make fmt` to format Rust with
-`rustfmt` and the documentation and Web sources with Prettier. Use `make fmt-check` to check without
-modifying files. Run `make doc` for rustdoc and `make ci` for the complete current gate: formatting,
-locked Cargo check, tests, Clippy and rustdoc with warnings denied.
+Run `make setup` once per clone to install JavaScript tooling and the pinned cargo-deny. Use
+`make fmt` to format Rust with `rustfmt` and the documentation and Web sources with Prettier. Use
+`make fmt-check` to check without modifying files. Run `make doc` for rustdoc and `make ci` for the
+complete current gate: formatting, locked Cargo check, tests, Clippy, feature checks, rustdoc and
+cargo-deny with warnings denied.
 
 ## Status
 
