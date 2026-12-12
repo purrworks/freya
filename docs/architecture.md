@@ -423,6 +423,16 @@ pinned cargo-deny as well as the JavaScript tooling.
 Local working notes under `docs/plans/` and `docs/design-notes/` are ignored and are not release
 artifacts or formatting-gate inputs.
 
+## Continuous integration
+
+GitHub Actions mirrors the local gate. `CI Required` is required on `main` and aggregates
+formatting, locked checks, tests, Clippy, rustdoc, feature and lock contracts, cargo-deny,
+Windows/macOS tests, and Rust 1.90 plus stable.
+
+Future frontend jobs belong to their implementation milestones: Tauri system dependencies and
+desktop builds, TUI smoke tests, TypeScript lint/typecheck/build, web-plugin sandbox tests, and
+packaging or signing. No empty frontend jobs are added before those implementations exist.
+
 ## Milestones
 
 1. Establish the workspace, toolchain, dependency directions and verification gates.

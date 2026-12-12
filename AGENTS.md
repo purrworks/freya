@@ -45,6 +45,24 @@ exist.
 `cargo build` succeeding is not sufficient evidence: lints and behaviour tests carry rules that a
 build does not check.
 
+## Continuous integration
+
+GitHub Actions mirrors the local gate. `CI Required` is a required check on `main` and aggregates:
+
+- rustfmt and Prettier.
+- Locked Cargo check and workspace tests.
+- Clippy and rustdoc with warnings denied.
+- Locked metadata, mlua/purr-kit feature contracts, diff checks and cargo-deny.
+- Windows and macOS workspace tests.
+- Rust 1.90 MSRV and stable.
+
+Do not treat a pull request as complete while `CI Required` is pending or failing. Local green does
+not override a red remote check.
+
+Add frontend jobs only when their implementations exist: Tauri system dependencies and desktop
+builds, TUI smoke tests, TypeScript lint/typecheck/build, web-plugin sandbox tests, and packaging or
+signing. Do not add empty placeholders for those checks.
+
 ## Definition of done
 
 1. Formatting and every existing gate relevant to the change pass, with no warnings.

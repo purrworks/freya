@@ -372,6 +372,16 @@ make ci
 
 `docs/plans/` 和 `docs/design-notes/` 是忽略的本地工作笔记，不是发布产物或格式门禁输入。
 
+## 持续集成
+
+GitHub Actions 与本地门禁一致。`CI Required` 是 `main` 的必需检查，聚合格式检查、锁定检查、
+测试、Clippy、Rustdoc、特性与锁文件契约、cargo-deny、Windows/macOS 测试，以及 Rust 1.90 和
+stable。
+
+未来前端检查属于对应实现里程碑：Tauri 系统依赖与桌面构建、TUI 冒烟测试、TypeScript
+lint/typecheck/build、Web 插件沙箱测试，以及打包或签名。在这些实现存在之前，不添加空的
+前端 Job。
+
 ## 里程碑
 
 1. 建立 Workspace、工具链、依赖方向和验证门禁。

@@ -42,6 +42,11 @@ sources with Prettier. Use `make fmt-check` to check without modifying files. Ru
 rustdoc and `make ci` for the complete current gate: formatting, locked Cargo check, tests, Clippy,
 feature checks, rustdoc and cargo-deny with warnings denied.
 
+## Continuous integration
+
+`CI Required` runs on GitHub for every pull request and is required on `main`. It covers the local
+gate, feature and lock contracts, cargo-deny, Windows/macOS tests, and Rust 1.90 plus stable.
+
 ## Status
 
 Early implementation stage. The four Rust crates and verification gates exist. The kernel provides a

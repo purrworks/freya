@@ -39,6 +39,11 @@ crates.io 上裸名 `freya` 是一个无关的 GUI 库，因此发布的库 crat
 文件。运行 `make doc` 可以检查 Rustdoc，运行 `make ci` 可以执行当前完整门禁：格式检查、锁定
 依赖的 Cargo Check、测试、Clippy、特性检查、Rustdoc 和 cargo-deny，所有警告均按错误处理。
 
+## 持续集成
+
+每个 Pull Request 都会运行 `CI Required`，该检查也是 `main` 的必需状态。它覆盖本地门禁、
+特性与锁文件契约、cargo-deny、Windows/macOS 测试，以及 Rust 1.90 和 stable。
+
 ## 状态
 
 早期实现阶段。四个 Rust crate 和验证门禁已经存在。Kernel 提供类型化、带作用域的服务注册表、
