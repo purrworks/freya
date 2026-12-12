@@ -5,8 +5,13 @@
   <a href="lua-host.md">简体中文</a>
 </p>
 
-状态：目标设计。`freya-lua-host` Crate 边界已经存在，但本文描述的 Lua Host API 与行为尚未
-实现。
+状态：目标设计，并已落地第一条切片。App Managed Realm、有界 Lua 包加载、`HostValue`、窄范围的
+`freya.context` / `freya.events` / `freya.tools` / `freya.llm` / `freya.app` SDK、服务与 Notify
+注册、purr-kit 工具列出以及指令/内存限制已实现。已实现的 App Managed 标准库策略很窄：只加载
+`table`、`string`、`math` 与 `utf8`，不提供 `coroutine` 库或异步续体。Host Trusted 与 Worker
+Sandboxed 模式、通用模块加载器、Coroutine/Stream 异步续体、存储/网络/进程 Capability、UI、
+Projection、Job、Subagent 以及目标 SDK 的其余部分尚未实现。Runtime 与架构文档精确描述已实现
+的垂直切片。
 
 本文定义 `freya-lua-host`：Rust 权限体系与 Lua 应用行为之间的边界。上层应用架构仍见
 [architecture.md](architecture.md)。
@@ -45,9 +50,10 @@ Rust 服务和注册机制的受限视图。
 ## 职责边界
 
 ```text
-Tauri 与 TypeScript
-  |-- 桌面窗口和受信任工作台
-  |-- 沙箱化 App 与插件 UI
+前端适配器
+  |-- Tauri 桌面窗口和受信任 TypeScript 工作台
+  |-- 规划中的 TUI 通过直接 Rust 调用渲染
+  |-- 沙箱化桌面 Web UI
   |
   v
 freya-runtime
@@ -234,6 +240,11 @@ PENDING -> LOADING -> ACTIVE -> UNLOADING -> DISPOSED
 从注册表消费者的角度看，激活是原子的。包 setup 成功前，它的服务和工具不可公开发现。
 如果激活包含 Web 贡献，Host 可以等待 UI 扩展宿主确认。
 
+在当前已实现的 Lua 切片中，包入口注册的工具先暂存在其 `LuaToolSource` 中，只有 Kernel 提交
+该激活后才会被列出。失败或已回滚的激活因此不能替换它试图替换的旧 Generation 定义。一个
+Source 对同一工具名最多列出一个定义；旧 Generation Drain 期间由最新的已提交 Generation 应答。
+purr-kit Registry 在下一次 `Registry::refresh` 时看到这一变化。
+
 加载或激活失败时：
 
 1. 把包标记为 `FAILED`。
@@ -264,6 +275,10 @@ Lua disposer 只是便利接口，绝不是唯一清理机制。
 服务注册具有 generation。旧 Run 可以保留旧 generation 到安全边界，新 Run 解析到替代实现。
 Agent Loop 在 turn boundary 替换，不能在 turn 中途释放它的 callback。
 
+Revoke 与 Close 是同步操作，可能等待 Realm 命令、Close Hook、Effect 清理或 Realm Owner 线程结束。
+UI 输入或绘制线程不得内联执行 Unload、`stop_app`、Scope 关闭或 Kernel Shutdown；前端应把它们
+交给 Host Executor 或专用命令 Task，并保持渲染响应。
+
 ## 异步执行与取消
 
 Lua async function 是等待 Rust 工作的 coroutine：
@@ -288,6 +303,10 @@ Lua handler
 
 后台 Task 属于 EffectGroup。包卸载或 App 停止会取消任务、关闭流、终止子进程，并以取消
 结果恢复等待中的 continuation。孤儿 Task 和不可取消的阻塞原生调用都不是合法 Host 行为。
+
+Lua 指令 Hook 不是墙钟 Deadline。它只在 VM 指令之间运行，Lua 调用的阻塞 C 库函数可以在预算
+之外持续到返回。需要受限调用的 Host 必须自行提供 Deadline 或可中断的原生操作，无法强制执行时
+必须 Fail Closed。
 
 ## CallContext 与 capability 传播
 
@@ -414,6 +433,11 @@ App Managed Realm 默认：
 路径穿越、绝对路径 import 和逃出包模块根目录都会被拒绝。默认禁用原生 C 模块，因为它们
 可能让进程崩溃并绕过 Lua 层控制。
 
+已实现切片：App Managed Realm 只加载 `table`、`string`、`math` 与 `utf8` 扩展库。Base Library
+与包加载器的 `dofile`、`loadfile`、`load`、`require`、`collectgarbage` 与 `print` 入口已移除。
+本切片没有能把 coroutine 执行纳入 Realm 指令 Hook 的续体桥，因此不加载 `coroutine`；在异步桥
+能够计量续体之前，该库保持缺失。
+
 ## Lua SDK 接口面
 
 初版 SDK 保持窄小：
@@ -435,7 +459,7 @@ Lua table 伪造。
 
 ## App、Instance 与 UI
 
-App 可以包含 Lua Host 半部与可选 TypeScript Web 半部：
+App 可以包含 Lua Host 半部、前端无关的语义 UI 贡献和可选 TypeScript Web 半部：
 
 ```text
 research-app/
@@ -445,12 +469,15 @@ research-app/
 ```
 
 二者共享包身份、版本和逻辑生命周期，但不共享 JavaScript 或 Lua Realm。Web 半部仍在沙箱
-中运行，并使用 Runtime Broker。
+中运行，并在桌面前端使用 Runtime Broker。
 
-Lua App 不操作 DOM。它注册 page、panel、command、tool renderer、设置和审批处理器等描述。
-Broker 给 UI 调用附加不可伪造的 App 和 Instance 身份，并在卸载时撤销。
+Lua App 不操作 DOM 或终端后端。它注册 page、panel、command、tool renderer、设置和审批处理器
+等描述。语义描述是前端无关的；可选 TypeScript Bundle 明确只属于桌面端，TUI 绝不执行它。
+Package 声明支持的前端能力和语义降级。Broker 给 UI 调用附加不可伪造的 App 和 Instance 身份，
+并在卸载时撤销。
 
-通用平台操作使用与 App 无关的 Tauri command：
+通用平台操作在不同前端中都与 App 无关。Tauri 适配器映射为 Command 和 Channel；TUI 直接调用
+同一 Runtime 契约：
 
 ```text
 list_apps
@@ -493,6 +520,13 @@ Session 只是 Chat App 的一种投影，不是平台唯一的执行模型。
 | UI 激活失败         | 回滚或标记贡献失败，不留下 Broker 权限           |
 
 人类可读消息还要配套稳定错误码或 kind。traceback 是诊断数据，跨信任边界前必须过滤。
+
+Lua Host 失败跨过 Kernel 边界时保留自己的身份。Kernel 错误是 `ADAPTER_FAILED`，携带适配器名称
+`lua-host`、`LuaHostErrorCode` 拼写与 Lua 消息，因此包 Load 失败保留 `PLUGIN_LOAD_FAILED` 并把
+它作为 `source`，Notify Handler 失败则保留在分发的观察者失败列表中。入口文件缺失报告 `IO`，
+非法 Lua 语法或非法注册报告 `PACKAGE_INVALID` 或 `REGISTRATION_INVALID`，预算耗尽报告
+`INSTRUCTION_LIMIT` 或 `MEMORY_LIMIT`。Lua Host 不会把自己的失败映射成
+`INTERNAL_STATE_ERROR`；激活期间由 Kernel 自己的注册或订阅产生的错误保留 Kernel 的 Code。
 
 ## 热重载
 
@@ -559,6 +593,7 @@ Host 暴露当前生命周期、等待中的依赖、活跃 generation、任务�
 
 - 包模块加载不能逃出根目录，默认也不能加载原生模块。
 - App Managed 代码不能通过 `io`、`os`、`debug` 或 bytecode 绕过 capability。
+- coroutine 不能绕开 Realm 指令预算执行；在续体可被计量之前，该库保持缺失。
 - 指令与内存耗尽会让当前 Realm 失败，但不破坏其他 Realm。
 - 重载清理模块缓存、排空旧 generation，并只恢复显式状态。
 
@@ -570,7 +605,8 @@ Host 暴露当前生命周期、等待中的依赖、活跃 generation、任务�
 4. **Service Bridge**：`provide` / `inject`、有作用域 proxy、generation 和依赖重载。
 5. **工具与模型切片**：一个 Lua 工具、一个 Fake Provider 和一个 Lua 默认 Loop。
 6. **App Runtime**：App、Instance、Run、通用 EventLog 和投影。
-7. **Tauri 集成**：通用 App Command、Channel 和 TypeScript Chat UI。
+7. **前端集成**：通用 App 操作和流、Tauri 参考 UI，以及后续 TUI 无需修改 Host 即可消费的
+   前端无关语义 UI 契约。
 8. **Capability 完整化**：CallContext 传播、存储隔离和委托权限。
 9. **第二个参考 App**：Research 或 Automation，证明 Runtime 不依赖聊天。
 10. **Worker Realm**：只有不可信 App 产生真实需求时才实现独立进程隔离。
@@ -585,8 +621,9 @@ Lua Chat App
   -> Fake LLM Provider
   -> Lua 工具
   -> Rust capability 检查
-  -> Tauri Channel
-  -> TypeScript UI
+  -> Runtime Stream
+  -> Tauri 参考 UI
+  -> 后续 TUI 复用同一 Runtime 契约
   -> 卸载插件
   -> 验证工具、事件、任务和 UI 权限全部消失
 ```

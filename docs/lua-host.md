@@ -5,8 +5,15 @@
   <a href="CN/lua-host.md">简体中文</a>
 </p>
 
-Status: target design. The `freya-lua-host` crate boundary exists, but none of the Lua host APIs or
-behaviour in this document is implemented yet.
+Status: target design with an implemented first slice. App Managed realms, bounded Lua package
+loading, `HostValue`, the narrow `freya.context` / `freya.events` / `freya.tools` / `freya.llm` /
+`freya.app` SDK, service and notify registration, purr-kit tool listing and instruction/memory
+limits exist. The implemented App Managed standard-library policy is narrow: only `table`, `string`,
+`math` and `utf8` are loaded, and no `coroutine` library or async continuation is available. Host
+Trusted and Worker Sandboxed modes, the general module loader, coroutine/stream async continuations,
+storage/network/process capabilities, UI, projections, jobs, subagents and the rest of the target
+SDK are not implemented. The runtime and architecture documents describe the implemented vertical
+slice precisely.
 
 This document owns the design of `freya-lua-host`: the boundary between Rust's authority and Lua's
 application behaviour. The higher-level application architecture remains in
@@ -48,9 +55,10 @@ The Lua host must not grow a second service registry, plugin manager or capabili
 ## Responsibility boundaries
 
 ```text
-Tauri and TypeScript
-  |-- desktop windows and trusted workspace
-  |-- sandboxed app and plugin UI
+Frontend adapters
+  |-- Tauri desktop windows and trusted TypeScript workspace
+  |-- planned TUI rendering through direct Rust calls
+  |-- sandboxed desktop web UI
   |
   v
 freya-runtime
@@ -242,6 +250,13 @@ Activation is atomic from the registry consumer's perspective. A service or tool
 discoverable until its package setup succeeds. If activation includes a web contribution, the host
 may wait for the UI extension host to acknowledge it.
 
+For the implemented Lua slice this means a tool registered by a package entry is staged in its
+`LuaToolSource` and becomes listable only after the kernel commits that activation. A failed or
+rolled-back activation therefore never replaces the definition of the generation it tried to
+replace. One source lists at most one definition per tool name; while an older generation drains,
+the newest committed generation answers. The purr-kit registry sees the change on the next
+`Registry::refresh`.
+
 A load or activation failure:
 
 1. Marks the package `FAILED`.
@@ -273,6 +288,11 @@ A service registration has a generation. An old run may retain the old generatio
 boundary, while new runs resolve the replacement. An agent loop is replaced at a turn boundary; its
 callbacks are not freed in the middle of a turn.
 
+Revoke and close are synchronous and may wait for a realm command, a close hook, an effect cleanup
+or the realm owner thread to stop. A UI input or paint thread must not run unload, `stop_app`, scope
+close or kernel shutdown inline; the frontend dispatches them to a host executor or dedicated
+command task and keeps rendering responsive.
+
 ## Async execution and cancellation
 
 Lua async functions are coroutines waiting on Rust work:
@@ -298,6 +318,11 @@ Every async operation must define:
 Background tasks belong to an `EffectGroup`. Package unload or app stop cancels tasks, closes
 streams, terminates child processes and resumes pending continuations with cancellation. Orphan
 Tasks and uncancellable blocking native calls are not valid host behaviour.
+
+The Lua instruction hook is not a wall-clock deadline. It runs between VM instructions, so a
+blocking C library function called from Lua can exceed the budget until it returns. A host that
+needs a bounded call supplies its own deadline or an interruptible native operation, and fails
+closed when it cannot enforce one.
 
 ## CallContext and capability propagation
 
@@ -432,6 +457,12 @@ App Managed realms default to:
 Path traversal, absolute-path imports and escaping the package module root are rejected. Native C
 modules are disabled by default because they can crash the process and bypass Lua-level controls.
 
+Implemented slice: App Managed realms load only the `table`, `string`, `math` and `utf8` extension
+libraries. The base-library and package-loader `dofile`, `loadfile`, `load`, `require`,
+`collectgarbage` and `print` entries are removed. `coroutine` is not loaded because this slice has
+no continuation bridge that keeps coroutine execution under the realm instruction hook; it stays
+absent until the async bridge accounts for continuations.
+
 ## Lua SDK surface
 
 The initial SDK remains narrow:
@@ -453,7 +484,8 @@ Opaque handles cannot be forged by constructing similar Lua tables.
 
 ## Apps, instances and UI
 
-An app may contain a Lua host half and an optional TypeScript web half:
+An app may contain a Lua host half, frontend-neutral semantic UI contributions and an optional
+TypeScript web half:
 
 ```text
 research-app/
@@ -463,13 +495,16 @@ research-app/
 ```
 
 They share package identity, version and logical lifecycle, but not a JavaScript or Lua realm. The
-web half remains sandboxed and uses the runtime broker.
+web half remains sandboxed and uses the runtime broker on the desktop frontend.
 
-Lua apps do not manipulate the DOM. They register descriptors for pages, panels, commands, tool
-renderers, settings and approval handlers. The broker attaches unforgeable app and instance identity
-to UI calls and revokes them during unload.
+Lua apps do not manipulate the DOM or terminal backends. They register descriptors for pages,
+panels, commands, tool renderers, settings and approval handlers. Semantic descriptors are
+frontend-neutral; an optional TypeScript bundle is explicitly desktop-only and is never executed by
+the TUI. Packages declare supported frontend capabilities and any semantic fallback. The broker
+attaches unforgeable app and instance identity to UI calls and revokes them during unload.
 
-Generic platform operations use app-independent Tauri commands:
+Generic platform operations are app-independent across frontends. The Tauri adapter maps them to
+commands and channels; the TUI calls the same runtime contract directly:
 
 ```text
 list_apps
@@ -514,6 +549,15 @@ Storage rules:
 
 Human-readable messages are accompanied by stable error codes or kinds. Tracebacks are diagnostic
 data and are filtered before crossing trust boundaries.
+
+A Lua host failure keeps its identity when it crosses the kernel boundary. The kernel error is
+`ADAPTER_FAILED` with the adapter name `lua-host`, the `LuaHostErrorCode` spelling and the Lua
+message, so a package load keeps `PLUGIN_LOAD_FAILED` with that error as its `source` and a notify
+handler keeps it among the dispatch's observer failures. A missing entry file therefore reports
+`IO`, invalid Lua syntax or an invalid registration reports `PACKAGE_INVALID` or
+`REGISTRATION_INVALID`, and an exhausted budget reports `INSTRUCTION_LIMIT` or `MEMORY_LIMIT`. The
+Lua host never maps its failures to `INTERNAL_STATE_ERROR`; a kernel registration or subscription
+error raised during activation keeps the kernel's own code.
 
 ## Hot reload
 
@@ -580,6 +624,8 @@ errors. A plugin stuck in `PENDING` must be diagnosable without reading its sour
 
 - Package module loading cannot escape its root or load native modules by default.
 - App Managed code cannot bypass capabilities through `io`, `os`, `debug` or bytecode loading.
+- A coroutine cannot execute outside the realm instruction budget; the library is absent until
+  tracked continuations exist.
 - Instruction and memory exhaustion fail the realm without corrupting other realms.
 - Reload cleans module caches, drains old generations and restores only explicit state.
 
@@ -591,7 +637,8 @@ errors. A plugin stuck in `PENDING` must be diagnosable without reading its sour
 4. **Service bridge**: `provide` / `inject`, scoped proxies, generations and dependent reload.
 5. **Tool and model slice**: one Lua tool, a fake provider and a Lua default loop.
 6. **App runtime**: apps, instances, runs, generic event logs and projections.
-7. **Tauri integration**: generic app commands, Channels and the TypeScript chat UI.
+7. **Frontend integration**: generic app operations and streams, the Tauri reference UI and a
+   frontend-neutral semantic UI contract that a later TUI can consume without changing the host.
 8. **Capability completion**: CallContext propagation, storage isolation and delegated authority.
 9. **Second reference app**: Research or Automation to prove the runtime is not chat-specific.
 10. **Worker realms**: separate-process isolation only when untrusted apps earn the requirement.
@@ -606,8 +653,9 @@ Lua chat app
   -> fake LLM provider
   -> Lua tool
   -> Rust capability check
-  -> Tauri Channel
-  -> TypeScript UI
+  -> runtime stream
+  -> Tauri reference UI
+  -> later TUI through the same runtime contract
   -> unload the plugin
   -> verify tools, events, tasks and UI authority disappear
 ```
