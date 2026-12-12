@@ -50,8 +50,9 @@ crates.io 上裸名 `freya` 是一个无关的 GUI 库，因此发布的库 crat
 服务 Lease、可逆 Effect、事务化插件激活（每次激活在目标 Provider Scope 下拥有私有子 Scope，
 只发布 Descriptor 声明的服务）、带 Pending Operation 与 Provider 变化策略的依赖调度、带作用域
 实时事件、可取消且可恢复的 Drain 与 Shutdown、Panic 隔离、运行时名称、统一只读
-`Kernel::snapshot`，以及可部署到任意存活 Provider Scope 的 `mount` / `unload` / `reload`
-Supervisor。
+`Kernel::snapshot`、可部署到任意存活 Provider Scope 的 `mount` / `unload` / `reload`
+Supervisor，以及保留外部适配器稳定 Code 与消息、不谎报为 Kernel 内部错误的
+`ADAPTER_FAILED` 结构化错误。
 
 第一条垂直切片已经把真实 Lua 5.4 包接入 Kernel 与 purr-kit：
 
@@ -61,7 +62,8 @@ Supervisor。
   环境入口已移除；本切片不提供 `coroutine` 库或异步续体。运行时命名的 `LuaPackage` 作为
   Kernel 插件挂载，可以注册服务、Notify Handler、App Command 和 purr-kit 工具；Lua 代码可以
   调用注入的 `llm.generate` 与 `tools.invoke`。`LuaToolSource` 把 Lua 工具暴露给 purr-kit
-  Registry，并在激活撤销时移除它们。
+  Registry，并在激活撤销时移除它们。Load 或 Notify Handler 失败以 `ADAPTER_FAILED` 进入 Kernel，
+  保留 `LuaHostErrorCode` 拼写与 Lua 消息，因此包失败不会被报告为 Kernel Bug。
 - `freya-plugins` 提供确定性的 `ScriptedGenerator`，实现 purr-kit 真实的 `Generator` 与
   `Stream` trait。
 - `freya-runtime` 拥有 `Runtime` / `RuntimeHandle`、`AppInstanceId`、`RunId` 和 `CallContext`

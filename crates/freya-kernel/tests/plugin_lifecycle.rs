@@ -243,6 +243,7 @@ fn new_error_codes_have_stable_spellings() {
         KernelErrorCode::StaleGeneration.as_str(),
         "STALE_GENERATION"
     );
+    assert_eq!(KernelErrorCode::AdapterFailed.as_str(), "ADAPTER_FAILED");
 }
 
 #[test]

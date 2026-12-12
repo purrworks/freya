@@ -508,6 +508,13 @@ Session 只是 Chat App 的一种投影，不是平台唯一的执行模型。
 
 人类可读消息还要配套稳定错误码或 kind。traceback 是诊断数据，跨信任边界前必须过滤。
 
+Lua Host 失败跨过 Kernel 边界时保留自己的身份。Kernel 错误是 `ADAPTER_FAILED`，携带适配器名称
+`lua-host`、`LuaHostErrorCode` 拼写与 Lua 消息，因此包 Load 失败保留 `PLUGIN_LOAD_FAILED` 并把
+它作为 `source`，Notify Handler 失败则保留在分发的观察者失败列表中。入口文件缺失报告 `IO`，
+非法 Lua 语法或非法注册报告 `PACKAGE_INVALID` 或 `REGISTRATION_INVALID`，预算耗尽报告
+`INSTRUCTION_LIMIT` 或 `MEMORY_LIMIT`。Lua Host 不会把自己的失败映射成
+`INTERNAL_STATE_ERROR`；激活期间由 Kernel 自己的注册或订阅产生的错误保留 Kernel 的 Code。
+
 ## 热重载
 
 重载按依赖所有权执行：

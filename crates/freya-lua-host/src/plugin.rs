@@ -17,6 +17,10 @@ use crate::realm::{CallbackId, RealmFuture, RealmHandle, RealmLimits};
 use crate::tool::{tool_definition, LuaTool, LuaToolSource};
 use crate::value::HostValue;
 
+/// The stable adapter name the Lua host reports when it maps one of its
+/// failures into a kernel error.
+pub const LUA_HOST_ADAPTER: &str = "lua-host";
+
 /// One Lua-provided service endpoint.
 ///
 /// A consumer resolves it with a [`ServiceKey`] whose name matches the
@@ -385,7 +389,7 @@ struct LuaPlugin {
 
 impl LuaPlugin {
     async fn activate(&mut self, context: PluginContext) -> Result<(), KernelError> {
-        self.package.validate().map_err(lua_load_error)?;
+        self.package.validate().map_err(adapter_failure)?;
         let generation = context.generation();
         let plugin_id = context.plugin_id();
         let base_context = self
@@ -394,27 +398,24 @@ impl LuaPlugin {
             .with_plugin(plugin_id.clone())
             .with_cancellation(Cancellation::new());
 
-        let realm = self.host.start_realm().map_err(lua_load_error)?;
+        let realm = self.host.start_realm().map_err(adapter_failure)?;
         let revoke_realm = realm.clone();
         let cleanup_realm = realm.clone();
-        context
-            .effect_group()
-            .add(Effect::new(
-                "lua realm",
-                move || revoke_realm.close(),
-                move || {
-                    Box::pin(async move {
-                        cleanup_realm.shutdown();
-                        Ok::<(), KernelError>(())
-                    })
-                },
-            ))
-            .map_err(lua_load_error)?;
+        context.effect_group().add(Effect::new(
+            "lua realm",
+            move || revoke_realm.close(),
+            move || {
+                Box::pin(async move {
+                    cleanup_realm.shutdown();
+                    Ok::<(), KernelError>(())
+                })
+            },
+        ))?;
 
         let batch = realm
             .load(self.package.source(), base_context.clone())
             .await
-            .map_err(lua_load_error)?;
+            .map_err(adapter_failure)?;
         let commands = batch.commands.into_iter().collect::<BTreeMap<_, _>>();
         let runtime = Arc::new(LuaPackageRuntime::new(
             realm,
@@ -429,14 +430,11 @@ impl LuaPlugin {
         if let Some(source) = &self.tool_source {
             source.revoke(generation);
             let revoke_source = Arc::clone(source);
-            context
-                .effect_group()
-                .add(Effect::new(
-                    "lua tools",
-                    move || revoke_source.revoke(generation),
-                    || Box::pin(async { Ok::<(), KernelError>(()) }),
-                ))
-                .map_err(lua_load_error)?;
+            context.effect_group().add(Effect::new(
+                "lua tools",
+                move || revoke_source.revoke(generation),
+                || Box::pin(async { Ok::<(), KernelError>(()) }),
+            ))?;
         }
 
         for (name, callback) in batch.services {
@@ -444,9 +442,8 @@ impl LuaPlugin {
                 runtime: Arc::clone(&runtime),
                 callback,
             });
-            let _registered = context
-                .register(ServiceKey::<dyn LuaService>::from_name(name), handle)
-                .map_err(lua_load_error)?;
+            let _registered =
+                context.register(ServiceKey::<dyn LuaService>::from_name(name), handle)?;
         }
 
         for (name, callback) in batch.events {
@@ -454,22 +451,20 @@ impl LuaPlugin {
             let event_key = EventKey::<HostValue>::notify_named(name);
             let handler_runtime = Arc::clone(&runtime);
             let handler_context = base_context.clone();
-            let _subscription = context
-                .subscribe_notify_in(
-                    event_key,
-                    SubscriptionScope::Subtree(context.provider_scope_id()),
-                    move |envelope, handler| {
-                        dispatch_notify(
-                            Arc::clone(&handler_runtime),
-                            callback,
-                            event_name.clone(),
-                            envelope,
-                            handler,
-                            handler_context.clone(),
-                        )
-                    },
-                )
-                .map_err(lua_load_error)?;
+            let _subscription = context.subscribe_notify_in(
+                event_key,
+                SubscriptionScope::Subtree(context.provider_scope_id()),
+                move |envelope, handler| {
+                    dispatch_notify(
+                        Arc::clone(&handler_runtime),
+                        callback,
+                        event_name.clone(),
+                        envelope,
+                        handler,
+                        handler_context.clone(),
+                    )
+                },
+            )?;
         }
 
         if let Some(source) = &self.tool_source {
@@ -479,7 +474,7 @@ impl LuaPlugin {
                     &registration.description,
                     registration.input_schema,
                 )
-                .map_err(lua_load_error)?;
+                .map_err(adapter_failure)?;
                 let tool = Arc::new(
                     LuaTool::new(
                         definition,
@@ -488,7 +483,7 @@ impl LuaPlugin {
                         base_context.clone(),
                         self.host.limits().value_limits,
                     )
-                    .map_err(lua_load_error)?,
+                    .map_err(adapter_failure)?,
                 );
                 source.register(generation, tool);
             }
@@ -559,21 +554,19 @@ fn dispatch_notify(
                 cancellation,
             )
             .await
-            .map_err(|_| KernelError::InternalState {
-                detail: "a Lua event handler failed",
-            })?;
+            .map_err(adapter_failure)?;
         Ok(())
     })
 }
 
-fn lua_load_error<E>(_error: E) -> KernelError {
-    // The kernel wraps this into `PluginLoadFailed` with the activation's own
-    // plugin identity and generation. The Lua host's stable code is available
-    // from the realm API; a `KernelError` has no place to carry an external
-    // source from this crate.
-    KernelError::InternalState {
-        detail: "a Lua package failed to load",
-    }
+/// Maps one Lua host failure into the kernel's structured adapter failure.
+///
+/// The kernel wraps this in `PluginLoadFailed` with the activation's own
+/// plugin identity and generation, or records it as a notify handler failure.
+/// The Lua host's stable code and message survive the boundary, so a caller
+/// can tell a package failure from a kernel invariant bug.
+fn adapter_failure(error: LuaHostError) -> KernelError {
+    KernelError::adapter_failed(LUA_HOST_ADAPTER, error.code().as_str(), error.message())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

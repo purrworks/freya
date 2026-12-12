@@ -227,6 +227,10 @@ confined.
 - A plugin load error becomes `FAILED` and remains isolated where the lifecycle promises isolation.
 - Preserve source errors across adapter boundaries. IPC errors need stable, serializable codes or
   kinds in addition to human-readable messages.
+- An external adapter failure crossing into the kernel keeps the adapter name, its own stable code
+  and its message in `KernelError::AdapterFailed`, classified as `ADAPTER_FAILED`. A plugin load
+  keeps it as the `PLUGIN_LOAD_FAILED` source. Do not fold it into `INTERNAL_STATE_ERROR`, which
+  reports a broken kernel invariant rather than a package or host failure.
 
 ### Dependencies
 

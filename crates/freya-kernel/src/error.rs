@@ -106,6 +106,13 @@ pub enum KernelErrorCode {
     /// groups synchronously and records one diagnostic per group instead of
     /// running asynchronous cleanup.
     DrainSkipped,
+    /// An adapter outside the kernel reported the failure.
+    ///
+    /// The error names the adapter and keeps that adapter's own stable code
+    /// and message, so a caller can tell a package or host failure from a
+    /// kernel invariant bug. This code never replaces a more specific kernel
+    /// code the kernel itself can report.
+    AdapterFailed,
     /// An internal kernel invariant failed. This code indicates a bug rather
     /// than a caller error.
     InternalStateError,
@@ -141,6 +148,7 @@ impl KernelErrorCode {
             Self::EventHandlerPanicked => "EVENT_HANDLER_PANICKED",
             Self::DrainCancelled => "DRAIN_CANCELLED",
             Self::DrainSkipped => "DRAIN_SKIPPED",
+            Self::AdapterFailed => "ADAPTER_FAILED",
             Self::InternalStateError => "INTERNAL_STATE_ERROR",
         }
     }
@@ -431,6 +439,26 @@ pub enum KernelError {
         /// The generation that owned the effect group.
         generation: Generation,
     },
+    /// An adapter outside the kernel reported the failure.
+    ///
+    /// The kernel carries the adapter's own identity, stable code and message
+    /// rather than reclassifying the failure as a kernel invariant bug. The
+    /// structured fields keep the real cause readable after the error is
+    /// wrapped, for example as
+    /// [`PluginLoadFailed`](KernelError::PluginLoadFailed)`::source` or as a
+    /// collected notify failure.
+    AdapterFailed {
+        /// The stable adapter name that reported the failure, such as
+        /// `"lua-host"`. It is the adapter's contract spelling, not a plugin
+        /// or service name.
+        adapter: &'static str,
+        /// The adapter's own stable error code, in the adapter's uppercase
+        /// spelling, such as `"PACKAGE_INVALID"`.
+        code: &'static str,
+        /// The adapter's human-readable failure message, such as the Lua
+        /// compiler's syntax error text.
+        message: String,
+    },
     /// An internal invariant failed.
     InternalState {
         /// A stable description of the failed invariant.
@@ -468,6 +496,7 @@ impl KernelError {
             Self::EventHandlerPanicked { .. } => KernelErrorCode::EventHandlerPanicked,
             Self::DrainCancelled { .. } => KernelErrorCode::DrainCancelled,
             Self::DrainSkipped { .. } => KernelErrorCode::DrainSkipped,
+            Self::AdapterFailed { .. } => KernelErrorCode::AdapterFailed,
             Self::InternalState { .. } => KernelErrorCode::InternalStateError,
         }
     }
@@ -711,6 +740,34 @@ impl KernelError {
     pub(crate) const fn internal_state(detail: &'static str) -> Self {
         Self::InternalState { detail }
     }
+
+    /// Creates an [`KernelError::AdapterFailed`] for a failure an adapter
+    /// reported through the kernel boundary.
+    ///
+    /// Use it to keep an external stable code and message instead of
+    /// collapsing the failure into [`KernelError::InternalState`]. The adapter
+    /// name and code are contract spellings, so pass a literal rather than a
+    /// value formatted for a single message.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use freya_kernel::{KernelError, KernelErrorCode};
+    ///
+    /// let error = KernelError::adapter_failed("lua-host", "PACKAGE_INVALID", "unexpected symbol");
+    /// assert_eq!(error.code(), KernelErrorCode::AdapterFailed);
+    /// ```
+    pub fn adapter_failed(
+        adapter: &'static str,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::AdapterFailed {
+            adapter,
+            code,
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for KernelError {
@@ -892,6 +949,14 @@ impl fmt::Display for KernelError {
                 formatter,
                 "drain for {plugin} activation {owner} at {generation} was already owned by another driver"
             ),
+            Self::AdapterFailed {
+                adapter,
+                code,
+                message,
+            } => write!(
+                formatter,
+                "the `{adapter}` adapter failed with `[{code}]`: {message}"
+            ),
             Self::InternalState { detail } => {
                 write!(formatter, "internal kernel state error: {detail}")
             }
@@ -906,5 +971,59 @@ impl Error for KernelError {
             Self::EventHandlerFailed { source, .. } => Some(source.as_ref()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_adapter_failure_keeps_the_adapter_code_and_message() {
+        let error = KernelError::adapter_failed(
+            "lua-host",
+            "PACKAGE_INVALID",
+            "unexpected symbol near '<eof>'",
+        );
+        assert_eq!(error.code(), KernelErrorCode::AdapterFailed);
+        assert_eq!(error.code().as_str(), "ADAPTER_FAILED");
+        match &error {
+            KernelError::AdapterFailed {
+                adapter,
+                code,
+                message,
+            } => {
+                assert_eq!(*adapter, "lua-host");
+                assert_eq!(*code, "PACKAGE_INVALID");
+                assert_eq!(message, "unexpected symbol near '<eof>'");
+            }
+            other => panic!("expected an adapter failure, got {other}"),
+        }
+        let display = error.to_string();
+        assert!(display.contains("ADAPTER_FAILED"), "{display}");
+        assert!(display.contains("lua-host"), "{display}");
+        assert!(display.contains("PACKAGE_INVALID"), "{display}");
+        assert!(
+            display.contains("unexpected symbol near '<eof>'"),
+            "{display}"
+        );
+    }
+
+    #[test]
+    fn an_adapter_failure_is_not_an_internal_state_error() {
+        let error = KernelError::adapter_failed("lua-host", "IO", "reading `pkg.lua` failed");
+        assert_ne!(error.code(), KernelErrorCode::InternalStateError);
+        assert!(!error.to_string().contains("internal kernel state"));
+        assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn adapter_failures_compare_and_clone_by_their_fields() {
+        let error = KernelError::adapter_failed("lua-host", "IO", "missing file");
+        assert_eq!(error.clone(), error);
+        assert_ne!(
+            error,
+            KernelError::adapter_failed("lua-host", "IO", "another file")
+        );
     }
 }

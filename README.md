@@ -53,8 +53,10 @@ Early implementation stage. The four Rust crates and verification gates exist. T
 typed, scoped service registry, service leases, reversible effects, transactional plugin activation
 with per-activation private scopes and declared service publication, dependency scheduling with
 pending operations and provider-change policies, scoped live events, cancellable and resumable
-drains and shutdown, panic isolation, runtime-owned names, a unified read-only `Kernel::snapshot`,
-and a `mount` / `unload` / `reload` supervisor that targets any live provider scope.
+drains and shutdown, panic isolation, runtime-owned names, a unified read-only `Kernel::snapshot`, a
+`mount` / `unload` / `reload` supervisor that targets any live provider scope, and structured
+`ADAPTER_FAILED` errors that keep an external adapter's own stable code and message instead of
+reporting a kernel invariant failure.
 
 A first vertical slice now runs real Lua 5.4 packages through the kernel and purr-kit:
 
@@ -65,7 +67,9 @@ A first vertical slice now runs real Lua 5.4 packages through the kernel and pur
   provides no `coroutine` library or async continuation. A runtime-named `LuaPackage` mounts as a
   kernel plugin and may register services, notify handlers, app commands and purr-kit tools; Lua
   code can call the injected `llm.generate` and `tools.invoke` host operations. A `LuaToolSource`
-  exposes Lua tools to a purr-kit registry and removes them when the activation is revoked.
+  exposes Lua tools to a purr-kit registry and removes them when the activation is revoked. A load
+  or notify handler failure enters the kernel as `ADAPTER_FAILED` with the `LuaHostErrorCode`
+  spelling and the Lua message, so a package failure is not reported as a kernel bug.
 - `freya-plugins` ships a deterministic `ScriptedGenerator` that implements purr-kit's real
   `Generator` and `Stream` traits.
 - `freya-runtime` owns `Runtime` / `RuntimeHandle`, `AppInstanceId`, `RunId` and `CallContext`

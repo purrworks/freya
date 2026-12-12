@@ -152,6 +152,12 @@ Intercept Panic 停止链并 Fail Closed。Handler 需要卸载自身激活时�
 `EventHandlerContext` 提交请求，Kernel 在分发返回、Handler Lease 释放后执行 Unload；在 Handler
 中同步卸载自己的 Owner 会等待该 Lease，因此不受支持。
 
+Kernel 之外的适配器报告失败时，它不属于 Kernel 不变量 Bug，Kernel 不会改写这个分类。
+`KernelError::AdapterFailed` 保留适配器名称、该适配器自己的稳定 Code 和消息，并报告
+`ADAPTER_FAILED`。Plugin Load 失败把它保留为 `PLUGIN_LOAD_FAILED` 的 Source，Notify 链把它记录
+在观察者失败列表中；而 Kernel 在激活期间自己产生的错误（例如 `PROVIDE_NOT_DECLARED`）保留
+Kernel 自己的 Code。`INTERNAL_STATE_ERROR` 只用于 Kernel 不变量被破坏的情况。
+
 Kernel 不拥有 Executor，因此 `mount` 与 `reload` 驱动调用者请求的 Operation，并顺带推进因此就绪
 的其余 Operation；宿主直接修改服务或在 Kernel 调用之外观察到 Provider 恢复时，调用
 `settle_pending` 驱动剩余 Restart。Drain 与 Shutdown 都没有 Kernel 定时器，超时策略由上层
@@ -229,7 +235,8 @@ Lua 服务以 `ServiceKey<dyn LuaService>` 发布，并用注入的 `CallContext
 订阅 App Scope 子树；App Command 由 Runtime 调用。`LuaTool` 实现 purr-kit `Tool` 且 `needs`
 为空，`LuaToolSource` 实现 `Source`，因此 `Registry::refresh` 会随激活列出和移除 Lua 工具。
 每个 Realm 拥有自己的 Callback Registry。Unload 或 Scope Close 会撤销 EffectGroup、停止新调用、
-刷新 Tool Source 并关闭 Realm；Lua 错误转换为带稳定 Code 的结构化 `LuaHostError`。
+刷新 Tool Source 并关闭 Realm；Lua 错误转换为带稳定 Code 的结构化 `LuaHostError`，并以
+`ADAPTER_FAILED` 进入 Kernel，保留 `lua-host` 适配器名称、该 Code 与消息。
 
 本切片未实现：Host Trusted 与 Worker Sandboxed 信任模式、通用 Manifest 解析器、包级模块加载器
 与缓存、Lua Coroutine/Stream 异步续体、存储/网络/进程 Capability、UI 贡献、Projection、Job、

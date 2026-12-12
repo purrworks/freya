@@ -37,7 +37,7 @@ mod value;
 pub use bridge::{CallContext, HostDispatcher, HostLlmRequest, HostLlmResponse, HostToolCall};
 pub use error::{LuaHostError, LuaHostErrorCode};
 pub use package::{LuaPackage, PackageSource};
-pub use plugin::{LuaHost, LuaPackageRuntime, LuaPluginFactory, LuaService};
+pub use plugin::{LuaHost, LuaPackageRuntime, LuaPluginFactory, LuaService, LUA_HOST_ADAPTER};
 pub use realm::{RealmFuture, RealmHandle, RealmLimits};
 pub use tool::LuaToolSource;
 pub use value::{HostValue, ValueLimits};

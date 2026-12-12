@@ -174,6 +174,13 @@ A handler that must unload its own activation requests that through its `EventHa
 kernel runs the unload after the dispatch releases the handler lease. Synchronously unloading the
 handler's own owner from inside the handler is unsupported because it would wait on that lease.
 
+A failure an adapter outside the kernel reports is not a kernel invariant bug, so the kernel does
+not relabel it. `KernelError::AdapterFailed` carries the adapter name, that adapter's own stable
+code and its message, and reports `ADAPTER_FAILED`. A failed plugin load keeps it as the
+`PLUGIN_LOAD_FAILED` source, a notify chain records it among the observer failures, and an error the
+kernel itself raised during activation, such as `PROVIDE_NOT_DECLARED`, keeps the kernel's own code.
+`INTERNAL_STATE_ERROR` remains reserved for a broken kernel invariant.
+
 The kernel has no executor, so `mount` and `reload` drive the operation their caller asked for and
 settle whatever became ready as a consequence; a host that changes services directly, or that
 observes provider recovery outside a kernel call, calls `settle_pending` to drive the remaining
@@ -266,7 +273,8 @@ runtime. `LuaTool` implements purr-kit's `Tool` with an empty `needs` list and `
 implements `Source`, so `Registry::refresh` lists and removes Lua tools with their activation. Each
 realm owns its callback registry. Unload or scope close revokes the effect group, stops new calls,
 refreshes the tool source and closes the realm; Lua errors become structured `LuaHostError` values
-with stable codes.
+with stable codes, and they cross into the kernel as `ADAPTER_FAILED` carrying the `lua-host`
+adapter name, that code and the message.
 
 Not implemented in this slice: Host Trusted and Worker Sandboxed trust modes, a general manifest
 parser, a package-local module loader and cache, Lua coroutines/streams and async continuations,

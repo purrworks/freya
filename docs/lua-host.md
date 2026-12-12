@@ -533,6 +533,15 @@ Storage rules:
 Human-readable messages are accompanied by stable error codes or kinds. Tracebacks are diagnostic
 data and are filtered before crossing trust boundaries.
 
+A Lua host failure keeps its identity when it crosses the kernel boundary. The kernel error is
+`ADAPTER_FAILED` with the adapter name `lua-host`, the `LuaHostErrorCode` spelling and the Lua
+message, so a package load keeps `PLUGIN_LOAD_FAILED` with that error as its `source` and a notify
+handler keeps it among the dispatch's observer failures. A missing entry file therefore reports
+`IO`, invalid Lua syntax or an invalid registration reports `PACKAGE_INVALID` or
+`REGISTRATION_INVALID`, and an exhausted budget reports `INSTRUCTION_LIMIT` or `MEMORY_LIMIT`. The
+Lua host never maps its failures to `INTERNAL_STATE_ERROR`; a kernel registration or subscription
+error raised during activation keeps the kernel's own code.
+
 ## Hot reload
 
 Reload follows dependency ownership:
