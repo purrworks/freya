@@ -409,11 +409,12 @@ Prettier.
 pnpm install
 make fmt
 make fmt-check
+make doc
 make ci
 ```
 
-`make ci` is the current complete gate: formatting, locked Cargo check, tests and Clippy with
-warnings denied.
+`make ci` is the current complete gate: formatting, locked Cargo check, tests, Clippy and rustdoc
+with warnings denied.
 
 Local working notes under `docs/plans/` and `docs/design-notes/` are ignored and are not release
 artifacts or formatting-gate inputs.

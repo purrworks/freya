@@ -359,10 +359,12 @@ Prettier。
 pnpm install
 make fmt
 make fmt-check
+make doc
 make ci
 ```
 
-`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试和禁止警告的 Clippy。
+`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试、Clippy 和 Rustdoc，所有
+警告均按错误处理。
 
 `docs/plans/` 和 `docs/design-notes/` 是忽略的本地工作笔记，不是发布产物或格式门禁输入。
 

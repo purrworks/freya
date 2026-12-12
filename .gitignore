@@ -5,6 +5,7 @@
 !/.gitignore
 !/.prettierignore
 !/.prettierrc.json
+!/.github/
 !/AGENTS.md
 !/LICENSE
 !/Makefile

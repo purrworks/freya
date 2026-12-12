@@ -34,8 +34,8 @@ crates.io 上裸名 `freya` 是一个无关的 GUI 库，因此发布的库 crat
 
 先运行 `pnpm install` 安装 JavaScript 工具链，再运行 `make fmt`，使用 `rustfmt` 格式化
 Rust，并使用 Prettier 格式化文档和 Web 源码。运行 `make fmt-check` 可以只检查而不修改
-文件。运行 `make ci` 可以执行当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试和禁止
-警告的 Clippy。
+文件。运行 `make doc` 可以检查 Rustdoc，运行 `make ci` 可以执行当前完整门禁：格式检查、锁定
+依赖的 Cargo Check、测试、Clippy 和 Rustdoc，所有警告均按错误处理。
 
 ## 状态
 

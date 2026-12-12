@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-rust fmt-prettier fmt-check check test lint ci
+.PHONY: fmt fmt-rust fmt-prettier fmt-check check test lint doc ci
 
 fmt: fmt-rust fmt-prettier
 
@@ -21,4 +21,7 @@ test:
 lint:
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 
-ci: fmt-check check test lint
+doc:
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+ci: fmt-check check test lint doc
