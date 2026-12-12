@@ -111,10 +111,25 @@ jobs:
       - run: git diff --check
       - run: git diff --exit-code
 
+  cross-platform:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - run: cargo test --workspace --locked
+
   required:
     name: CI Required
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [format, check, test, clippy, docs, feature-check, supply-chain]
+    needs: [format, check, test, clippy, docs, feature-check, supply-chain, cross-platform]
     steps:
       - run: echo "All required CI checks passed"
