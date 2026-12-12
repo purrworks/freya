@@ -32,7 +32,8 @@ crates.io 上裸名 `freya` 是一个无关的 GUI 库，因此发布的库 crat
 
 ## 格式化
 
-首次运行 `make setup` 安装 JavaScript 工具链和固定版本的 cargo-deny，再运行 `make fmt`，使用
+需要 Rust 1.90 或更新版本。首次运行 `make setup`
+安装 JavaScript 工具链和固定版本的 cargo-deny，再运行 `make fmt`，使用
 `rustfmt` 格式化 Rust，并使用 Prettier 格式化文档和 Web 源码。运行 `make fmt-check`
 可以只检查而不修改
 文件。运行 `make doc` 可以检查 Rustdoc，运行 `make ci` 可以执行当前完整门禁：格式检查、锁定

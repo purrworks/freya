@@ -205,6 +205,24 @@ fn workspace_crates_inherit_the_workspace_lint_configuration() {
 }
 
 #[test]
+fn workspace_crates_share_the_verified_msrv() {
+    let root = read_root_manifest();
+    assert!(table_has_value(
+        &root,
+        "workspace.package",
+        "rust-version",
+        "1.90"
+    ));
+    for crate_name in WORKSPACE_CRATES {
+        let manifest = read_manifest(crate_name);
+        assert!(
+            table_has_value(&manifest, "package", "rust-version.workspace", "true"),
+            "{crate_name} must inherit the workspace rust-version"
+        );
+    }
+}
+
+#[test]
 fn dependency_table_spellings_are_not_ignored() {
     for manifest in [
         "[dependencies.freya-kernel]\npath = \"../freya-kernel\"",

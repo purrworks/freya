@@ -22,7 +22,7 @@ Lua packages; chat personas are app data, not the platform's top-level abstracti
 
 ## Commands
 
-Current repository-wide commands:
+The minimum supported Rust version is 1.90. Current repository-wide commands:
 
 ```bash
 make setup      # once per clone: pnpm dependencies and pinned cargo-deny

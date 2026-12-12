@@ -352,8 +352,8 @@ skills/
 
 ## 格式化
 
-Rust 使用 `rustfmt`；入库 Markdown、TypeScript / JavaScript、JSON、YAML、HTML 和 CSS 使用
-Prettier。
+最低支持的 Rust 工具链为 1.90，CI 同时检查该版本和 stable。Rust 使用 `rustfmt`；入库
+Markdown、TypeScript / JavaScript、JSON、YAML、HTML 和 CSS 使用 Prettier。
 
 ```sh
 pnpm install

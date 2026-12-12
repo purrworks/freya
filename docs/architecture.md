@@ -402,8 +402,8 @@ unrelated GUI library. The desktop executable is still named `freya`.
 
 ## Formatting
 
-Rust uses `rustfmt`; tracked Markdown, TypeScript / JavaScript, JSON, YAML, HTML and CSS use
-Prettier.
+Rust 1.90 is the minimum supported toolchain and is checked in CI alongside stable. Rust uses
+`rustfmt`; tracked Markdown, TypeScript / JavaScript, JSON, YAML, HTML and CSS use Prettier.
 
 ```sh
 pnpm install
