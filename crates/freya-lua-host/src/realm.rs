@@ -637,6 +637,7 @@ fn realm_thread(
             RealmCommand::Load(command) => {
                 let result = run_load(&lua, &sdk_state, &meter, &command);
                 if is_fatal(&result) {
+                    shared.failed.store(true, Ordering::Release);
                     fatal = true;
                 }
                 command.response.complete(result);
@@ -644,6 +645,7 @@ fn realm_thread(
             RealmCommand::Eval(command) => {
                 let result = run_eval(&lua, &sdk_state, &meter, &command);
                 if is_fatal(&result) {
+                    shared.failed.store(true, Ordering::Release);
                     fatal = true;
                 }
                 command.response.complete(result);
@@ -651,6 +653,7 @@ fn realm_thread(
             RealmCommand::Call(command) => {
                 let result = run_call(&lua, &sdk_state, &meter, &command);
                 if is_fatal(&result) {
+                    shared.failed.store(true, Ordering::Release);
                     fatal = true;
                 }
                 command.response.complete(result);
