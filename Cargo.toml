@@ -3,13 +3,14 @@ resolver = "2"
 members = [
   "crates/freya-kernel",
   "crates/freya-lua-host",
-  "crates/freya-plugins",
+  "crates/freya-capabilities",
   "crates/freya-runtime",
+  "projects/freya-rune",
 ]
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.99.1"
 license = "Apache-2.0"
 
 [workspace.lints.rust]

@@ -1,0 +1,24 @@
+schema = "manifest/v1"
+id = "freya.chat"
+kind = "app"
+version = "0.1.0"
+api_version = 1
+engine = "lua5.4"
+entry = "host/init.lua"
+ui = "ui/v1"
+ui_slots = ["main"]
+inject = ["freya.default_loop"]
+
+[capabilities]
+model = true
+
+[execution]
+instances = "single"
+background = false
+
+[metadata]
+title = "Freya Chat"
+description = "Reference Chat app over the built-in default loop, model, tool, steer, cancel and UI contracts"
+
+[declarations]
+commands = [{ name = "chat", description = "Run one bounded chat turn over the default loop on the active run" }, { name = "clear", description = "Clear the Chat transcript, draft and status" }, { name = "history", description = "Return the bounded current Chat transcript" }]

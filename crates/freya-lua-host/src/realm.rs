@@ -7,38 +7,54 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 
-use mlua::{Function, HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Value, VmState};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, RegistryKey, Value, VmState};
 
 use crate::bridge::{CallContext, HostDispatcher};
+use crate::continuation::{AsyncWake, AsyncWakeSignal};
 use crate::error::{LuaHostError, LuaHostErrorCode};
 use crate::package::PackageSource;
+use crate::registration::{CallbackId, LuaRegistrations};
 use crate::sdk;
+use crate::stream::StreamRuntime;
+use crate::task::TaskRuntime;
+use crate::trust::RealmTrustMode;
 use crate::value::{from_lua, to_lua, HostValue, ValueLimits};
-
-const INSTRUCTION_LIMIT_MARKER: &str = "freya.instruction-limit";
-
-/// One registered Lua callback identity. It is meaningful only inside the
-/// realm that allocated it.
-pub(crate) type CallbackId = u64;
 
 /// The resource budget of one realm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RealmLimits {
     /// Maximum Lua heap bytes.
     pub max_memory_bytes: usize,
-    /// Maximum executed Lua instructions per top-level invocation.
+    /// Maximum executed Lua instructions per realm turn.
+    ///
+    /// A turn is one realm command or one host continuation wake and every
+    /// task coroutine resumed while draining that turn. Concurrent coroutines
+    /// share the same budget, and a runaway coroutine terminates the realm
+    /// instead of wedging the owner thread.
     pub max_instructions: u64,
     /// How often the instruction hook runs.
     pub instruction_check_interval: u32,
     /// Capacity of the inbound command queue.
     pub queue_capacity: usize,
+    /// Maximum live `freya.async` tasks in the realm.
+    pub max_tasks: usize,
+    /// Maximum open `freya.async` streams in the realm.
+    pub max_streams: usize,
+    /// Maximum buffered items in one `freya.async` stream.
+    pub max_stream_items: usize,
+    /// Maximum byte length of one package-local Lua module source.
+    ///
+    /// Applies to module text loaded through the App Managed host-controlled
+    /// `require`; the entry chunk follows the package entry loading policy.
+    pub max_module_bytes: usize,
     /// Limits used when a Lua value crosses into Rust.
     pub value_limits: ValueLimits,
 }
@@ -50,10 +66,14 @@ impl RealmLimits {
             || self.max_instructions == 0
             || self.instruction_check_interval == 0
             || self.queue_capacity == 0
+            || self.max_tasks == 0
+            || self.max_streams == 0
+            || self.max_stream_items == 0
+            || self.max_module_bytes == 0
         {
             return Err(LuaHostError::new(
                 LuaHostErrorCode::InvalidConfig,
-                "realm memory, instruction, hook and queue limits must be greater than zero",
+                "realm memory, instruction, hook, queue, task, stream and module limits must be greater than zero",
             ));
         }
         self.value_limits.validate()
@@ -67,6 +87,10 @@ impl Default for RealmLimits {
             max_instructions: 10_000_000,
             instruction_check_interval: 1000,
             queue_capacity: 64,
+            max_tasks: 32,
+            max_streams: 32,
+            max_stream_items: 64,
+            max_module_bytes: 256 * 1024,
             value_limits: ValueLimits::default(),
         }
     }
@@ -86,7 +110,8 @@ impl<T> RealmFuture<T> {
         Self { slot }
     }
 
-    pub(crate) fn ready(value: T) -> Self {
+    /// Creates a future that is already complete with `value`.
+    pub fn ready(value: T) -> Self {
         let slot = Arc::new(ResponseSlot::new());
         slot.complete(value);
         Self { slot }
@@ -160,15 +185,19 @@ impl<T> ResponseSlot<T> {
 pub struct RealmHandle {
     shared: Arc<RealmShared>,
     commands: Arc<RealmCommandSender>,
+    trust_mode: RealmTrustMode,
 }
 
 impl RealmHandle {
-    /// Starts one App Managed Lua 5.4 realm on its own thread.
+    /// Starts one Lua 5.4 realm with the selected trust mode on its own
+    /// thread.
     pub(crate) fn start(
         limits: RealmLimits,
         dispatcher: Arc<dyn HostDispatcher>,
+        trust_mode: RealmTrustMode,
     ) -> Result<Self, LuaHostError> {
         limits.validate()?;
+        trust_mode.ensure_enforceable()?;
         let commands = Arc::new(RealmQueue::new(limits.queue_capacity));
         let thread_commands = Arc::clone(&commands);
         let (ready_sender, ready_receiver) = sync_channel(1);
@@ -187,6 +216,7 @@ impl RealmHandle {
                     dispatcher,
                     thread_shared,
                     thread_commands,
+                    trust_mode,
                     ready_sender,
                 )
             })
@@ -211,6 +241,7 @@ impl RealmHandle {
             Ok(()) => Ok(Self {
                 shared,
                 commands: Arc::new(RealmCommandSender { queue: commands }),
+                trust_mode,
             }),
             Err(error) => {
                 shared.closed.store(true, Ordering::Release);
@@ -219,6 +250,11 @@ impl RealmHandle {
                 Err(error)
             }
         }
+    }
+
+    /// Returns the fixed trust mode this realm started with.
+    pub fn trust_mode(&self) -> RealmTrustMode {
+        self.trust_mode
     }
 
     /// Returns whether the realm has stopped accepting new invocations.
@@ -294,11 +330,22 @@ impl RealmHandle {
         join_thread(&self.shared);
     }
 
-    pub(crate) fn load(
+    /// Loads one entry source and returns the raw callbacks it registered.
+    ///
+    /// Registrations are recorded while the entry chunk executes and are
+    /// returned to the caller as data. Interpreting them as kernel services,
+    /// events, commands or purr-kit tools belongs to the runtime layer.
+    ///
+    /// For an App Managed realm, the entry's [`PackageSource`] module root is
+    /// resolved and its package-local module cache is reset before the entry
+    /// runs. A failed entry load or realm teardown clears that cache. Host
+    /// Trusted realms keep their ambient `package`/`require` behaviour and do
+    /// not use the package-local module root.
+    pub fn load(
         &self,
         source: &PackageSource,
         context: CallContext,
-    ) -> RealmFuture<Result<RegistrationBatch, LuaHostError>> {
+    ) -> RealmFuture<Result<LuaRegistrations, LuaHostError>> {
         let (code, chunk_name) = match source.read() {
             Ok(source) => source,
             Err(error) => {
@@ -307,10 +354,23 @@ impl RealmHandle {
                 return RealmFuture::new(response);
             }
         };
+        let module_root = if self.trust_mode == RealmTrustMode::AppManaged {
+            match source.resolve_module_root() {
+                Ok(root) => root,
+                Err(error) => {
+                    let response = Arc::new(ResponseSlot::new());
+                    response.complete(Err(error));
+                    return RealmFuture::new(response);
+                }
+            }
+        } else {
+            None
+        };
         let response = Arc::new(ResponseSlot::new());
         let command = RealmCommand::Load(LoadCommand {
             source: code,
             chunk_name,
+            module_root,
             context,
             response: Arc::clone(&response),
         });
@@ -323,14 +383,92 @@ impl RealmHandle {
         }
     }
 
-    pub(crate) fn call_callback(
+    /// Invokes one callback previously returned by [`RealmHandle::load`].
+    pub fn call_callback(
         &self,
+        callback: CallbackId,
+        arguments: HostValue,
+        context: CallContext,
+    ) -> RealmFuture<Result<HostValue, LuaHostError>> {
+        self.enqueue_call(CallKind::Callback, callback, arguments, context)
+    }
+
+    /// Invokes one UI view callback previously returned by [`RealmHandle::load`].
+    ///
+    /// The callback runs on the realm owner thread and may return only bounded
+    /// [`HostValue`] data. A missing callback reports
+    /// [`LuaHostErrorCode::UiViewNotFound`]; a Lua error or an invalid return
+    /// value such as a function, userdata or cyclic table reports
+    /// [`LuaHostErrorCode::UiViewFailed`] without stopping the realm. A
+    /// cancelled context reports [`LuaHostErrorCode::Cancelled`], and realm
+    /// closure, realm failure, resource limits and queue exhaustion keep their
+    /// own structured codes.
+    pub fn render_view(
+        &self,
+        callback: CallbackId,
+        arguments: HostValue,
+        context: CallContext,
+    ) -> RealmFuture<Result<HostValue, LuaHostError>> {
+        if context.is_cancelled() {
+            return RealmFuture::ready(Err(LuaHostError::new(
+                LuaHostErrorCode::Cancelled,
+                "the UI view callback was cancelled before it started",
+            )));
+        }
+        self.enqueue_call(CallKind::UiView, callback, arguments, context)
+    }
+
+    /// Invokes one UI action callback previously returned by [`RealmHandle::load`].
+    ///
+    /// The callback runs on the realm owner thread and may return only bounded
+    /// [`HostValue`] data. A missing callback reports
+    /// [`LuaHostErrorCode::UiActionNotFound`]; a Lua error or an invalid return
+    /// value such as a function, userdata or cyclic table reports
+    /// [`LuaHostErrorCode::UiActionFailed`] without stopping the realm. A
+    /// cancelled context reports [`LuaHostErrorCode::Cancelled`], and realm
+    /// closure, realm failure, resource limits and queue exhaustion keep their
+    /// own structured codes.
+    pub fn invoke_ui_action(
+        &self,
+        callback: CallbackId,
+        arguments: HostValue,
+        context: CallContext,
+    ) -> RealmFuture<Result<HostValue, LuaHostError>> {
+        if context.is_cancelled() {
+            return RealmFuture::ready(Err(LuaHostError::new(
+                LuaHostErrorCode::Cancelled,
+                "the UI action callback was cancelled before it started",
+            )));
+        }
+        self.enqueue_call(CallKind::UiAction, callback, arguments, context)
+    }
+
+    /// Releases a callback registered in the realm registry.
+    ///
+    /// The entry is removed on the realm owner thread so its registry value is
+    /// dropped and a later invocation of the same id reports the missing
+    /// callback code. Releasing an unknown or already released id is a no-op.
+    /// The release is queued behind already accepted commands and never waits
+    /// for the owner thread; a closed realm reports `REALM_CLOSED` and a full
+    /// command queue reports `QUEUE_FULL`.
+    ///
+    /// # Errors
+    ///
+    /// The realm is closed or failed, or the bounded command queue is full.
+    pub fn release_callback(&self, callback: CallbackId) -> Result<(), LuaHostError> {
+        self.try_send(RealmCommand::ReleaseCallback(callback))
+    }
+
+    fn enqueue_call(
+        &self,
+        kind: CallKind,
         callback: CallbackId,
         arguments: HostValue,
         context: CallContext,
     ) -> RealmFuture<Result<HostValue, LuaHostError>> {
         let response = Arc::new(ResponseSlot::new());
         let command = RealmCommand::Call(CallCommand {
+            kind,
             callback,
             arguments,
             context,
@@ -372,10 +510,6 @@ impl RealmHandle {
     }
 }
 
-pub(crate) fn ready_error<T>(error: LuaHostError) -> Result<T, LuaHostError> {
-    Err(error)
-}
-
 struct RealmShared {
     closed: AtomicBool,
     failed: AtomicBool,
@@ -394,6 +528,8 @@ enum RealmCommand {
     Load(LoadCommand),
     Eval(EvalCommand),
     Call(CallCommand),
+    ReleaseCallback(CallbackId),
+    AsyncWake,
 }
 
 /// The owner thread's bounded command queue.
@@ -497,8 +633,9 @@ impl Drop for RealmCommandSender {
 struct LoadCommand {
     source: String,
     chunk_name: String,
+    module_root: Option<PathBuf>,
     context: CallContext,
-    response: Arc<ResponseSlot<Result<RegistrationBatch, LuaHostError>>>,
+    response: Arc<ResponseSlot<Result<LuaRegistrations, LuaHostError>>>,
 }
 
 struct EvalCommand {
@@ -509,45 +646,79 @@ struct EvalCommand {
 }
 
 struct CallCommand {
+    kind: CallKind,
     callback: CallbackId,
     arguments: HostValue,
     context: CallContext,
     response: Arc<ResponseSlot<Result<HostValue, LuaHostError>>>,
 }
 
-#[derive(Default)]
-pub(crate) struct RegistrationBatch {
-    pub(crate) services: Vec<(String, CallbackId)>,
-    pub(crate) tools: Vec<LuaToolRegistration>,
-    pub(crate) events: Vec<(String, CallbackId)>,
-    pub(crate) commands: Vec<(String, CallbackId)>,
+/// What one realm callback invocation represents.
+///
+/// The kind selects the stable missing-callback and callback-failure codes
+/// while all invocations share the same bounded command path and value
+/// conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallKind {
+    Callback,
+    UiView,
+    UiAction,
 }
 
-pub(crate) struct LuaToolRegistration {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) input_schema: serde_json::Value,
-    pub(crate) callback: CallbackId,
+impl CallKind {
+    const fn missing_code(self) -> LuaHostErrorCode {
+        match self {
+            Self::Callback => LuaHostErrorCode::CallbackNotFound,
+            Self::UiView => LuaHostErrorCode::UiViewNotFound,
+            Self::UiAction => LuaHostErrorCode::UiActionNotFound,
+        }
+    }
+
+    const fn failure_code(self) -> LuaHostErrorCode {
+        match self {
+            Self::Callback => LuaHostErrorCode::CallbackFailed,
+            Self::UiView => LuaHostErrorCode::UiViewFailed,
+            Self::UiAction => LuaHostErrorCode::UiActionFailed,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Callback => "Lua callback",
+            Self::UiView => "Lua UI view callback",
+            Self::UiAction => "Lua UI action callback",
+        }
+    }
+
+    const fn is_ui(self) -> bool {
+        !matches!(self, Self::Callback)
+    }
 }
 
 pub(crate) struct SdkState {
     pub(crate) dispatcher: Arc<dyn HostDispatcher>,
     pub(crate) callbacks: Mutex<BTreeMap<CallbackId, RegistryKey>>,
-    pub(crate) collecting: Mutex<Option<RegistrationBatch>>,
+    pub(crate) collecting: Mutex<Option<LuaRegistrations>>,
     pub(crate) current: Mutex<Option<CallContext>>,
     pub(crate) next_callback: AtomicU64,
     pub(crate) value_limits: ValueLimits,
+    pub(crate) tasks: TaskRuntime,
+    pub(crate) streams: StreamRuntime,
+    pub(crate) modules: crate::module::ModuleLoader,
 }
 
 impl SdkState {
-    fn new(dispatcher: Arc<dyn HostDispatcher>, value_limits: ValueLimits) -> Self {
+    fn new(dispatcher: Arc<dyn HostDispatcher>, limits: RealmLimits, wake: Arc<AsyncWake>) -> Self {
         Self {
             dispatcher,
             callbacks: Mutex::new(BTreeMap::new()),
             collecting: Mutex::new(None),
             current: Mutex::new(None),
             next_callback: AtomicU64::new(1),
-            value_limits,
+            value_limits: limits.value_limits,
+            tasks: TaskRuntime::new(limits.max_tasks, wake),
+            streams: StreamRuntime::new(limits.max_streams, limits.max_stream_items),
+            modules: crate::module::ModuleLoader::new(limits.max_module_bytes),
         }
     }
 
@@ -560,10 +731,17 @@ impl SdkState {
     }
 }
 
-struct InstructionMeter {
+/// The shared instruction budget of one realm.
+///
+/// The hook is installed globally so Lua task coroutines inherit it. The
+/// `exceeded` flag is sticky for a turn: a script that catches the hook error
+/// with `pcall` or a coroutine resume cannot erase the fact that the budget
+/// was exhausted.
+pub(crate) struct InstructionMeter {
     limit: u64,
     interval: u32,
     executed: AtomicU64,
+    exceeded: AtomicBool,
 }
 
 impl InstructionMeter {
@@ -572,11 +750,13 @@ impl InstructionMeter {
             limit,
             interval,
             executed: AtomicU64::new(0),
+            exceeded: AtomicBool::new(false),
         }
     }
 
     fn reset(&self) {
         self.executed.store(0, Ordering::Release);
+        self.exceeded.store(false, Ordering::Release);
     }
 
     fn tick(&self) -> bool {
@@ -584,7 +764,17 @@ impl InstructionMeter {
             .executed
             .fetch_add(u64::from(self.interval), Ordering::AcqRel)
             + u64::from(self.interval);
-        executed > self.limit
+        if executed > self.limit {
+            self.exceeded.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns whether the budget was exhausted during the current turn.
+    pub(crate) fn exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Acquire)
     }
 }
 
@@ -593,16 +783,14 @@ fn realm_thread(
     dispatcher: Arc<dyn HostDispatcher>,
     shared: Arc<RealmShared>,
     commands: Arc<RealmQueue>,
+    trust_mode: RealmTrustMode,
     ready: SyncSender<Result<(), LuaHostError>>,
 ) {
     *lock(&shared.owner_thread) = Some(std::thread::current().id());
-    let lua = match Lua::new_with(app_managed_libraries(), LuaOptions::default()) {
+    let lua = match new_lua_state(trust_mode) {
         Ok(lua) => lua,
         Err(error) => {
-            let _sent = ready.send(Err(LuaHostError::new(
-                LuaHostErrorCode::Internal,
-                format!("creating the Lua state failed: {error}"),
-            )));
+            let _sent = ready.send(Err(error));
             return;
         }
     };
@@ -617,50 +805,92 @@ fn realm_thread(
         limits.max_instructions,
         limits.instruction_check_interval,
     ));
-    if let Err(error) = install_instruction_hook(&lua, &meter) {
+    let sdk_state = {
+        let signal: Arc<dyn AsyncWakeSignal> = Arc::new(RealmAsyncSignal {
+            shared: Arc::clone(&shared),
+            queue: Arc::clone(&commands),
+            owner: std::thread::current().id(),
+        });
+        let wake = Arc::new(AsyncWake::new(signal));
+        Arc::new(SdkState::new(dispatcher, limits, wake))
+    };
+    if let Err(error) = sdk::install(&lua, Arc::clone(&sdk_state), &meter, trust_mode) {
         shared.failed.store(true, Ordering::Release);
         let _sent = ready.send(Err(error));
         return;
     }
 
-    let sdk_state = Arc::new(SdkState::new(dispatcher, limits.value_limits));
-    if let Err(error) = sdk::install(&lua, Arc::clone(&sdk_state)) {
+    // The trusted SDK prelude runs before the user instruction hook is
+    // installed so a very small realm budget cannot be consumed by SDK setup.
+    if let Err(error) = install_instruction_hook(&lua, &meter) {
         shared.failed.store(true, Ordering::Release);
         let _sent = ready.send(Err(error));
         return;
     }
+    meter.reset();
 
     let _sent = ready.send(Ok(()));
     let mut fatal = false;
     while let Some(command) = commands.recv() {
         match command {
             RealmCommand::Load(command) => {
-                let result = run_load(&lua, &sdk_state, &meter, &command);
+                let mut result = run_load(&lua, &sdk_state, &meter, &command);
                 if is_fatal(&result) {
-                    shared.failed.store(true, Ordering::Release);
                     fatal = true;
+                } else if !shared.closed.load(Ordering::Acquire) {
+                    if let Err(error) = drain_tasks(&lua, &sdk_state, &meter, &shared) {
+                        result = Err(error);
+                        fatal = true;
+                    }
+                }
+                if fatal {
+                    shared.failed.store(true, Ordering::Release);
                 }
                 command.response.complete(result);
             }
             RealmCommand::Eval(command) => {
-                let result = run_eval(&lua, &sdk_state, &meter, &command);
+                let mut result = run_eval(&lua, &sdk_state, &meter, &command);
                 if is_fatal(&result) {
-                    shared.failed.store(true, Ordering::Release);
                     fatal = true;
+                } else if !shared.closed.load(Ordering::Acquire) {
+                    if let Err(error) = drain_tasks(&lua, &sdk_state, &meter, &shared) {
+                        result = Err(error);
+                        fatal = true;
+                    }
+                }
+                if fatal {
+                    shared.failed.store(true, Ordering::Release);
                 }
                 command.response.complete(result);
             }
             RealmCommand::Call(command) => {
-                let result = run_call(&lua, &sdk_state, &meter, &command);
+                let mut result = run_call(&lua, &sdk_state, &meter, &command);
                 if is_fatal(&result) {
-                    shared.failed.store(true, Ordering::Release);
                     fatal = true;
+                } else if !shared.closed.load(Ordering::Acquire) {
+                    if let Err(error) = drain_tasks(&lua, &sdk_state, &meter, &shared) {
+                        result = Err(error);
+                        fatal = true;
+                    }
+                }
+                if fatal {
+                    shared.failed.store(true, Ordering::Release);
                 }
                 command.response.complete(result);
             }
+            RealmCommand::ReleaseCallback(callback) => {
+                let removed = lock(&sdk_state.callbacks).remove(&callback);
+                drop(removed);
+            }
+            RealmCommand::AsyncWake => {
+                meter.reset();
+                if let Err(_error) = drain_tasks(&lua, &sdk_state, &meter, &shared) {
+                    fatal = true;
+                    shared.failed.store(true, Ordering::Release);
+                }
+            }
         }
         if fatal {
-            shared.failed.store(true, Ordering::Release);
             break;
         }
     }
@@ -668,10 +898,57 @@ fn realm_thread(
     // Closing before the drain makes a concurrent try_send fail with a closed
     // queue instead of adding a command after the final drain.
     commands.close();
+    sdk_state.tasks.shutdown();
+    sdk_state.streams.shutdown();
+    sdk_state.modules.clear(&lua);
     lock(&sdk_state.current).take();
     lock(&sdk_state.collecting).take();
     lock(&sdk_state.callbacks).clear();
     fail_queued_commands(&commands);
+}
+
+struct RealmAsyncSignal {
+    shared: Arc<RealmShared>,
+    queue: Arc<RealmQueue>,
+    owner: ThreadId,
+}
+
+impl AsyncWakeSignal for RealmAsyncSignal {
+    fn is_owner_thread(&self) -> bool {
+        std::thread::current().id() == self.owner
+    }
+
+    fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire) || self.shared.failed.load(Ordering::Acquire)
+    }
+
+    fn notify(&self) {
+        let _sent = self.queue.try_send(RealmCommand::AsyncWake);
+    }
+}
+
+/// Drains wake events and every runnable task step in the current turn.
+///
+/// The instruction meter is not reset here: all coroutines resumed during one
+/// command or host wake share the same realm budget. A closed realm stops the
+/// drain before touching task state again so close and unload never wait for
+/// remaining tasks.
+fn drain_tasks(
+    lua: &Lua,
+    state: &Arc<SdkState>,
+    meter: &InstructionMeter,
+    shared: &Arc<RealmShared>,
+) -> Result<(), LuaHostError> {
+    loop {
+        if shared.closed.load(Ordering::Acquire) || shared.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        state.tasks.process_wake_events();
+        let Some(task_id) = state.tasks.next_ready() else {
+            return Ok(());
+        };
+        state.tasks.run_ready_task(lua, state, meter, task_id)?;
+    }
 }
 
 /// Answers every command that was accepted but will never run.
@@ -693,27 +970,34 @@ fn fail_queued_commands(commands: &RealmQueue) {
                 LuaHostErrorCode::RealmClosed,
                 "the Lua realm stopped before this callback ran",
             ))),
+            RealmCommand::ReleaseCallback(_) | RealmCommand::AsyncWake => {}
         }
     }
 }
 
-/// App Managed realms load only these extension libraries.
-///
-/// `coroutine` is deliberately absent: this slice has no continuation bridge
-/// that runs a coroutine under the realm instruction hook. Exposing it would
-/// let package code start an untracked loop that never returns to the command
-/// loop, leaving close, shutdown and every queued caller waiting forever.
-fn app_managed_libraries() -> StdLib {
-    StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8
+fn new_lua_state(trust_mode: RealmTrustMode) -> Result<Lua, LuaHostError> {
+    let libraries = trust_mode.standard_libraries()?;
+    Lua::new_with(libraries, LuaOptions::default()).map_err(|error| {
+        LuaHostError::new(
+            LuaHostErrorCode::Internal,
+            format!("creating the Lua state failed: {error}"),
+        )
+    })
 }
 
 fn install_instruction_hook(lua: &Lua, meter: &Arc<InstructionMeter>) -> Result<(), LuaHostError> {
     let hook_meter = Arc::clone(meter);
-    lua.set_hook(
+    // A per-thread hook does not cover Lua-created coroutines. The global hook
+    // is inherited by every Lua thread (including tracked task coroutines) and
+    // evaluates the shared realm meter, so coroutine code cannot escape the
+    // instruction budget.
+    lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(meter.interval),
         move |_lua, _debug| {
             if hook_meter.tick() {
-                Err(mlua::Error::runtime(INSTRUCTION_LIMIT_MARKER))
+                Err(mlua::Error::runtime(
+                    "the realm instruction budget was exhausted",
+                ))
             } else {
                 Ok(VmState::Continue)
             }
@@ -738,19 +1022,45 @@ fn run_load(
     state: &Arc<SdkState>,
     meter: &InstructionMeter,
     command: &LoadCommand,
-) -> Result<RegistrationBatch, LuaHostError> {
+) -> Result<LuaRegistrations, LuaHostError> {
     meter.reset();
     *lock(&state.current) = Some(command.context.clone());
-    *lock(&state.collecting) = Some(RegistrationBatch::default());
+    state.modules.configure(lua, command.module_root.clone());
+    *lock(&state.collecting) = Some(LuaRegistrations::default());
+    // A failed entry load drops its staged batch, so the callbacks it
+    // registered must be dropped with it. Callback ids are realm-local and
+    // monotonic, so every id allocated at or above this mark belongs to this
+    // load and never to an earlier successful one. Tasks and streams created
+    // by a failed load are rolled back the same way.
+    let first_callback = state.next_callback.load(Ordering::Relaxed);
+    let task_mark = state.tasks.next_mark();
+    let stream_mark = state.streams.next_mark();
     let result = lua
         .load(&command.source)
         .set_name(&command.chunk_name)
         .exec();
     let batch = lock(&state.collecting).take().unwrap_or_default();
     lock(&state.current).take();
+    if meter.exceeded() {
+        let mut callbacks = lock(&state.callbacks);
+        callbacks.retain(|id, _| *id < first_callback);
+        drop(callbacks);
+        state.tasks.rollback_from(task_mark);
+        state.streams.rollback_from(stream_mark);
+        state.modules.clear(lua);
+        return Err(instruction_limit_error());
+    }
     match result {
         Ok(()) => Ok(batch),
-        Err(error) => Err(classify_mlua_error(error, LuaHostErrorCode::PackageInvalid)),
+        Err(error) => {
+            let mut callbacks = lock(&state.callbacks);
+            callbacks.retain(|id, _| *id < first_callback);
+            drop(callbacks);
+            state.tasks.rollback_from(task_mark);
+            state.streams.rollback_from(stream_mark);
+            state.modules.clear(lua);
+            Err(classify_mlua_error(error, LuaHostErrorCode::PackageInvalid))
+        }
     }
 }
 
@@ -767,6 +1077,9 @@ fn run_eval(
         .set_name(&command.chunk_name)
         .eval::<Value>();
     lock(&state.current).take();
+    if meter.exceeded() {
+        return Err(instruction_limit_error());
+    }
     match result {
         Ok(value) => from_lua(value, &state.value_limits),
         Err(error) => Err(classify_mlua_error(error, LuaHostErrorCode::CallbackFailed)),
@@ -784,15 +1097,20 @@ fn run_call(
         let callbacks = lock(&state.callbacks);
         let key = callbacks.get(&command.callback).ok_or_else(|| {
             LuaHostError::new(
-                LuaHostErrorCode::CallbackNotFound,
-                format!("Lua callback {} is not registered", command.callback),
+                command.kind.missing_code(),
+                format!(
+                    "{} {} is not registered",
+                    command.kind.label(),
+                    command.callback
+                ),
             )
         })?;
         lua.registry_value::<Function>(key).map_err(|error| {
             LuaHostError::new(
-                LuaHostErrorCode::CallbackNotFound,
+                command.kind.missing_code(),
                 format!(
-                    "Lua callback {} could not be read: {error}",
+                    "{} {} could not be read: {error}",
+                    command.kind.label(),
                     command.callback
                 ),
             )
@@ -802,10 +1120,34 @@ fn run_call(
     *lock(&state.current) = Some(command.context.clone());
     let result = function.call::<Value>(arguments);
     lock(&state.current).take();
-    match result {
-        Ok(value) => from_lua(value, &state.value_limits),
-        Err(error) => Err(classify_mlua_error(error, LuaHostErrorCode::CallbackFailed)),
+    if meter.exceeded() {
+        return Err(instruction_limit_error());
     }
+    match result {
+        Ok(value) => from_lua(value, &state.value_limits)
+            .map_err(|error| classify_return_error(command.kind, error)),
+        Err(error) => Err(classify_mlua_error(error, command.kind.failure_code())),
+    }
+}
+
+/// Maps a return conversion failure to the invocation's stable failure code.
+///
+/// A plain callback keeps its existing `VALUE_INVALID` or
+/// `VALUE_LIMIT_EXCEEDED` classification. A UI view or action callback maps
+/// every invalid return value to `UI_VIEW_FAILED` or `UI_ACTION_FAILED` while
+/// keeping the conversion reason in the message.
+fn classify_return_error(kind: CallKind, error: LuaHostError) -> LuaHostError {
+    if !kind.is_ui() || error.code() == kind.failure_code() {
+        return error;
+    }
+    LuaHostError::new(
+        kind.failure_code(),
+        format!(
+            "the {} returned an invalid value: {}",
+            kind.label(),
+            error.message()
+        ),
+    )
 }
 
 fn is_fatal<T>(result: &Result<T, LuaHostError>) -> bool {
@@ -818,16 +1160,20 @@ fn is_fatal<T>(result: &Result<T, LuaHostError>) -> bool {
     }
 }
 
-fn classify_mlua_error(error: mlua::Error, fallback: LuaHostErrorCode) -> LuaHostError {
+pub(crate) fn instruction_limit_error() -> LuaHostError {
+    LuaHostError::new(
+        LuaHostErrorCode::InstructionLimit,
+        "the realm instruction budget was exhausted",
+    )
+}
+
+pub(crate) fn classify_mlua_error(error: mlua::Error, fallback: LuaHostErrorCode) -> LuaHostError {
     if let Some(external) = error.downcast_ref::<LuaHostError>() {
         return external.clone();
     }
     match error {
         mlua::Error::MemoryError(message) => {
             LuaHostError::new(LuaHostErrorCode::MemoryLimit, message)
-        }
-        mlua::Error::RuntimeError(message) if message.contains(INSTRUCTION_LIMIT_MARKER) => {
-            LuaHostError::new(LuaHostErrorCode::InstructionLimit, message)
         }
         mlua::Error::SyntaxError { message, .. } => {
             LuaHostError::new(LuaHostErrorCode::PackageInvalid, message)
@@ -876,14 +1222,96 @@ mod tests {
 
     #[test]
     fn limits_reject_zero_budgets() {
-        let limits = RealmLimits {
-            max_memory_bytes: 0,
-            ..RealmLimits::default()
+        for limits in [
+            RealmLimits {
+                max_memory_bytes: 0,
+                ..RealmLimits::default()
+            },
+            RealmLimits {
+                max_instructions: 0,
+                ..RealmLimits::default()
+            },
+            RealmLimits {
+                queue_capacity: 0,
+                ..RealmLimits::default()
+            },
+            RealmLimits {
+                max_tasks: 0,
+                ..RealmLimits::default()
+            },
+            RealmLimits {
+                max_streams: 0,
+                ..RealmLimits::default()
+            },
+            RealmLimits {
+                max_stream_items: 0,
+                ..RealmLimits::default()
+            },
+            RealmLimits {
+                max_module_bytes: 0,
+                ..RealmLimits::default()
+            },
+        ] {
+            assert_eq!(
+                limits.validate().map_err(|error| error.code()),
+                Err(LuaHostErrorCode::InvalidConfig)
+            );
+        }
+    }
+
+    fn test_lua() -> Lua {
+        let libraries = match RealmTrustMode::AppManaged.standard_libraries() {
+            Ok(libraries) => libraries,
+            Err(error) => panic!("the test standard libraries must be available: {error}"),
         };
-        assert_eq!(
-            limits.validate().map_err(|error| error.code()),
-            Err(LuaHostErrorCode::InvalidConfig)
-        );
+        match Lua::new_with(libraries, LuaOptions::default()) {
+            Ok(lua) => lua,
+            Err(error) => panic!("the test Lua state did not start: {error}"),
+        }
+    }
+
+    #[test]
+    fn a_global_instruction_hook_counts_lua_created_coroutines() {
+        let lua = test_lua();
+        let meter = Arc::new(InstructionMeter::new(5_000, 100));
+        if let Err(error) = install_instruction_hook(&lua, &meter) {
+            panic!("the global hook was not installed: {error}");
+        }
+        let result = lua
+            .load(
+                r#"
+                local co = coroutine.create(function()
+                    while true do end
+                end)
+                local ok = coroutine.resume(co)
+                local caught = pcall(function()
+                    while true do end
+                end)
+                return ok == false and caught == false
+                "#,
+            )
+            .eval::<bool>();
+        assert!(meter.exceeded());
+        assert_eq!(result.ok(), Some(true));
+    }
+
+    #[test]
+    fn a_coroutine_yield_and_resume_round_trips_map_to_one_thread() {
+        let lua = test_lua();
+        let value = lua
+            .load(
+                r#"
+                local co = coroutine.create(function(a)
+                    local b = coroutine.yield(a + 1)
+                    return b * 2
+                end)
+                local ok, first = coroutine.resume(co, 4)
+                local ok_second, second = coroutine.resume(co, 21)
+                return ok and ok_second and first == 5 and second == 42
+                "#,
+            )
+            .eval::<bool>();
+        assert_eq!(value.ok(), Some(true));
     }
 
     fn queued_eval() -> RealmCommand {
@@ -964,6 +1392,103 @@ mod tests {
             *finished = true;
             self.finished.1.notify_all();
         }
+    }
+
+    struct TestUserdata;
+
+    impl mlua::UserData for TestUserdata {}
+
+    struct TestWakeSignal;
+
+    impl AsyncWakeSignal for TestWakeSignal {
+        fn is_owner_thread(&self) -> bool {
+            true
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn notify(&self) {}
+    }
+
+    fn test_state(dispatcher: Arc<dyn HostDispatcher>) -> Arc<SdkState> {
+        let signal: Arc<dyn AsyncWakeSignal> = Arc::new(TestWakeSignal);
+        Arc::new(SdkState::new(
+            dispatcher,
+            RealmLimits::default(),
+            Arc::new(AsyncWake::new(signal)),
+        ))
+    }
+
+    fn ui_call_command(kind: CallKind, callback: CallbackId) -> CallCommand {
+        CallCommand {
+            kind,
+            callback,
+            arguments: HostValue::Null,
+            context: CallContext::new(),
+            response: Arc::new(ResponseSlot::new()),
+        }
+    }
+
+    #[test]
+    fn a_ui_view_callback_returning_userdata_fails_without_stopping_the_realm() {
+        let lua = test_lua();
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let dispatcher: Arc<dyn HostDispatcher> = Arc::new(RecordingDispatcher {
+            finished: Arc::clone(&finished),
+        });
+        let state = test_state(dispatcher);
+        let meter = InstructionMeter::new(100_000, 100);
+
+        let userdata = match lua.create_any_userdata(TestUserdata) {
+            Ok(userdata) => userdata,
+            Err(error) => panic!("the test userdata was not created: {error}"),
+        };
+        if let Err(error) = lua.globals().set("secret", userdata) {
+            panic!("the test userdata global was not set: {error}");
+        }
+        let bad = match lua
+            .load("return function() return secret end")
+            .eval::<Function>()
+        {
+            Ok(function) => function,
+            Err(error) => panic!("the bad callback was not created: {error}"),
+        };
+        let bad_key = match lua.create_registry_value(bad) {
+            Ok(key) => key,
+            Err(error) => panic!("the bad callback was not registered: {error}"),
+        };
+        let _previous = lock(&state.callbacks).insert(1, bad_key);
+        let good = match lua
+            .load("return function() return { ok = true } end")
+            .eval::<Function>()
+        {
+            Ok(function) => function,
+            Err(error) => panic!("the good callback was not created: {error}"),
+        };
+        let good_key = match lua.create_registry_value(good) {
+            Ok(key) => key,
+            Err(error) => panic!("the good callback was not registered: {error}"),
+        };
+        let _previous = lock(&state.callbacks).insert(2, good_key);
+
+        let error = match run_call(&lua, &state, &meter, &ui_call_command(CallKind::UiView, 1)) {
+            Ok(value) => panic!("userdata must be rejected, got {value:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), LuaHostErrorCode::UiViewFailed);
+        assert!(
+            error.message().contains("userdata"),
+            "the userdata failure reason was lost: {}",
+            error.message()
+        );
+
+        let value = match run_call(&lua, &state, &meter, &ui_call_command(CallKind::UiView, 2)) {
+            Ok(value) => value,
+            Err(error) => panic!("the realm did not survive the invalid userdata return: {error}"),
+        };
+        assert_eq!(value.get("ok"), Some(&HostValue::Bool(true)));
     }
 
     #[test]

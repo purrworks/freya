@@ -410,6 +410,68 @@ fn check_string(value: &str, limits: &ValueLimits) -> Result<(), LuaHostError> {
     Ok(())
 }
 
+/// Validates a host value against `limits` without recursing on the caller's
+/// stack.
+pub(crate) fn validate_host_value(
+    value: &HostValue,
+    limits: &ValueLimits,
+) -> Result<(), LuaHostError> {
+    limits.validate()?;
+    let mut stack = vec![(value, 0usize)];
+    while let Some((value, depth)) = stack.pop() {
+        match value {
+            HostValue::Null | HostValue::Bool(_) | HostValue::Integer(_) => {}
+            HostValue::Float(number) => {
+                if !number.is_finite() {
+                    return Err(LuaHostError::new(
+                        LuaHostErrorCode::ValueInvalid,
+                        "a host float must be finite",
+                    ));
+                }
+            }
+            HostValue::String(text) => check_string(text, limits)?,
+            HostValue::Array(values) => {
+                let child_depth = depth + 1;
+                if child_depth > limits.max_depth {
+                    return Err(LuaHostError::new(
+                        LuaHostErrorCode::ValueLimitExceeded,
+                        format!("host value nesting exceeded {} levels", limits.max_depth),
+                    ));
+                }
+                if values.len() > limits.max_items {
+                    return Err(LuaHostError::new(
+                        LuaHostErrorCode::ValueLimitExceeded,
+                        format!("a host value array exceeded {} entries", limits.max_items),
+                    ));
+                }
+                for child in values {
+                    stack.push((child, child_depth));
+                }
+            }
+            HostValue::Map(values) => {
+                let child_depth = depth + 1;
+                if child_depth > limits.max_depth {
+                    return Err(LuaHostError::new(
+                        LuaHostErrorCode::ValueLimitExceeded,
+                        format!("host value nesting exceeded {} levels", limits.max_depth),
+                    ));
+                }
+                if values.len() > limits.max_items {
+                    return Err(LuaHostError::new(
+                        LuaHostErrorCode::ValueLimitExceeded,
+                        format!("a host value map exceeded {} entries", limits.max_items),
+                    ));
+                }
+                for (key, child) in values {
+                    check_string(key, limits)?;
+                    stack.push((child, child_depth));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn to_lua(lua: &Lua, value: &HostValue) -> Result<Value, LuaHostError> {
     match value {
         HostValue::Null => Ok(Value::Nil),
@@ -609,6 +671,43 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), LuaHostErrorCode::ValueInvalid);
+    }
+
+    #[test]
+    fn host_value_validation_enforces_the_same_limits() {
+        let limits = ValueLimits::new(2, 2, 4);
+        let valid = HostValue::map([(
+            "ok".to_owned(),
+            HostValue::Array(vec![
+                HostValue::Integer(1),
+                HostValue::String("text".to_owned()),
+            ]),
+        )]);
+        assert!(validate_host_value(&valid, &limits).is_ok());
+
+        let invalid = [
+            HostValue::Float(f64::NAN),
+            HostValue::Float(f64::INFINITY),
+            HostValue::String("12345".to_owned()),
+            HostValue::Array(vec![HostValue::Null; 3]),
+            HostValue::map([("12345".to_owned(), HostValue::Null)]),
+            HostValue::Array(vec![HostValue::Array(vec![HostValue::Array(vec![
+                HostValue::Null,
+            ])])]),
+        ];
+        for value in invalid {
+            let error = match validate_host_value(&value, &limits) {
+                Ok(()) => panic!("expected a validation error for {value:?}"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(
+                    error.code(),
+                    LuaHostErrorCode::ValueInvalid | LuaHostErrorCode::ValueLimitExceeded
+                ),
+                "unexpected code for {value:?}: {error}"
+            );
+        }
     }
 
     #[test]

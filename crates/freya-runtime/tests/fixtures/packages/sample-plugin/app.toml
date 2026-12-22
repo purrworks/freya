@@ -1,0 +1,18 @@
+schema = "manifest/v1"
+id = "freya.conformance.sample-plugin"
+kind = "plugin"
+version = "0.1.0"
+api_version = 1
+engine = "lua5.4"
+entry = "host/init.lua"
+provide = ["sample.service"]
+
+[execution]
+background = true
+
+[metadata]
+title = "Conformance sample plugin"
+description = "Minimal tracked plugin fixture for package conformance tests"
+
+[declarations]
+services = [{ name = "sample.service", description = "Sample service" }]

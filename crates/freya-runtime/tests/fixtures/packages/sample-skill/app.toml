@@ -1,0 +1,11 @@
+schema = "manifest/v1"
+id = "freya.conformance.sample-skill"
+kind = "skill"
+version = "0.1.0"
+api_version = 1
+engine = "lua5.4"
+entry = "host/init.lua"
+
+[metadata]
+title = "Conformance sample skill"
+description = "Minimal tracked skill fixture for package conformance tests"

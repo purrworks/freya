@@ -11,11 +11,11 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use freya_lua_host::{HostValue, LuaPackage, PackageSource};
-use freya_plugins::{ScriptedGate, ScriptedGenerator};
+use freya_capabilities::{ScriptedGate, ScriptedGenerator};
 use freya_runtime::Runtime;
+use freya_runtime::{HostValue, LuaPackage, PackageSource};
 use purr_kit::inference::{
-    FinishReason, GenerateResponse, Generator, ModelRequest, Outcome, Stream,
+    FinishReason, GenerateResponse, Generator, ModelRef, ModelRequest, Outcome, Stream,
 };
 use purr_kit::message::Message;
 use purr_kit::{Error, ErrorKind};
@@ -54,14 +54,17 @@ impl ReactorGenerator {
 }
 
 impl Generator for ReactorGenerator {
-    fn generate<'life0, 'async_trait>(
+    fn generate<'life0, 'life1, 'async_trait>(
         &'life0 self,
-        request: ModelRequest,
+        model: &'life1 ModelRef,
+        _request: ModelRequest,
     ) -> Pin<Box<dyn Future<Output = purr_kit::Result<GenerateResponse>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
+        'life1: 'async_trait,
         Self: 'async_trait,
     {
+        let model = model.clone();
         Box::pin(async move {
             tokio::runtime::Handle::try_current().map_err(|error| {
                 Error::new(
@@ -71,9 +74,6 @@ impl Generator for ReactorGenerator {
             })?;
             tokio::task::yield_now().await;
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let model = request
-                .model
-                .ok_or_else(|| Error::new(ErrorKind::Invalid, "the request names no model"))?;
             Ok(GenerateResponse {
                 model,
                 message: Message::assistant("reactor answer"),
@@ -84,12 +84,14 @@ impl Generator for ReactorGenerator {
         })
     }
 
-    fn generate_stream<'life0, 'async_trait>(
+    fn generate_stream<'life0, 'life1, 'async_trait>(
         &'life0 self,
+        _model: &'life1 ModelRef,
         _request: ModelRequest,
     ) -> Pin<Box<dyn Future<Output = purr_kit::Result<Box<dyn Stream>>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
+        'life1: 'async_trait,
         Self: 'async_trait,
     {
         Box::pin(async {
@@ -109,6 +111,29 @@ fn host() -> TokioRuntime {
     {
         Ok(runtime) => runtime,
         Err(error) => panic!("the test host runtime could not start: {error}"),
+    }
+}
+
+fn grant_tool_call(
+    runtime: &freya_runtime::RuntimeHandle,
+    instance: &freya_runtime::AppInstanceId,
+    plugin: &str,
+) {
+    let subject = match runtime.declare_plugin_capabilities(
+        instance,
+        plugin,
+        freya_runtime::CapabilityDeclaration::new([freya_runtime::CapabilityRequest::ToolCall]),
+    ) {
+        Ok(subject) => subject,
+        Err(error) => panic!("declaring the tool call capability failed: {error}"),
+    };
+    let _subject = subject;
+    if let Err(error) = runtime.approve_plugin_capabilities(
+        instance,
+        plugin,
+        [freya_runtime::CapabilityGrant::ToolCall],
+    ) {
+        panic!("approving the tool call capability failed: {error}");
     }
 }
 
@@ -169,6 +194,7 @@ fn a_pending_tool_call_does_not_block_other_host_work() {
             Err(error) => panic!("the app did not start: {error}"),
         }
     });
+    grant_tool_call(&handle, &instance, "lua.gated");
 
     let arguments = HostValue::Map(std::collections::BTreeMap::new());
     let invoke = {

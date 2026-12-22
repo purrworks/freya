@@ -329,3 +329,70 @@ fn a_memory_limit_terminates_the_realm_and_another_realm_works() {
     assert_eq!(value, HostValue::Integer(9));
     other.shutdown();
 }
+
+#[test]
+fn app_managed_realms_hide_ambient_library_doors() {
+    let host = LuaHost::new(test_dispatcher());
+    let realm = expect_ok(host.start_realm());
+    for expression in [
+        "return io",
+        "return os",
+        "return debug",
+        "return package",
+        "return load",
+        "return dofile",
+        "return loadfile",
+        "return collectgarbage",
+        "return coroutine",
+    ] {
+        let value = expect_ok(block_on(realm.eval(
+            expression,
+            "@test/library",
+            CallContext::new(),
+        )));
+        assert_eq!(
+            value,
+            HostValue::Null,
+            "expression was reachable: {expression}"
+        );
+    }
+    let require_type = expect_ok(block_on(realm.eval(
+        "return type(require)",
+        "@test/library-require",
+        CallContext::new(),
+    )));
+    assert_eq!(
+        require_type,
+        HostValue::String("function".to_owned()),
+        "App Managed realms expose the host-provided require"
+    );
+    realm.shutdown();
+}
+
+#[test]
+fn app_managed_realms_keep_the_allowed_library_extensions() {
+    let host = LuaHost::new(test_dispatcher());
+    let realm = expect_ok(host.start_realm());
+    let value = expect_ok(block_on(realm.eval(
+        r#"
+        return {
+            table.concat({ "a", "b" }, "-"),
+            string.upper("ab"),
+            math.floor(2.9),
+            utf8.len("hé"),
+        }
+        "#,
+        "@test/allowed-libraries",
+        CallContext::new(),
+    )));
+    assert_eq!(
+        value,
+        HostValue::Array(vec![
+            HostValue::String("a-b".to_owned()),
+            HostValue::String("AB".to_owned()),
+            HostValue::Integer(2),
+            HostValue::Integer(2),
+        ])
+    );
+    realm.shutdown();
+}

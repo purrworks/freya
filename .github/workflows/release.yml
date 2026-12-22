@@ -1,0 +1,432 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version matching projects/freya-rune/Cargo.toml (for example 0.1.0)'
+        required: true
+        type: string
+      allow_unsigned:
+        description:
+          'Explicitly publish unsigned artifacts when signing credentials are not configured'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The repository uses SHA-256; initialize every checkout with the same object format.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultObjectFormat
+  GIT_CONFIG_VALUE_0: sha256
+
+jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      unsigned: ${{ steps.release.outputs.unsigned }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.99.1
+      - name: Resolve release version and signing policy
+        id: release
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          set -euo pipefail
+          python=python3
+          command -v python3 >/dev/null 2>&1 || python=python
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+            if [ -z "$version" ]; then
+              echo "::error::workflow_dispatch requires a version input" >&2
+              exit 1
+            fi
+            tag="v$version"
+          else
+            tag="$GITHUB_REF_NAME"
+            case "$tag" in
+              v*) version="${tag#v}" ;;
+              *)
+                echo "::error::release tags must start with v" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            tag_commit="$(git rev-list -n 1 "refs/tags/$tag")"
+            head_commit="$(git rev-parse HEAD)"
+            if [ "$tag_commit" != "$head_commit" ]; then
+              echo "::error::tag $tag points to $tag_commit, not $head_commit" >&2
+              exit 1
+            fi
+          fi
+          resolved="$("$python" scripts/package_desktop.py --version "$version" --print-version)"
+          if [ "$resolved" != "$version" ]; then
+            echo "::error::resolved version $resolved does not match $version" >&2
+            exit 1
+          fi
+          unsigned="${ALLOW_UNSIGNED:-false}"
+          case "$unsigned" in
+            true | false) ;;
+            *)
+              echo "::error::allow_unsigned must be true or false" >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "unsigned=$unsigned"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$unsigned" = "true" ]; then
+            echo "Signing policy: explicitly unsigned; release metadata records signed=false." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Signing policy: required; every platform must sign and verify." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Test desktop packaging tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=python3
+          command -v python3 >/dev/null 2>&1 || python=python
+          "$python" scripts/test_package_desktop.py
+      - name: Create draft GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release $TAG already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
+          gh release create "$TAG" --draft --title "Freya $TAG" --target "$GITHUB_SHA" --generate-notes
+
+  package:
+    name: Package (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.99.1
+      # Rune dlopen-loads these runtime libraries for window and keyboard paths. The release job
+      # builds the desktop binary without running it, so X11 and software Vulkan packages are not
+      # needed.
+      - name: Install Rune Linux runtime libraries
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0
+      - name: Resolve host target triple and release context
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ -z "$target" ]; then
+            echo "::error::rustc did not report a host target triple" >&2
+            exit 1
+          fi
+          {
+            echo "FREYA_TARGET=$target"
+            echo "FREYA_RELEASE_VERSION=${{ needs.prepare.outputs.version }}"
+            echo "FREYA_RELEASE_TAG=${{ needs.prepare.outputs.tag }}"
+          } >> "$GITHUB_ENV"
+      - name: Provision macOS signing keychain
+        if: matrix.platform == 'macos' && needs.prepare.outputs.unsigned != 'true'
+        shell: bash
+        env:
+          CERT_BASE64: ${{ secrets.FREYA_MACOS_SIGN_CERT_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.FREYA_MACOS_SIGN_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.FREYA_MACOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT_BASE64" ]; then
+            echo "No FREYA_MACOS_SIGN_CERT_BASE64 secret is configured; using FREYA_MACOS_SIGN_IDENTITY from the existing keychain."
+            exit 0
+          fi
+          if [ -z "$CERT_PASSWORD" ] || [ -z "$KEYCHAIN_PASSWORD" ]; then
+            echo "::error::FREYA_MACOS_SIGN_CERT_BASE64 requires FREYA_MACOS_SIGN_CERT_PASSWORD and FREYA_MACOS_KEYCHAIN_PASSWORD" >&2
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/freya-signing.keychain-db"
+          p12="$RUNNER_TEMP/freya-signing.p12"
+          python=python3
+          command -v python3 >/dev/null 2>&1 || python=python
+          CERT_BASE64="$CERT_BASE64" CERT_PATH="$p12" "$python" -c 'import base64, os, pathlib; pathlib.Path(os.environ["CERT_PATH"]).write_bytes(base64.b64decode(os.environ["CERT_BASE64"]))'
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          rm -f "$p12"
+          echo "FREYA_MACOS_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+      - name: Prepare Windows signing certificate
+        if: matrix.platform == 'windows' && needs.prepare.outputs.unsigned != 'true'
+        shell: bash
+        env:
+          PFX_BASE64: ${{ secrets.FREYA_WINDOWS_SIGN_PFX_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PFX_BASE64" ]; then
+            echo "No FREYA_WINDOWS_SIGN_PFX_BASE64 secret is configured; using FREYA_WINDOWS_SIGN_THUMBPRINT from the certificate store."
+            exit 0
+          fi
+          pfx="$RUNNER_TEMP/freya-signing.pfx"
+          printf '%s' "$PFX_BASE64" | base64 -d > "$pfx"
+          echo "FREYA_WINDOWS_SIGN_PFX=$(cygpath -w "$pfx")" >> "$GITHUB_ENV"
+      - name: Locate Windows signtool
+        if: matrix.platform == 'windows' && needs.prepare.outputs.unsigned != 'true'
+        shell: pwsh
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $signtool = Get-ChildItem $kits -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName |
+            Select-Object -Last 1
+          if (-not $signtool) {
+            throw "signtool.exe was not found under $kits"
+          }
+          "FREYA_SIGNTOOL_TOOL=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Import Linux GPG signing key
+        if: matrix.platform == 'linux' && needs.prepare.outputs.unsigned != 'true'
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.FREYA_GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.FREYA_GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GPG_KEY_ID" ] || [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::error::Linux signing requires FREYA_GPG_KEY_ID and FREYA_GPG_PRIVATE_KEY secrets when allow_unsigned is false" >&2
+            exit 1
+          fi
+          gnupg_home="$RUNNER_TEMP/freya-gnupg"
+          rm -rf "$gnupg_home"
+          mkdir -p -m 700 "$gnupg_home"
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --homedir "$gnupg_home" --import >/dev/null
+          echo "GNUPGHOME=$gnupg_home" >> "$GITHUB_ENV"
+      - name: Package and sign desktop release
+        shell: bash
+        env:
+          FREYA_MACOS_SIGN_IDENTITY: ${{ secrets.FREYA_MACOS_SIGN_IDENTITY }}
+          FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE }}
+          FREYA_MACOS_NOTARY_APPLE_ID: ${{ secrets.FREYA_MACOS_NOTARY_APPLE_ID }}
+          FREYA_MACOS_NOTARY_TEAM_ID: ${{ secrets.FREYA_MACOS_NOTARY_TEAM_ID }}
+          FREYA_MACOS_NOTARY_PASSWORD: ${{ secrets.FREYA_MACOS_NOTARY_PASSWORD }}
+          FREYA_WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.FREYA_WINDOWS_SIGN_PFX_PASSWORD }}
+          FREYA_WINDOWS_SIGN_THUMBPRINT: ${{ secrets.FREYA_WINDOWS_SIGN_THUMBPRINT }}
+          FREYA_WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.FREYA_WINDOWS_SIGN_TIMESTAMP_URL }}
+          FREYA_GPG_KEY_ID: ${{ secrets.FREYA_GPG_KEY_ID }}
+          FREYA_GPG_PASSPHRASE: ${{ secrets.FREYA_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          python=python3
+          command -v python3 >/dev/null 2>&1 || python=python
+          checksum_name="freya-${FREYA_RELEASE_VERSION}-${FREYA_TARGET}.sha256"
+          mode_args=()
+          if [ "${{ needs.prepare.outputs.unsigned }}" = "true" ]; then
+            mode_args+=(--unsigned)
+          else
+            mode_args+=(--require-signing)
+          fi
+          "$python" scripts/package_desktop.py \
+            --version "$FREYA_RELEASE_VERSION" \
+            --target "$FREYA_TARGET" \
+            --platform "${{ matrix.platform }}" \
+            --output-dir dist \
+            --checksum-filename "$checksum_name" \
+            "${mode_args[@]}"
+      - name: Upload platform release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          checksum="dist/freya-${FREYA_RELEASE_VERSION}-${FREYA_TARGET}.sha256"
+          files=(dist/*.tar.gz dist/*.zip dist/freya-*.json "$checksum")
+          if [ -f "${checksum}.asc" ]; then
+            files+=("${checksum}.asc")
+          fi
+          existing=()
+          for file in "${files[@]}"; do
+            if [ -f "$file" ]; then
+              existing+=("$file")
+            fi
+          done
+          if [ "${#existing[@]}" -lt 3 ]; then
+            echo "::error::expected archive, metadata and checksum files in dist" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "${existing[@]}"
+      - name: Remove temporary macOS signing keychain
+        if: always() && matrix.platform == 'macos'
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/freya-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/freya-signing.keychain-db" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/freya-signing.p12"
+      - name: Remove temporary Windows signing certificate
+        if: always() && matrix.platform == 'windows'
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/freya-signing.pfx"
+      - name: Remove temporary Linux GPG home
+        if: always() && matrix.platform == 'linux'
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/freya-gnupg"
+
+  finalize:
+    name: Finalize release
+    needs:
+      - prepare
+      - package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download draft release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          gh release download "$TAG" --dir release-assets --repo "$GITHUB_REPOSITORY"
+      - name: Merge and verify platform checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          checksums=(release-assets/*.sha256)
+          if [ "${#checksums[@]}" -eq 0 ]; then
+            echo "::error::no per-platform checksum files were uploaded" >&2
+            exit 1
+          fi
+          cat "${checksums[@]}" | LC_ALL=C sort -k2,2 > release-assets/SHA256SUMS
+          names="$(cut -d' ' -f3 release-assets/SHA256SUMS)"
+          duplicates="$(printf '%s\n' "$names" | sort | uniq -d)"
+          if [ -n "$duplicates" ]; then
+            echo "::error::duplicate checksum entries: $duplicates" >&2
+            exit 1
+          fi
+          (cd release-assets && sha256sum --check --strict SHA256SUMS)
+      - name: Import Linux GPG signing key for final checksum
+        if: needs.prepare.outputs.unsigned != 'true'
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.FREYA_GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.FREYA_GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GPG_KEY_ID" ] || [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::error::signed release requires FREYA_GPG_KEY_ID and FREYA_GPG_PRIVATE_KEY" >&2
+            exit 1
+          fi
+          gnupg_home="$RUNNER_TEMP/freya-gnupg"
+          rm -rf "$gnupg_home"
+          mkdir -p -m 700 "$gnupg_home"
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --homedir "$gnupg_home" --import >/dev/null
+          echo "GNUPGHOME=$gnupg_home" >> "$GITHUB_ENV"
+      - name: Verify platform GPG signatures
+        if: needs.prepare.outputs.unsigned != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          signatures=(release-assets/*.sha256.asc)
+          if [ "${#signatures[@]}" -eq 0 ]; then
+            echo "::error::signed release has no Linux GPG checksum signature" >&2
+            exit 1
+          fi
+          for signature in "${signatures[@]}"; do
+            gpg --batch --verify "$signature" "${signature%.asc}"
+          done
+      - name: Sign merged SHA256SUMS (GPG)
+        if: needs.prepare.outputs.unsigned != 'true'
+        shell: bash
+        env:
+          GPG_KEY_ID: ${{ secrets.FREYA_GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.FREYA_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -n "$GPG_PASSPHRASE" ]; then
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --local-user "$GPG_KEY_ID" --detach-sign --armor \
+              --output release-assets/SHA256SUMS.asc release-assets/SHA256SUMS
+          else
+            gpg --batch --yes --local-user "$GPG_KEY_ID" --detach-sign --armor \
+              --output release-assets/SHA256SUMS.asc release-assets/SHA256SUMS
+          fi
+          gpg --batch --verify release-assets/SHA256SUMS.asc release-assets/SHA256SUMS
+      - name: Upload merged checksums and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          UNSIGNED: ${{ needs.prepare.outputs.unsigned }}
+        run: |
+          set -euo pipefail
+          files=(release-assets/SHA256SUMS)
+          if [ -f release-assets/SHA256SUMS.asc ]; then
+            files+=(release-assets/SHA256SUMS.asc)
+          fi
+          gh release upload "$TAG" "${files[@]}"
+          if [ "$UNSIGNED" = "true" ]; then
+            echo "Published explicitly unsigned release assets; freya-release/v1 metadata records signed=false." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Published signed release assets; platform signatures and checksums were verified." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$VERSION" == *-* ]]; then
+            gh release edit "$TAG" --draft=false --prerelease
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi
+      - name: Remove temporary Linux GPG home
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/freya-gnupg"
