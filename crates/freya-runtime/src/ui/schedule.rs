@@ -783,6 +783,23 @@ impl UiRenderScheduler {
         Some(state.activity_epoch)
     }
 
+    /// Revokes every live action binding issued by one plugin activation
+    /// generation.
+    ///
+    /// A reload release revokes the superseded generation's bindings
+    /// immediately, even while the last committed tree of a superseded
+    /// contribution keeps serving until the replacement render publishes. The
+    /// returned count is the number of live bindings removed; repeated
+    /// revocation is idempotent.
+    pub(crate) fn revoke_activation_bindings(
+        &self,
+        plugin_id: &PluginId,
+        generation: Generation,
+    ) -> usize {
+        let mut state = lock(&self.shared.state);
+        state.bindings.revoke_activation(plugin_id, generation)
+    }
+
     /// Authorizes one opaque action token against the committed revision.
     pub(crate) fn authorize_action(
         &self,

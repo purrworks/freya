@@ -26,7 +26,7 @@ use crate::sdk;
 use crate::stream::StreamRuntime;
 use crate::task::TaskRuntime;
 use crate::trust::RealmTrustMode;
-use crate::value::{from_lua, to_lua, HostValue, ValueLimits};
+use crate::value::{from_lua, to_lua, validate_host_value, HostValue, ValueLimits};
 
 /// The resource budget of one realm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +186,7 @@ pub struct RealmHandle {
     shared: Arc<RealmShared>,
     commands: Arc<RealmCommandSender>,
     trust_mode: RealmTrustMode,
+    value_limits: ValueLimits,
 }
 
 impl RealmHandle {
@@ -242,6 +243,7 @@ impl RealmHandle {
                 shared,
                 commands: Arc::new(RealmCommandSender { queue: commands }),
                 trust_mode,
+                value_limits: limits.value_limits,
             }),
             Err(error) => {
                 shared.closed.store(true, Ordering::Release);
@@ -424,7 +426,10 @@ impl RealmHandle {
     /// [`HostValue`] data. A missing callback reports
     /// [`LuaHostErrorCode::UiActionNotFound`]; a Lua error or an invalid return
     /// value such as a function, userdata or cyclic table reports
-    /// [`LuaHostErrorCode::UiActionFailed`] without stopping the realm. A
+    /// [`LuaHostErrorCode::UiActionFailed`] without stopping the realm. An
+    /// argument payload outside the realm [`ValueLimits`] fails with
+    /// [`LuaHostErrorCode::ValueLimitExceeded`] or
+    /// [`LuaHostErrorCode::ValueInvalid`] before any Lua code runs. A
     /// cancelled context reports [`LuaHostErrorCode::Cancelled`], and realm
     /// closure, realm failure, resource limits and queue exhaustion keep their
     /// own structured codes.
@@ -439,6 +444,9 @@ impl RealmHandle {
                 LuaHostErrorCode::Cancelled,
                 "the UI action callback was cancelled before it started",
             )));
+        }
+        if let Err(error) = validate_host_value(&arguments, &self.value_limits) {
+            return RealmFuture::ready(Err(error));
         }
         self.enqueue_call(CallKind::UiAction, callback, arguments, context)
     }
@@ -546,6 +554,7 @@ struct RealmQueueState {
     commands: VecDeque<RealmCommand>,
     capacity: usize,
     closed: bool,
+    wake_pending: bool,
 }
 
 enum RealmQueueSendError {
@@ -560,6 +569,7 @@ impl RealmQueue {
                 commands: VecDeque::new(),
                 capacity,
                 closed: false,
+                wake_pending: false,
             }),
             ready: Condvar::new(),
         }
@@ -584,6 +594,15 @@ impl RealmQueue {
         self.ready.notify_all();
     }
 
+    /// Records one wake that could not be enqueued because the bounded
+    /// command queue was full. The pending wake is delivered by the owner
+    /// loop as soon as it drains a slot, without taking queue capacity.
+    fn notify_wake(&self) {
+        let mut state = lock(&self.state);
+        state.wake_pending = true;
+        self.ready.notify_one();
+    }
+
     fn recv(&self) -> Option<RealmCommand> {
         let mut state = lock(&self.state);
         loop {
@@ -592,6 +611,10 @@ impl RealmQueue {
             }
             if state.closed {
                 return None;
+            }
+            if state.wake_pending {
+                state.wake_pending = false;
+                return Some(RealmCommand::AsyncWake);
             }
             state = match self.ready.wait(state) {
                 Ok(state) => state,
@@ -881,6 +904,13 @@ fn realm_thread(
             RealmCommand::ReleaseCallback(callback) => {
                 let removed = lock(&sdk_state.callbacks).remove(&callback);
                 drop(removed);
+                if !shared.closed.load(Ordering::Acquire) {
+                    meter.reset();
+                    if let Err(_error) = drain_tasks(&lua, &sdk_state, &meter, &shared) {
+                        fatal = true;
+                        shared.failed.store(true, Ordering::Release);
+                    }
+                }
             }
             RealmCommand::AsyncWake => {
                 meter.reset();
@@ -923,7 +953,10 @@ impl AsyncWakeSignal for RealmAsyncSignal {
     }
 
     fn notify(&self) {
-        let _sent = self.queue.try_send(RealmCommand::AsyncWake);
+        match self.queue.try_send(RealmCommand::AsyncWake) {
+            Ok(()) | Err(RealmQueueSendError::Closed) => {}
+            Err(RealmQueueSendError::Full) => self.queue.notify_wake(),
+        }
     }
 }
 
@@ -1092,6 +1125,7 @@ fn run_call(
     meter: &InstructionMeter,
     command: &CallCommand,
 ) -> Result<HostValue, LuaHostError> {
+    validate_host_value(&command.arguments, &state.value_limits)?;
     meter.reset();
     let function = {
         let callbacks = lock(&state.callbacks);
@@ -1339,6 +1373,24 @@ mod tests {
             Err(RealmQueueSendError::Closed)
         ));
         assert!(queue.try_recv().is_some());
+        assert!(queue.recv().is_none());
+    }
+
+    #[test]
+    fn a_full_queue_wake_is_delivered_after_the_release_backlog() {
+        let queue = RealmQueue::new(1);
+        assert!(queue.try_send(RealmCommand::ReleaseCallback(7)).is_ok());
+        assert!(matches!(
+            queue.try_send(queued_eval()),
+            Err(RealmQueueSendError::Full)
+        ));
+        queue.notify_wake();
+        assert!(matches!(
+            queue.recv(),
+            Some(RealmCommand::ReleaseCallback(7))
+        ));
+        assert!(matches!(queue.recv(), Some(RealmCommand::AsyncWake)));
+        queue.close();
         assert!(queue.recv().is_none());
     }
 

@@ -6,6 +6,10 @@
 //! tests use the test executable itself as a host-allowlisted helper to check
 //! bounded output capture, quota termination, deadline and cancellation
 //! kill/reap behaviour, exit reporting and spawn failures on every platform.
+//! The helper entry only acts when the parent passes both its exact test
+//! filter with the child-only argument after `--` and the child helper
+//! environment marker, so ambient environment variables never turn a normal
+//! test process into a helper that exits or sleeps.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -23,8 +27,10 @@ use freya_capabilities::{
 use freya_kernel::Cancellation;
 
 const HELPER_ENV: &str = "FREYA_PROCESS_CONTRACT_HELPER";
+const CHILD_ENV: &str = "FREYA_PROCESS_CONTRACT_CHILD";
 const PIDFILE_ENV: &str = "FREYA_PROCESS_CONTRACT_PIDFILE";
 const HELPER_TEST_NAME: &str = "process_helper_entry";
+const HELPER_CHILD_ARGUMENT: &str = "--freya-process-contract-helper";
 
 fn expect_ok<T, E: fmt::Display>(result: Result<T, E>, context: &str) -> T {
     match result {
@@ -80,7 +86,28 @@ fn helper_args() -> Vec<String> {
         "--exact".to_owned(),
         HELPER_TEST_NAME.to_owned(),
         "--nocapture".to_owned(),
+        "--".to_owned(),
+        HELPER_CHILD_ARGUMENT.to_owned(),
     ]
+}
+
+fn is_child_helper_invocation() -> bool {
+    let mut args = std::env::args().skip(1);
+    let mut exact_helper = false;
+    let mut child_argument = false;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--exact" => {
+                exact_helper = args.next().as_deref() == Some(HELPER_TEST_NAME);
+            }
+            "--" => {
+                child_argument = args.any(|rest| rest == HELPER_CHILD_ARGUMENT);
+                break;
+            }
+            _ => {}
+        }
+    }
+    exact_helper && child_argument && std::env::var(CHILD_ENV).is_ok_and(|value| value == "1")
 }
 
 fn helper_request() -> ProcessRequest {
@@ -104,6 +131,12 @@ fn build_policy(limits: ProcessLimits, programs: &[&str], envs: &[(&str, &str)])
     );
     for (name, value) in envs {
         policy = expect_ok(policy.with_environment(*name, *value), "host environment");
+    }
+    if envs.iter().any(|(name, _)| *name == HELPER_ENV) {
+        policy = expect_ok(
+            policy.with_environment(CHILD_ENV, "1"),
+            "child helper marker environment",
+        );
     }
     if let Ok(system_root) = std::env::var("SystemRoot") {
         policy = expect_ok(
@@ -217,8 +250,17 @@ impl ProcessRunner for BlockingRunner {
     }
 }
 
+/// Child-only helper entry executed by [`ProcessAdapter::run`].
+///
+/// The parent passes the exact test filter, a child-only argument after `--`
+/// and the child marker environment. A normal test run with ambient helper
+/// environment variables present does not satisfy the parent-spawned
+/// arguments and returns immediately without writing, sleeping or exiting.
 #[test]
 fn process_helper_entry() {
+    if !is_child_helper_invocation() {
+        return;
+    }
     let mode = match std::env::var(HELPER_ENV) {
         Ok(mode) => mode,
         Err(_) => return,
@@ -263,6 +305,27 @@ fn process_helper_entry() {
         }
         _ => std::process::exit(2),
     }
+}
+
+#[test]
+fn ambient_helper_environment_without_the_child_marker_is_inert() {
+    let output = expect_ok(
+        std::process::Command::new(current_exe())
+            .args(["--exact", HELPER_TEST_NAME, "--nocapture"])
+            .env(HELPER_ENV, "fail")
+            .env(CHILD_ENV, "1")
+            .output(),
+        "spawn ambient helper probe",
+    );
+    assert!(
+        output.status.success(),
+        "ambient helper environment must not run the helper exit path: {output:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("helper-failing-stdout"),
+        "ambient helper environment must not execute helper output: {stdout}"
+    );
 }
 
 #[test]

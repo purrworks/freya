@@ -196,6 +196,7 @@ fn button_tree(action: UiActionToken) -> UiTree {
         key: UiKey::new("send"),
         label: "Send".to_owned(),
         action,
+        draft_input: None,
         style: UiStyle::default(),
     })
 }

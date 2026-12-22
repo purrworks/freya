@@ -36,8 +36,8 @@ impl UiTree {
     /// tokens `gap` and `padding` (`small`, `medium`, `large`), `align`
     /// (`start`, `center`, `end`, `stretch`), `justify` (`start`, `center`,
     /// `end`, `space_between`), `tone` (`neutral`, `muted`, `accent`,
-    /// `success`, `warning`, `danger`) and `variant` (`primary`, `secondary`,
-    /// `ghost`).
+    /// `success`, `warning`, `danger`), `variant` (`primary`, `secondary`,
+    /// `ghost`) and `fit` (`fit`, `fill`, `stretch`).
     ///
     /// Each node type adds exactly these fields:
     ///
@@ -47,7 +47,9 @@ impl UiTree {
     /// - `text`: required `text`.
     /// - `image`: required `asset` (a non-empty runtime-issued opaque handle)
     ///   and optional `label`.
-    /// - `button`: required `label`, required `action`.
+    /// - `button`: required `label`, required `action`, optional `draft_input`
+    ///   naming a `text_input` node key in the same tree whose current
+    ///   controlled draft is sent as `{"value": <draft>}`.
     /// - `text_input`: required `label`, required `action`, optional `value`,
     ///   optional `placeholder`.
     /// - `select`: required `label`, required `action`, optional `options`,
@@ -70,16 +72,19 @@ impl UiTree {
     /// - `key` must be non-empty and unique within the tree.
     /// - Action names and option values must be non-empty. Option values must
     ///   be unique within one `select`, and a `selected` value must equal one
-    ///   of the node's option values.
+    ///   of the node's option values. A button's optional `draft_input` must
+    ///   name a `text_input` node declared in the same tree.
     /// - All other string fields may be empty but remain bounded by
     ///   `max_text_bytes` like every key, label, text, value, placeholder,
-    ///   option, selected value and action name.
+    ///   option, selected value, action name and image asset handle.
     /// - Every [`UiLimits`] dimension is enforced: the root has depth zero,
     ///   node and action counts include every occurrence, child and option
-    ///   counts are per node, and `max_text_bytes` bounds the UTF-8 byte length
-    ///   of every key, label, text, value, placeholder, option, selected value
-    ///   and action name. Invalid limits are rejected before any conversion
-    ///   work.
+    ///   counts are per node, `max_text_bytes` bounds the UTF-8 byte length of
+    ///   every key, label, text, value, placeholder, option, selected value,
+    ///   action name and asset handle, and `max_total_text_bytes` bounds the
+    ///   sum of all those retained strings across the whole tree so the owned
+    ///   Rust tree cannot grow without bound through many individually valid
+    ///   strings. Invalid limits are rejected before any conversion work.
     /// - The converter never loads resources, evaluates code or accepts URLs,
     ///   file paths, base64 or data URIs, raw pixels or frontend handles:
     ///   values are pure data. An `image` node's `asset` field is an opaque
@@ -154,8 +159,10 @@ impl UiTree {
             assets: BTreeMap::new(),
             node_count: 0,
             action_count: 0,
+            text_bytes: 0,
         };
         let root = validator.node(value, 0)?;
+        validate_button_draft_inputs(&root)?;
         Ok(Self::with_validated_assets(root, validator.assets))
     }
 }
@@ -168,6 +175,7 @@ struct TreeValidator<'a, F, A> {
     assets: BTreeMap<UiAssetId, UiAsset>,
     node_count: usize,
     action_count: usize,
+    text_bytes: usize,
 }
 
 impl<F, A> TreeValidator<'_, F, A>
@@ -223,7 +231,7 @@ where
             node_type,
         )?;
         let key = self.key(fields, node_type)?;
-        let label = optional_string(fields, node_type, "label", self.limits)?;
+        let label = self.optional_string(fields, node_type, "label")?;
         let style = parse_style(fields, node_type)?;
         let child_values = optional_sequence(fields, node_type, "children")?;
         if child_values.len() > self.limits.max_children {
@@ -283,7 +291,7 @@ where
     fn text(&mut self, fields: &BTreeMap<String, HostValue>) -> Result<UiNode, RuntimeError> {
         reject_unknown_fields(fields, &["type", "key", "text", "style"], "text")?;
         let key = self.key(fields, "text")?;
-        let text = required_string(fields, "text", "text", self.limits)?;
+        let text = self.required_string(fields, "text", "text")?;
         let style = parse_style(fields, "text")?;
         Ok(UiNode::Text { key, text, style })
     }
@@ -291,9 +299,9 @@ where
     fn image(&mut self, fields: &BTreeMap<String, HostValue>) -> Result<UiNode, RuntimeError> {
         reject_unknown_fields(fields, &["type", "key", "label", "asset", "style"], "image")?;
         let key = self.key(fields, "image")?;
-        let label = optional_string(fields, "image", "label", self.limits)?;
+        let label = self.optional_string(fields, "image", "label")?;
         let style = parse_style(fields, "image")?;
-        let handle = required_string(fields, "image", "asset", self.limits)?;
+        let handle = self.required_string(fields, "image", "asset")?;
         if handle.is_empty() {
             return Err(invalid("`image` node asset handle must not be empty"));
         }
@@ -325,17 +333,23 @@ where
     fn button(&mut self, fields: &BTreeMap<String, HostValue>) -> Result<UiNode, RuntimeError> {
         reject_unknown_fields(
             fields,
-            &["type", "key", "label", "action", "style"],
+            &["type", "key", "label", "action", "draft_input", "style"],
             "button",
         )?;
         let key = self.key(fields, "button")?;
-        let label = required_string(fields, "button", "label", self.limits)?;
+        let label = self.required_string(fields, "button", "label")?;
+        let draft_input = self.optional_string(fields, "button", "draft_input")?;
+        if draft_input.as_deref() == Some("") {
+            return Err(invalid("`button` node draft_input must not be empty"));
+        }
+        let draft_input = draft_input.map(UiKey::new);
         let style = parse_style(fields, "button")?;
         let action = self.action(fields, "button")?;
         Ok(UiNode::Button {
             key,
             label,
             action,
+            draft_input,
             style,
         })
     }
@@ -355,9 +369,9 @@ where
             "text_input",
         )?;
         let key = self.key(fields, "text_input")?;
-        let label = required_string(fields, "text_input", "label", self.limits)?;
-        let value = optional_string(fields, "text_input", "value", self.limits)?;
-        let placeholder = optional_string(fields, "text_input", "placeholder", self.limits)?;
+        let label = self.required_string(fields, "text_input", "label")?;
+        let value = self.optional_string(fields, "text_input", "value")?;
+        let placeholder = self.optional_string(fields, "text_input", "placeholder")?;
         let style = parse_style(fields, "text_input")?;
         let action = self.action(fields, "text_input")?;
         Ok(UiNode::TextInput {
@@ -379,7 +393,7 @@ where
             "select",
         )?;
         let key = self.key(fields, "select")?;
-        let label = required_string(fields, "select", "label", self.limits)?;
+        let label = self.required_string(fields, "select", "label")?;
         let style = parse_style(fields, "select")?;
         let option_values = optional_sequence(fields, "select", "options")?;
         if option_values.len() > self.limits.max_options {
@@ -391,7 +405,7 @@ where
         let mut seen_values = BTreeSet::new();
         let mut options = Vec::with_capacity(option_values.len());
         for option_value in option_values {
-            let option = parse_option(option_value, self.limits)?;
+            let option = self.parse_option(option_value)?;
             if !seen_values.insert(option.value.clone()) {
                 return Err(invalid(format!(
                     "duplicate option value `{}` in `select` node",
@@ -400,7 +414,7 @@ where
             }
             options.push(option);
         }
-        let selected = optional_string(fields, "select", "selected", self.limits)?;
+        let selected = self.optional_string(fields, "select", "selected")?;
         if let Some(selected) = &selected {
             if !options.iter().any(|option| option.value == *selected) {
                 return Err(invalid(format!(
@@ -426,7 +440,7 @@ where
             "checkbox",
         )?;
         let key = self.key(fields, "checkbox")?;
-        let label = required_string(fields, "checkbox", "label", self.limits)?;
+        let label = self.required_string(fields, "checkbox", "label")?;
         let checked = required_bool(fields, "checkbox", "checked")?;
         let style = parse_style(fields, "checkbox")?;
         let action = self.action(fields, "checkbox")?;
@@ -444,7 +458,7 @@ where
         fields: &BTreeMap<String, HostValue>,
         node_type: &str,
     ) -> Result<UiKey, RuntimeError> {
-        let key = required_string(fields, node_type, "key", self.limits)?;
+        let key = self.required_string(fields, node_type, "key")?;
         if key.is_empty() {
             return Err(invalid(format!("`{node_type}` node key must not be empty")));
         }
@@ -459,7 +473,7 @@ where
         fields: &BTreeMap<String, HostValue>,
         node_type: &str,
     ) -> Result<UiActionToken, RuntimeError> {
-        let name = required_string(fields, node_type, "action", self.limits)?;
+        let name = self.required_string(fields, node_type, "action")?;
         if name.is_empty() {
             return Err(invalid(format!(
                 "`{node_type}` node action name must not be empty"
@@ -474,19 +488,139 @@ where
         self.action_count += 1;
         (self.resolver)(&name)
     }
+
+    fn parse_option(&mut self, value: &HostValue) -> Result<UiOption, RuntimeError> {
+        let HostValue::Map(fields) = value else {
+            return Err(invalid("`select` option must be a map"));
+        };
+        reject_unknown_fields(fields, &["value", "label"], "select option")?;
+        let option_value = self.required_string(fields, "select option", "value")?;
+        if option_value.is_empty() {
+            return Err(invalid("`select` option value must not be empty"));
+        }
+        let label = self.required_string(fields, "select option", "label")?;
+        Ok(UiOption::new(option_value, label))
+    }
+
+    fn required_string(
+        &mut self,
+        fields: &BTreeMap<String, HostValue>,
+        node_type: &str,
+        field: &str,
+    ) -> Result<String, RuntimeError> {
+        match fields.get(field) {
+            None => Err(invalid(format!(
+                "`{node_type}` node is missing required field `{field}`"
+            ))),
+            Some(HostValue::String(text)) => {
+                self.check_text(field, text)?;
+                Ok(text.clone())
+            }
+            Some(_) => Err(invalid(format!(
+                "`{node_type}` node field `{field}` must be a string"
+            ))),
+        }
+    }
+
+    fn optional_string(
+        &mut self,
+        fields: &BTreeMap<String, HostValue>,
+        node_type: &str,
+        field: &str,
+    ) -> Result<Option<String>, RuntimeError> {
+        match fields.get(field) {
+            None => Ok(None),
+            Some(HostValue::String(text)) => {
+                self.check_text(field, text)?;
+                Ok(Some(text.clone()))
+            }
+            Some(_) => Err(invalid(format!(
+                "`{node_type}` node field `{field}` must be a string when present"
+            ))),
+        }
+    }
+
+    fn check_text(&mut self, field: &str, text: &str) -> Result<(), RuntimeError> {
+        if text.len() > self.limits.max_text_bytes {
+            return Err(invalid(format!(
+                "UI field `{field}` exceeded maximum of {} bytes",
+                self.limits.max_text_bytes
+            )));
+        }
+        self.text_bytes = self.text_bytes.saturating_add(text.len());
+        if self.text_bytes > self.limits.max_total_text_bytes {
+            return Err(invalid(format!(
+                "UI tree exceeded maximum of {} text bytes",
+                self.limits.max_total_text_bytes
+            )));
+        }
+        Ok(())
+    }
 }
 
-fn parse_option(value: &HostValue, limits: &UiLimits) -> Result<UiOption, RuntimeError> {
-    let HostValue::Map(fields) = value else {
-        return Err(invalid("`select` option must be a map"));
-    };
-    reject_unknown_fields(fields, &["value", "label"], "select option")?;
-    let option_value = required_string(fields, "select option", "value", limits)?;
-    if option_value.is_empty() {
-        return Err(invalid("`select` option value must not be empty"));
+fn validate_button_draft_inputs(root: &UiNode) -> Result<(), RuntimeError> {
+    let mut text_inputs = BTreeSet::new();
+    collect_text_input_keys(root, &mut text_inputs);
+    validate_button_draft_inputs_in(root, &text_inputs)
+}
+
+fn collect_text_input_keys(node: &UiNode, out: &mut BTreeSet<UiKey>) {
+    match node {
+        UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Panel { children, .. }
+        | UiNode::Scroll { children, .. } => {
+            for child in children {
+                collect_text_input_keys(child, out);
+            }
+        }
+        UiNode::TextInput { key, .. } => {
+            let _inserted = out.insert(key.clone());
+        }
+        UiNode::Button { .. }
+        | UiNode::Select { .. }
+        | UiNode::Checkbox { .. }
+        | UiNode::Spacer { .. }
+        | UiNode::Divider { .. }
+        | UiNode::Text { .. }
+        | UiNode::Image { .. } => {}
     }
-    let label = required_string(fields, "select option", "label", limits)?;
-    Ok(UiOption::new(option_value, label))
+}
+
+fn validate_button_draft_inputs_in(
+    node: &UiNode,
+    text_inputs: &BTreeSet<UiKey>,
+) -> Result<(), RuntimeError> {
+    match node {
+        UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Panel { children, .. }
+        | UiNode::Scroll { children, .. } => {
+            for child in children {
+                validate_button_draft_inputs_in(child, text_inputs)?;
+            }
+        }
+        UiNode::Button {
+            key,
+            draft_input: Some(draft_input),
+            ..
+        } => {
+            if !text_inputs.contains(draft_input) {
+                return Err(invalid(format!(
+                    "`button` node `{key}` draft_input `{draft_input}` must name a `text_input` node in the same tree"
+                )));
+            }
+        }
+        UiNode::Button { .. }
+        | UiNode::TextInput { .. }
+        | UiNode::Select { .. }
+        | UiNode::Checkbox { .. }
+        | UiNode::Spacer { .. }
+        | UiNode::Divider { .. }
+        | UiNode::Text { .. }
+        | UiNode::Image { .. } => {}
+    }
+    Ok(())
 }
 
 fn reject_unknown_fields(
@@ -502,44 +636,6 @@ fn reject_unknown_fields(
         }
     }
     Ok(())
-}
-
-fn required_string(
-    fields: &BTreeMap<String, HostValue>,
-    node_type: &str,
-    field: &str,
-    limits: &UiLimits,
-) -> Result<String, RuntimeError> {
-    match fields.get(field) {
-        None => Err(invalid(format!(
-            "`{node_type}` node is missing required field `{field}`"
-        ))),
-        Some(HostValue::String(text)) => {
-            check_text_bytes(field, text, limits)?;
-            Ok(text.clone())
-        }
-        Some(_) => Err(invalid(format!(
-            "`{node_type}` node field `{field}` must be a string"
-        ))),
-    }
-}
-
-fn optional_string(
-    fields: &BTreeMap<String, HostValue>,
-    node_type: &str,
-    field: &str,
-    limits: &UiLimits,
-) -> Result<Option<String>, RuntimeError> {
-    match fields.get(field) {
-        None => Ok(None),
-        Some(HostValue::String(text)) => {
-            check_text_bytes(field, text, limits)?;
-            Ok(Some(text.clone()))
-        }
-        Some(_) => Err(invalid(format!(
-            "`{node_type}` node field `{field}` must be a string when present"
-        ))),
-    }
 }
 
 fn required_bool(
@@ -679,16 +775,6 @@ fn parse_image_fit(field: &str, token: &str) -> Result<UiImageFit, RuntimeError>
 
 fn unknown_style_token(field: &str, token: &str) -> RuntimeError {
     invalid(format!("unknown `{field}` style token `{token}`"))
-}
-
-fn check_text_bytes(field: &str, text: &str, limits: &UiLimits) -> Result<(), RuntimeError> {
-    if text.len() > limits.max_text_bytes {
-        return Err(invalid(format!(
-            "UI field `{field}` exceeded maximum of {} bytes",
-            limits.max_text_bytes
-        )));
-    }
-    Ok(())
 }
 
 fn invalid(message: impl Into<String>) -> RuntimeError {
@@ -995,6 +1081,7 @@ mod tests {
                             key: UiKey::new("send"),
                             label: "Send".to_owned(),
                             action: UiActionToken::for_test(1),
+                            draft_input: None,
                             style: UiStyle {
                                 variant: Some(UiVariant::Primary),
                                 ..UiStyle::default()
@@ -1552,6 +1639,87 @@ mod tests {
     }
 
     #[test]
+    fn button_draft_input_must_name_a_text_input_in_the_same_tree() {
+        let limits = UiLimits::default();
+        let valid = column_node(
+            "root",
+            vec![
+                host_map([
+                    ("type", HostValue::from("text_input")),
+                    ("key", HostValue::from("prompt")),
+                    ("label", HostValue::from("Prompt")),
+                    ("action", HostValue::from("compose")),
+                ]),
+                host_map([
+                    ("type", HostValue::from("button")),
+                    ("key", HostValue::from("send")),
+                    ("label", HostValue::from("Send")),
+                    ("action", HostValue::from("send")),
+                    ("draft_input", HostValue::from("prompt")),
+                ]),
+            ],
+        );
+        let tree = expect_tree(UiTree::from_host_value(&valid, &limits, token_resolver));
+        let root = tree.root();
+        let UiNode::Column { children, .. } = root else {
+            panic!("the valid tree root must be a column");
+        };
+        let UiNode::Button { draft_input, .. } = &children[1] else {
+            panic!("the second child must be the button");
+        };
+        assert_eq!(draft_input.as_ref().map(|key| key.as_str()), Some("prompt"));
+
+        let empty = host_map([
+            ("type", HostValue::from("button")),
+            ("key", HostValue::from("send")),
+            ("label", HostValue::from("Send")),
+            ("action", HostValue::from("send")),
+            ("draft_input", HostValue::from("")),
+        ]);
+        expect_ui_tree_invalid(&empty, &limits);
+
+        let non_string = host_map([
+            ("type", HostValue::from("button")),
+            ("key", HostValue::from("send")),
+            ("label", HostValue::from("Send")),
+            ("action", HostValue::from("send")),
+            ("draft_input", HostValue::Bool(true)),
+        ]);
+        expect_ui_tree_invalid(&non_string, &limits);
+
+        let unknown = column_node(
+            "root",
+            vec![host_map([
+                ("type", HostValue::from("button")),
+                ("key", HostValue::from("send")),
+                ("label", HostValue::from("Send")),
+                ("action", HostValue::from("send")),
+                ("draft_input", HostValue::from("missing")),
+            ])],
+        );
+        expect_ui_tree_invalid(&unknown, &limits);
+
+        let non_input = column_node(
+            "root",
+            vec![
+                host_map([
+                    ("type", HostValue::from("text")),
+                    ("key", HostValue::from("body")),
+                    ("text", HostValue::from("text")),
+                ]),
+                host_map([
+                    ("type", HostValue::from("button")),
+                    ("key", HostValue::from("send")),
+                    ("label", HostValue::from("Send")),
+                    ("action", HostValue::from("send")),
+                    ("draft_input", HostValue::from("body")),
+                ]),
+            ],
+        );
+        expect_ui_tree_invalid(&non_input, &limits);
+    }
+
+    #[test]
     fn invalid_limits_are_rejected_before_conversion() {
         let limits = UiLimits {
             max_nodes: 0,
@@ -1738,6 +1906,30 @@ mod tests {
             UiTree::from_host_value(&text_node("k", "é"), &utf8_limits, token_resolver).is_ok()
         );
         expect_ui_tree_invalid(&text_node("k", "éé"), &utf8_limits);
+    }
+
+    #[test]
+    fn max_total_text_bytes_bounds_the_whole_tree() {
+        let limits = UiLimits {
+            max_text_bytes: 8,
+            max_total_text_bytes: 20,
+            max_nodes: 16,
+            ..UiLimits::default()
+        };
+        // root key 4 + child key 1 + text 8 + child key 1 + text 8 = 22.
+        let within = column_node("root", vec![text_node("a", "12345678")]);
+        assert!(UiTree::from_host_value(&within, &limits, token_resolver).is_ok());
+
+        let exceeded = column_node(
+            "root",
+            vec![text_node("a", "12345678"), text_node("b", "12345678")],
+        );
+        let error = expect_ui_tree_invalid(&exceeded, &limits);
+        assert!(
+            error.message().contains("text bytes"),
+            "the total text budget reason was lost: {}",
+            error.message()
+        );
     }
 
     #[test]

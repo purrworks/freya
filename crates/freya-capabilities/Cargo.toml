@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 async-trait = "0.1"
-freya-kernel = { path = "../freya-kernel" }
+freya-kernel = { version = "0.1.0", path = "../freya-kernel" }
 purr-kit = { version = "0.1.0", default-features = false }
 
 [lints]

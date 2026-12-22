@@ -241,17 +241,17 @@ The first version does not promise:
 
 ## Core object model
 
-| Object          | Meaning                                                                                                   |
-| --------------- | --------------------------------------------------------------------------------------------------------- |
-| **Package**     | An installable distribution containing Lua, semantic UI views, skills and metadata                        |
-| **Plugin**      | A non-launchable package contributing services, tools, events or policy                                   |
-| **App**         | A launchable package contributing application commands, instances and UI                                  |
-| **Realm**       | The owner of one Lua state, its module cache, scheduler, continuations and budgets                        |
-| **AppInstance** | One running instance of an app; it may contain conversations, workflows or other state                    |
-| **Run**         | One cancellable execution with an ID, deadline and ordered events                                         |
-| **CallContext** | Caller identity (app, plugin, instance, run) and cancellation attached by Rust; grants stay runtime-owned |
-| **EffectGroup** | Every registration and background resource owned by one loaded package                                    |
-| **Generation**  | One incarnation of a service or plugin, retained while old runs drain                                     |
+| Object          | Meaning                                                                                                                                                             |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Package**     | An installable distribution containing Lua, semantic UI views, skills and metadata                                                                                  |
+| **Plugin**      | A non-launchable package contributing services, tools, events or policy                                                                                             |
+| **App**         | A launchable package contributing application commands, instances and UI                                                                                            |
+| **Realm**       | The owner of one Lua state, its module cache, scheduler, continuations and budgets                                                                                  |
+| **AppInstance** | One running instance of an app; it may contain conversations, workflows or other state                                                                              |
+| **Run**         | One cancellable execution with an ID, deadline and ordered events                                                                                                   |
+| **CallContext** | Executing activation identity, opaque activation generation token, optional delegated caller principal and cancellation attached by Rust; grants stay runtime-owned |
+| **EffectGroup** | Every registration and background resource owned by one loaded package                                                                                              |
+| **Generation**  | One incarnation of a service or plugin, retained while old runs drain                                                                                               |
 
 Conceptual ownership:
 
@@ -327,7 +327,9 @@ The package manifest format is the closed `manifest/v1` `app.toml` subset define
 `freya-runtime::manifest`. `PackageManifest::parse_str` and `PackageManifest::parse_file` implement
 strict parsing and validation, and `PackageManifest::validate` rechecks manifests built through the
 Rust builders. Manifest files are capped at `PackageManifest::MAX_MANIFEST_BYTES` (64 KiB) and must
-be valid UTF-8. The parser is self-contained and adds no serialization or TOML dependency.
+be valid UTF-8. Array and inline-table value nesting is bounded to 16 levels; deeper input fails
+with `MANIFEST_INVALID` and a line/column diagnostic instead of recursing without bound. The parser
+is self-contained and adds no serialization or TOML dependency.
 
 ```toml
 schema = "manifest/v1"
@@ -409,11 +411,12 @@ The accepted text format is a closed `app.toml` subset, not general TOML: `#` co
 allow a trailing comma) and single-line inline tables. Literal or multiline strings, floats, dates,
 hex values, dotted or quoted keys, nested tables, array-of-tables headers, trailing commas in inline
 tables, duplicate keys, table headers and inline keys, unknown fields and tables and wrong value
-types fail closed with `MANIFEST_INVALID`. Unsupported schema, host API, engine or UI protocol
-versions fail with `MANIFEST_UNSUPPORTED`; path escapes use `MANIFEST_PATH_ESCAPE`. Diagnostics
-carry the manifest field, one-based line and column where a source position exists, and the file
-path for `parse_file`. The schema DTOs are plain owned Rust data with no serialization dependency,
-Lua state or presentation type.
+types fail closed with `MANIFEST_INVALID`. Array and inline-table value nesting deeper than 16
+levels also fails with `MANIFEST_INVALID` at the over-deep value's position. Unsupported schema,
+host API, engine or UI protocol versions fail with `MANIFEST_UNSUPPORTED`; path escapes use
+`MANIFEST_PATH_ESCAPE`. Diagnostics carry the manifest field, one-based line and column where a
+source position exists, and the file path for `parse_file`. The schema DTOs are plain owned Rust
+data with no serialization dependency, Lua state or presentation type.
 
 Entry path confinement is split between shape and resolution. `EntryPath::validate_relative` rejects
 absolute paths, Windows drive prefixes, `..` traversal and empty, `.`, backslash, colon or
@@ -437,22 +440,25 @@ compiles text-only Lua 5.4 in a fresh state without executing it.
 
 Runtime package discovery lives in `freya-runtime::package` and mirrors the same layout rules
 fail-closed. `discover_packages` scans configured package root directories deterministically,
-rejects missing, non-directory or symlinked roots, stray root files and symlinks, layout violations,
-duplicate package ids across roots and malformed or unreadable manifests and Lua sources with the
-stable `PACKAGE_ROOT_INVALID`, `PACKAGE_LAYOUT_INVALID`, `PACKAGE_DUPLICATE` codes plus the manifest
-`MANIFEST_*` codes, and executes no package code. Each discovered descriptor owns the validated
-`PackageManifest`, canonical package root, confined `ResolvedEntryPath` and a manifest-bound
-`LuaPackage`: identity, version, provided/required/optional service names, metadata, UI declaration
-and config schema are bound, the entry becomes a `PackageSource::File` whose package-local `require`
-module root is the canonical package root, and the trust mode stays `RealmTrustMode::AppManaged`.
-Manifest capability declarations remain requests and grant nothing.
-`DiscoveredPackages::assemble_bundle` and `app_bundles` build launchable bundles containing exactly
-one `app` package plus its transitive private `plugin` packages in deterministic
-provider-before-dependent order; optional requirements never pull packages, missing or ambiguous
-providers, app-to-app dependencies, skill providers and dependency cycles fail closed with
-`PACKAGE_BUNDLE_INVALID` or `PACKAGE_NOT_LAUNCHABLE`, and skill packages stay discoverable metadata
-only until a package skill runtime exists. Host-owned installation lives in the same module:
-`PackageStore` validates bounded local package directories without executing package code
+ignores hidden entries at a package root, and rejects missing, non-directory or symlinked roots,
+stray root files and symlinks, layout violations, hidden entries inside a package tree, duplicate
+package ids across roots, malformed or unreadable manifests and Lua sources, and package trees
+beyond the shared `PackageInstallLimits` bounds (256 files, 64 directories, 1 MiB per file, 4 MiB
+total, 16 nested directories and 512-byte relative paths) with the stable `PACKAGE_ROOT_INVALID`,
+`PACKAGE_LAYOUT_INVALID`, `PACKAGE_DUPLICATE` codes plus the manifest `MANIFEST_*` codes, and
+executes no package code. Each discovered descriptor owns the validated `PackageManifest`, canonical
+package root, confined `ResolvedEntryPath` and a manifest-bound `LuaPackage`: identity, version,
+provided/required/optional service names, metadata, UI declaration and config schema are bound, the
+entry becomes a `PackageSource::File` whose package-local `require` module root is the canonical
+package root, and the trust mode stays `RealmTrustMode::AppManaged`. Manifest capability
+declarations remain requests and grant nothing. `DiscoveredPackages::assemble_bundle` and
+`app_bundles` build launchable bundles containing exactly one `app` package plus its transitive
+private `plugin` packages in deterministic provider-before-dependent order; optional requirements
+never pull packages, missing or ambiguous providers, app-to-app dependencies, skill providers and
+dependency cycles fail closed with `PACKAGE_BUNDLE_INVALID` or `PACKAGE_NOT_LAUNCHABLE`, and skill
+packages stay discoverable metadata only until a package skill runtime exists. Host-owned
+installation lives in the same module: `PackageStore` validates local package directories with the
+same bounded tree walker and hidden-entry policy as discovery without executing package code
 (`app.toml`, a confined `.lua` entry and `.lua` sources only; no symlinks, hidden entries, path
 escapes, native modules, bytecode or rockspecs; `PackageInstallLimits` bounds files, directories,
 bytes, paths and depth), stages them in a hidden directory inside the canonical package root,
@@ -590,14 +596,17 @@ contribution exists.
 For the implemented slice, `RealmHandle::load` evaluates the entry and returns raw
 `LuaRegistrations`; `freya.ui.view` and `freya.ui.action` append staged view and action descriptors
 with realm-local callback ids to that batch, and `freya.ui.invalidate` calls the injected host
-capability seam. The runtime stages a package's tool registrations in its `LuaToolSource` and its
-view and action registrations in `LuaPackageRuntime`; both become usable only after the kernel
-commits that activation. `LuaPackageRuntime` exposes the staged view metadata and invokes view and
-action callbacks on the realm owner thread with typed `UI_VIEW_*` and `UI_ACTION_*` codes; the
-runtime claims view contributions under its slot and duplicate policy, renders committed views into
-the instance's single snapshot store, validates returned trees, binds opaque action tokens and
-dispatches authorized actions to the owning package. The Rune desktop adapter consumes these owned
-snapshots in its trusted shell and dispatches bounded action requests through
+capability seam. Staged registration is bounded per load: `MAX_REGISTRATIONS_PER_LOAD` (256) caps
+all service, command, tool, view, action, event, prompt and hook registrations in one load and fails
+with `REGISTRATION_INVALID` beyond the bound, rolling the load back cleanly. The runtime stages a
+package's tool registrations in its `LuaToolSource` and its view and action registrations in
+`LuaPackageRuntime`; both become usable only after the kernel commits that activation.
+`LuaPackageRuntime` exposes the staged view metadata and invokes view and action callbacks on the
+realm owner thread with typed `UI_VIEW_*` and `UI_ACTION_*` codes; the runtime claims view
+contributions under its slot and duplicate policy, renders committed views into the instance's
+single snapshot store, validates returned trees, binds opaque action tokens and dispatches
+authorized actions to the owning package. The Rune desktop adapter consumes these owned snapshots in
+its trusted shell and dispatches bounded action requests through
 `RuntimeHandle::dispatch_ui_action`. A failed or rolled-back activation therefore never replaces the
 definition of the generation it tried to replace. One source lists at most one definition per tool
 name; while an older generation drains, the newest committed generation answers. The purr-kit
@@ -694,12 +703,15 @@ closed when it cannot enforce one.
   its own timer or future and settles the continuation exactly once with
   `HostContinuation::complete`, `fail` or `cancel`. Settlement is idempotent: only the first call
   wins and every later call returns `false`. A settlement from another thread publishes one wake
-  event and enqueues at most one bounded wake command on the realm queue; a settlement on the realm
-  owner thread records the wake event for the owner loop. A host whose timer can be aborted can
-  observe `HostContinuation::is_settled()` to notice cancellation by the task or realm close. The
-  owner resumes exactly the task wait matching `(task_id, wait_id)` and ignores stale, cancelled or
-  post-close events. Pending continuations settle with `REALM_CLOSED` when the realm closes or
-  terminates, so a late host completion never touches disposed Lua state.
+  event and enqueues at most one bounded wake command on the realm queue; if that queue is full, an
+  atomic wake-pending flag is recorded and the owner loop delivers `AsyncWake` as soon as it drains
+  a slot, and a `ReleaseCallback` backlog also drains pending task wakes, so a completion never
+  stalls behind a full bounded queue. A settlement on the realm owner thread records the wake event
+  for the owner loop. A host whose timer can be aborted can observe `HostContinuation::is_settled()`
+  to notice cancellation by the task or realm close. The owner resumes exactly the task wait
+  matching `(task_id, wait_id)` and ignores stale, cancelled or post-close events. Pending
+  continuations settle with `REALM_CLOSED` when the realm closes or terminates, so a late host
+  completion never touches disposed Lua state.
 - Task cancellation (`task:cancel` / `freya.async.cancel`) is idempotent and returns `true` only for
   the first live request. A pending task is finished as `cancelled` without ever running; a waiting
   task has its host continuation settled as cancelled, its stream waiter removed and its join
@@ -707,6 +719,9 @@ closed when it cannot enforce one.
   can unwind. Joiners observe the target's `CANCELLED` error. Each task captures the caller's
   `CallContext` identity fields (app, instance, run, plugin) with a fresh cancellation token; it is
   cancelled by `task:cancel` or realm termination, not by the spawning invocation's token.
+  Cancellation also cancels that task context's token, so an in-flight host approval, job wait or
+  event emission observes it, revokes pending host resources such as the pending interaction, and
+  settles the waiting continuation with `CANCELLED`.
 - Streams are realm-owned bounded FIFOs of bounded `HostValue` data. `push` suspends a task while
   the buffer is full and `next` suspends while it is empty, so both directions apply backpressure;
   FIFO order is preserved when a waiting consumer receives an item. Closing wakes waiting consumers
@@ -751,6 +766,8 @@ CallContext
   caller_plugin_id?
   instance_id?
   run_id?
+  activation_generation?
+  delegated_principal?
   tool_call_id?
   effective_capabilities
   cancellation
@@ -759,14 +776,24 @@ CallContext
 
 This context is attached by Rust and cannot be minted or rewritten by Lua.
 
-In the implemented slice `CallContext` carries the app, instance, run and plugin identities and
-cancellation; `effective_capabilities`, `tool_call_id` and `deadline` are target propagation points
-and are not fields of `freya-lua-host`'s `CallContext`. Effective grants live only in runtime-owned
-Host Capability Broker state, keyed by a `CapabilitySubject` that the runtime resolves from the
-context identity plus the live activation's generation and kernel scope. The Lua host never sees
-`CapabilityRequest`, `CapabilityGrant`, `EffectiveGrants`, `CapabilitySubject` or the broker, and a
-`CallContext` never carries a grant set or a privileged capability object. Missing caller identity
-fails closed with `CAPABILITY_DENIED`.
+In the implemented slice `CallContext` carries the app, instance, run and plugin identities of the
+executing activation, the opaque `activation_generation` token, the cancellation token and, for a
+delegated service callback, the Rust-owned `delegated_principal` (`CallPrincipal`: app, instance,
+plugin, activation generation and kernel scope of the original caller); `effective_capabilities`,
+`tool_call_id` and `deadline` are target propagation points and are not fields of `freya-lua-host`'s
+`CallContext`. Effective grants live only in runtime-owned Host Capability Broker state, keyed by a
+`CapabilitySubject` that the runtime resolves from the context identity, the original caller
+principal when present, and the live activation's generation and kernel scope. The Lua host never
+sees `CapabilityRequest`, `CapabilityGrant`, `EffectiveGrants`, `CapabilitySubject` or the broker,
+and a `CallContext` never carries a grant set or a privileged capability object.
+
+Runtime resolution validates that the activation generation token matches the live published kernel
+generation and that the exact package runtime generation is active. A staged reload entry load
+carries the new generation token while the serving published generation is still old, and an
+in-flight old-generation callback keeps its old token after publication; both fail closed with
+`CAPABILITY_DENIED` before any broker check or host operation, and interaction/job resolution
+rejects them with their structured rejection codes. Missing caller identity or a generation token
+mismatch fails closed with `CAPABILITY_DENIED`.
 
 Consider a low-privilege app calling a high-privilege host plugin:
 
@@ -785,6 +812,23 @@ The callee's broader grants are not implicitly added to the call. A service that
 provides elevated authority must expose a separately declared, auditable privileged operation; an
 operation performed on behalf of a caller checks the original caller's runtime-resolved subject, not
 the callee's own grants. A normal Lua method must not become an implicit privilege-escalation path.
+
+The implemented dispatch enforces that rule: `RuntimeDispatcher::call_service` resolves the calling
+activation and its capability subject (or an already delegated original caller principal), requires
+the executing package to declare the service dependency, resolves the provider activation and its
+generation, and builds the callee `CallContext` with the provider plugin identity and provider
+activation generation token for lifecycle, UI ownership, interaction and job binding, plus the
+caller run identity, cancellation token and the original caller's `CallPrincipal` as the delegated
+principal. Nested service calls propagate that same original principal. A job submitted inside a
+delegated callback binds to the executing activation for lifecycle and cancellation while its
+one-shot work callback carries the delegating principal, so a job that calls another service still
+evaluates capability checks against the original caller. Every capability check and recheck
+revalidates the delegated principal against live state (including generation liveness) and requires
+the caller's own approved grants; a revoked, unloaded or reloaded caller is denied even when the
+provider still holds broader grants. The host-only `RuntimeHandle::call_service` entry point acts as
+the app package activation and passes that app activation's subject as the delegated principal.
+Provider unload or reload still revokes service leases and executing-activation callbacks through
+the kernel scope and activation generation fence.
 
 Manifest requests are not grants. Effective authority comes from host policy, profile or app
 configuration and user approval where required. The Host Capability Broker records declarations with
@@ -813,8 +857,10 @@ operations without exposing capability objects to Lua. It defines:
   widens across capability families, scopes or hosts.
 - `CapabilitySubject`, the runtime-resolved identity (app package, app instance, plugin, activation
   generation and kernel scope) that grants are bound to, and `CapabilitySubject::from_call_context`
-  to resolve it from Rust-attached identity plus the live activation. Grants live in runtime-owned
-  state; `CallContext` identifies the caller only.
+  to resolve it from Rust-attached identity plus the live activation. The runtime additionally
+  requires the context activation generation token to match the live published generation and
+  resolves a delegated `CallPrincipal` to the original caller's live subject. Grants live in
+  runtime-owned state; `CallContext` identifies the caller only.
 - `HostCapabilityBroker`, the in-memory broker contract with `declare`, host `approve`,
   `effective_grants`, `check`, `revoke_subject`, `revoke_plugin`, `revoke_instance` and
   `revoke_scope`. Declarations never grant; approval accepts only declared requests atomically;
@@ -1059,6 +1105,16 @@ and maps. The implementation must define:
 - Map key restrictions and duplicate detection.
 - Depth, size and collection limits.
 - Structured error values and diagnostic traceback separation.
+
+`ValueLimits` bounds one `HostValue` conversion or validation pass: `max_depth`, `max_items` per
+container and `max_string_bytes` per string or key, plus whole-value `max_total_values` (every
+visited value and map key, default 65,536) and `max_total_string_bytes` (all copied strings and
+keys, default 4 MiB). Shared acyclic Lua tables, strings and keys are allowed and become independent
+owned copies, but every repeated occurrence counts against the whole-value budgets, so a small
+shared DAG or repeated large shared strings fail with `VALUE_LIMIT_EXCEEDED` before exponential
+expansion or unbounded copying; table cycles are still rejected as `VALUE_INVALID`.
+`HostValue::validate` checks the same bounds iteratively, and a Lua allocation failure reported by
+mlua while converting a value maps to `MEMORY_LIMIT`.
 
 Large binary objects and high-volume streams use scoped handles rather than repeated Lua table
 copies. Handles are owned, revocable and bounded; they are not raw pointers.
@@ -1370,8 +1426,8 @@ and why to request an approval and interprets the returned decision.
 it outside a task fails with `ASYNC_STATE` and leaves no pending request. `request` must be a table
 whose only accepted fields are:
 
-- `title`: required UTF-8 string of 1 to 256 bytes. A missing, non-string or empty title fails with
-  `VALUE_INVALID`, and an oversized title fails with `INTERACTION_REJECTED` (matching the
+- `title`: required UTF-8 string of 1 to 256 bytes. A missing or non-string title fails with
+  `VALUE_INVALID`; an empty or oversized title fails with `INTERACTION_REJECTED` (matching the
   `interaction/v1` prompt bound).
 - `body`: optional UTF-8 string of at most 4096 bytes; a non-string fails with `VALUE_INVALID` and
   an oversized body fails with `INTERACTION_REJECTED`.
@@ -1676,15 +1732,19 @@ implementations report `HOST_UNAVAILABLE`.
   `CANCELLED` or `REALM_CLOSED`.
 - `freya.services.call(name, arguments?)` calls `HostDispatcher::call_service` with a bounded
   service name (1 to 128 bytes) and bounded argument value (at most 64 KiB serialized). The runtime
-  resolves the live caller activation, requires the caller package manifest to declare a dependency
-  on the service (`inject` or `optional_inject`), resolves a live leased provider activation in the
-  same app instance scope, rejects a call into the caller's own realm, derives the callee
-  `CallContext` with the provider plugin identity plus the caller run identity and cancellation
-  token, and returns the bounded service result. Dependency, identity or provider failures fail
-  before the provider callback runs with `SERVICE_REJECTED`; callback failures preserve the original
-  code in the message with `SERVICE_FAILED`; cancellation keeps `CANCELLED`. Provider unload,
-  reload, instance stop and generation change revoke service resolution through the kernel scope and
-  activation lease.
+  resolves the live executing activation (including its matching activation generation token), the
+  original capability principal and the caller package dependency declaration (`inject` or
+  `optional_inject`), resolves a live leased provider activation in the same app instance scope,
+  rejects a call into the caller's own realm or a blocked realm, and derives the callee
+  `CallContext` with the provider plugin identity and provider activation generation token, the
+  caller run identity, the caller cancellation token and the original caller's `CallPrincipal` as
+  the delegated principal; it returns the bounded service result. Nested service calls preserve the
+  original delegated principal. Dependency, identity, generation or provider failures fail before
+  the provider callback runs with `SERVICE_REJECTED`; callback failures preserve the original code
+  in the message with `SERVICE_FAILED`; cancellation keeps `CANCELLED`. Provider unload, reload,
+  instance stop and generation change revoke service resolution through the kernel scope and
+  activation lease; caller generation change or revocation also rejects delegated capability checks
+  against the original caller subject.
 
 Because these calls are synchronous on the realm owner thread, `RuntimeDispatcher` records the
 calling plugin realm as blocked while a cross-realm service call waits; a prompt collection or hook
@@ -1774,13 +1834,24 @@ A loop result is a bounded table
 `LOOP_HOOK_FAILED`, `LOOP_HOOK_INVALID`, `LOOP_APPROVAL_FAILED` or `LOOP_MESSAGE_INVALID`.
 `messages` contains bounded `user`, `assistant` (with bounded tool-call summaries) and `tool` (JSON
 result payload) records; all messages and bytes are capped by the request policy. The loop does not
-emit scoped loop events in this slice; its service operations and results are the contract. Later
-milestones still include a Lua start-run API, the Lua model streaming SDK, tool streaming
-integration, a generic guarded tool approval policy outside this explicit loop input, durable loop
-projections plus Chat transcript and Automation history projections, and a remote package registry
-and network fetch driver with package store signing/verification. The built-in `bundles/chat`
-reference app consumes this service as documented below; the non-chat `bundles/automation` app uses
-the generic job/UI primitives documented below instead.
+emit scoped loop events in this slice; its service operations and results are the contract.
+
+All host operations the loop performs run with the default-loop activation as the executing
+activation, while host capability checks evaluate the original caller principal that invoked
+`freya.default_loop`. The provider's own grants never widen that caller. A package calling the loop
+service must declare and be approved for the host capabilities its loop work uses: guarded tool
+calls performed by `freya.tools.invoke` require a host-approved `CapabilityRequest::ToolCall` grant
+on the calling activation (for example the Chat app activation, not the `freya.default-loop`
+provider). Prompt collection, hook invocation, approval requests, steer input and model generation
+preserve the caller/run identity through the same delegated context. The built-in `bundles/chat`
+manifest declares `model = true` and `tool_call = true` as capability requests, and the host
+approves matching grants for the Chat activation. Later milestones still include a Lua start-run
+API, the Lua model streaming SDK, tool streaming integration, a generic guarded tool approval policy
+outside this explicit loop input, durable loop projections plus Chat transcript and Automation
+history projections, and a remote package registry and network fetch driver with package store
+signing/verification. The built-in `bundles/chat` reference app consumes this service as documented
+below; the non-chat `bundles/automation` app uses the generic job/UI primitives documented below
+instead.
 
 ### Built-in subagent orchestration plugin package
 
@@ -1851,12 +1922,16 @@ structured callback markers `[SUBAGENT_LOOP_FAILED]`, `[SUBAGENT_LOOP_REJECTED]`
 `[SUBAGENT_CANCELLED]`, `[SUBAGENT_EXECUTION_FAILED]` or `[SUBAGENT_INVALID_RESULT]`, which the
 generic job primitive records as a bounded `CALLBACK_FAILED` job failure; a failed job never
 disturbs other subagents or continues to report a result. Tool calls run through the default loop's
-guarded `freya.tools.invoke` under the `freya.default-loop` plugin activation, so the host must
-grant `CapabilityRequest::ToolCall` to `freya.default-loop` as documented above; ungranted or
-failing tool calls stay model-facing and isolated to the model transcript. Job capacity, concurrency
-limits and terminal retention are the generic `job/v1` bounds (`JOB_FULL`, `JOB_REJECTED`,
-`HOST_UNAVAILABLE`, ... preserve their structured host codes), and every job automatically records
-ordered `workflow_transition` facts on its durable `job:<n>` event stream.
+guarded `freya.tools.invoke` with the requesting caller principal propagated through the subagent
+service call and the generic job work context: the executing activation is the default-loop
+provider, but capability checks evaluate the original caller's subject, so the host must grant
+`CapabilityRequest::ToolCall` to the caller activation that invoked `freya.subagent` (for example
+the app package), not to `freya.default-loop`; ungranted or failing tool calls stay model-facing and
+isolated to the model transcript. A grant held only by the default-loop or subagent provider never
+widens that caller. Job capacity, concurrency limits and terminal retention are the generic `job/v1`
+bounds (`JOB_FULL`, `JOB_REJECTED`, `HOST_UNAVAILABLE`, ... preserve their structured host codes),
+and every job automatically records ordered `workflow_transition` facts on its durable `job:<n>`
+event stream.
 
 The plugin keeps its tracked records only in memory per plugin activation. Status, result, list and
 cancel reconcile from authoritative `freya.jobs.status` records, so a cancelled or late job never
@@ -1883,10 +1958,13 @@ The repository ships `bundles/chat/` as package `freya.chat` (`kind = "app"`, ve
 `host/init.lua`, package-local modules `host/lib/chat.lua` and `host/lib/transcript.lua`, metadata
 title `Freya Chat`). Its closed manifest declares `ui = "ui/v1"`, `ui_slots = ["main"]`,
 `inject = ["freya.default_loop"]`, `instances = "single"`, `background = false`, declarations for
-commands `chat`, `clear` and `history`, and a `model = true` capability request only (a request
-never grants authority). Bundle assembly resolves the `freya.default_loop` provider and mounts the
-built-in `bundles/default-loop` plugin as the app's private plugin. Chat contains app data and
-policy only: the runtime and the default loop hold no chat or persona semantics.
+commands `chat`, `clear` and `history`, and `model = true` plus `tool_call = true` capability
+requests (requests never grant authority). Bundle assembly resolves the `freya.default_loop`
+provider and mounts the built-in `bundles/default-loop` plugin as the app's private plugin. Chat
+contains app data and policy only: the runtime and the default loop hold no chat or persona
+semantics. For guarded tool calls the host approves `CapabilityGrant::ToolCall` for the Chat app
+activation, because the delegated service context evaluates the original Chat caller subject rather
+than the default-loop provider's grants.
 
 The app registers one `ui/v1` view, `chat.main` in the `main` slot titled `Chat`. The bounded view
 contains a labeled `scroll` transcript (`Conversation transcript`) holding one labeled `panel` and
@@ -2055,8 +2133,8 @@ field exists.
   `VALUE_LIMIT_EXCEEDED`.
 - `fields` may be omitted or nil (an empty map) or a Lua table that converts to a `HostValue::Map`
   with string keys. Sequential arrays, mixed or sparse tables, cycles, functions, userdata, threads,
-  non-finite numbers and values exceeding the realm's depth, item or string limits fail with
-  `VALUE_INVALID` or `VALUE_LIMIT_EXCEEDED` before any host call runs.
+  non-finite numbers and values exceeding the realm's depth, item, string or whole-value total
+  limits fail with `VALUE_INVALID` or `VALUE_LIMIT_EXCEEDED` before any host call runs.
 - On success the SDK calls `HostDispatcher::log(&HostLogRecord, &CallContext)` and returns nil. The
   record carries the closed level, the bounded message and the field map. The context is the
   Rust-owned active invocation context (app, instance, run and plugin identities); Lua supplies only
@@ -2136,10 +2214,10 @@ serializes it with `serde_json`:
   sequential tables (`1..n`) as JSON arrays and string-keyed tables as JSON objects. Object keys are
   emitted in deterministic sorted `BTreeMap`/UTF-8 order.
 - Functions, userdata, threads, cyclic tables, mixed or sparse tables, non-finite numbers (`NaN`,
-  `±infinity`), invalid UTF-8 strings and values exceeding `ValueLimits` depth, item or string
-  limits fail with `VALUE_INVALID` or `VALUE_LIMIT_EXCEEDED`. An empty Lua table follows the
-  `HostValue` rule and encodes as `{}` because Lua does not distinguish an empty array from an empty
-  object.
+  `±infinity`), invalid UTF-8 strings and values exceeding `ValueLimits` depth, item, string or
+  whole-value total limits fail with `VALUE_INVALID` or `VALUE_LIMIT_EXCEEDED`. An empty Lua table
+  follows the `HostValue` rule and encodes as `{}` because Lua does not distinguish an empty array
+  from an empty object.
 - The serialized JSON text is a Lua string; JSON syntax and escaping can make it longer than its
   source strings. `ValueLimits::max_string_bytes` bounds each source string and key, the realm
   memory limit bounds the Lua string, and returning the encoded string across the Rust boundary
@@ -2158,9 +2236,10 @@ exactly one strict JSON value, returning the bounded `HostValue` installed in Lu
   escapes, lone surrogates, leading zeros, unescaped control characters, `NaN`/`Infinity` tokens and
   duplicate object keys (including keys that decode to the same text, such as `"a"` and `"\u0061"`)
   fail with `VALUE_INVALID`.
-- `ValueLimits::max_depth`, `max_items` and `max_string_bytes` apply to decoded containers and
-  strings/keys; exceeding them fails with `VALUE_LIMIT_EXCEEDED`. The decoder is iterative, so deep
-  input fails by the depth limit without exhausting the Rust stack.
+- `ValueLimits::max_depth`, `max_items`, `max_string_bytes`, `max_total_values` and
+  `max_total_string_bytes` apply to decoded containers and strings/keys; exceeding them fails with
+  `VALUE_LIMIT_EXCEEDED`. The decoder is iterative, so deep input fails by the depth limit without
+  exhausting the Rust stack.
 - `options` is closed in v1: it must be omitted, nil or an empty table. Any option key fails with
   `VALUE_INVALID` as an unknown option.
 - JSON `null` has no distinct Lua representation: `HostValue::to_lua` installs it as `nil`, so a
@@ -2208,8 +2287,11 @@ marks the view dirty and wakes an asynchronous coalescing render task without bl
 owner thread; an unknown view or a view owned by another plugin fails with a structured
 `UI_VIEW_NOT_FOUND` error. A failed render keeps the last committed tree, records its diagnostic and
 does not advance the snapshot revision. Revoked, unloaded, stopped and stale-revision tokens are
-rejected before Lua runs. The Rune desktop adapter delivers these snapshots to its trusted shell and
-maps them to Rune elements.
+rejected before Lua runs. When a reload releases the superseded activation generation, the UI
+coordinator commits the staged target and revokes that generation's action bindings directly from
+the runtime binding table immediately, so old-generation tokens are rejected before the replacement
+render publishes. The Rune desktop adapter delivers these snapshots to its trusted shell and maps
+them to Rune elements.
 
 Local UI images are host-resolved data, never Lua-supplied paths, URLs or raw bytes. A host
 registers bounded pre-decoded RGBA8 pixels for one live app instance, kernel scope, plugin and
@@ -2230,7 +2312,12 @@ capability rejections fail with `UI_ASSET_REJECTED` (`CAPABILITY_UNDECLARED`, `C
 pixels, paths, URLs or runtime handles; only the resolved opaque handle string. Host asset
 registrations and issued handles are revoked when the owning plugin activation unloads, reloads, or
 when the instance stops or is aborted, when the host unregisters the asset and when host capability
-revocation revokes the plugin.
+revocation revokes the plugin. Registration is atomic with activation lifecycle validation: the
+coordinator holds its asset lifecycle lock while it revalidates that the exact plugin activation
+generation is still live and then inserts the asset, so a concurrent reload, unload, stop or
+capability revocation either rejects the registration without inserting or waits and revokes the
+inserted generation asset, never leaving a stale unrevocable entry or leaking the per-instance live
+capacity.
 
 The target `freya.ui` SDK is:
 
@@ -2255,24 +2342,42 @@ diagnostics without affecting other realms.
 
 The `ui/v1` node schema is closed: layout nodes (`column`, `row`, `panel`, `scroll`, `spacer`,
 `divider`), content (`text`, `image`), and interactive nodes (`button`, `text_input`, `select`,
-`checkbox`) with semantic style tokens, stable keys, accessibility labels and named actions. The
-additive local `image` extension is accepted under `ui/v1` without changing existing node, manifest
-or snapshot contracts: it requires `key` and an opaque `asset` handle string and accepts optional
-`label` and the closed style token `fit` (`fit`, `fill`, `stretch`). Unknown node types, fields,
-style keys, duplicate keys and undeclared actions are rejected fail-closed. Nodes carry no HTML,
-CSS, URLs, file paths, scripts, raw pixel bytes or host objects. Validation resolves the image
-`asset` handle through the runtime asset store and accepts only a handle issued to the rendering
-package's exact live instance, scope, plugin and activation generation; URLs, paths, base64 or
-data-URI strings, raw bytes, unissued, forged, foreign, stale and revoked handles fail closed and
-keep the last valid snapshot. Limits cover depth, node count, children, strings, options, actions
-and distinct resolved assets per tree; v1 has no remote assets and no arbitrary canvas. The owned
+`checkbox`) with semantic style tokens, stable keys, accessibility labels and named actions. A
+`button` may declare optional `draft_input` naming a `text_input` node in the same tree; the Rune
+adapter submits that input's current local draft as the button action payload (`{"value": ...}`)
+while the runtime validates the reference. The additive local `image` extension is accepted under
+`ui/v1` without changing existing node, manifest or snapshot contracts: it requires `key` and an
+opaque `asset` handle string and accepts optional `label` and the closed style token `fit` (`fit`,
+`fill`, `stretch`). Unknown node types, fields, style keys, duplicate keys and undeclared actions
+are rejected fail-closed. Nodes carry no HTML, CSS, URLs, file paths, scripts, raw pixel bytes or
+host objects. Validation resolves the image `asset` handle through the runtime asset store and
+accepts only a handle issued to the rendering package's exact live instance, scope, plugin and
+activation generation; URLs, paths, base64 or data-URI strings, raw bytes, unissued, forged,
+foreign, stale and revoked handles fail closed and keep the last valid snapshot. Limits cover depth,
+node count, children, single-string and whole-tree text bytes (`max_text_bytes` 64 KiB per string
+and `max_total_text_bytes` 4 MiB summed over every retained key, label, text, value, placeholder,
+action name, option and asset handle), options, actions and distinct resolved assets per tree; v1
+has no remote assets and no arbitrary canvas. A tree exceeding `max_total_text_bytes` is rejected as
+`UI_TREE_INVALID` before cloning further strings into the owned tree.
+`RuntimeHandle::dispatch_ui_action` validates the action payload iteratively against the runtime
+`ValueLimits` depth, item, string, whole-value and finiteness bounds before touching the realm and
+rejects an invalid payload with `UI_ACTION_REJECTED` without running the Lua callback; direct
+`LuaPackageRuntime::invoke_ui_action` and `RealmHandle::invoke_ui_action` calls reject an invalid
+argument payload with `VALUE_LIMIT_EXCEEDED` or `VALUE_INVALID` before Lua runs as well. The owned
 bounded `UiAsset` pixel data travels in the committed snapshot tree keyed by opaque `UiAssetId`, so
 frontends render it without calling the runtime or Lua and a later removal or invalid render cannot
 alter an already delivered snapshot.
 
 The trusted Rune shell owns windows, menus, dialogs and global chrome. The Rune desktop adapter maps
 validated `UiNode` trees to Rune elements inside host-owned slots without executing Lua. Scroll
-offset, focus, selection, IME composition and transient input text remain presentation state.
+offset, focus, selection, IME composition, select popup open/highlight and transient input text
+remain presentation state; controlled selects expose a local accessible listbox/option popup with
+pointer and keyboard selection and submit the chosen option's value, and approval dialogs are modal
+Rune focus traps with background inertness and duplicate-resolution guards. A controlled Rune
+`text_input` submission rejects a draft longer than `MAX_CONTROLLED_TEXT_INPUT_BYTES` (65,536 UTF-8
+bytes, matching the default `UiLimits::max_text_bytes`) locally without claiming the action token,
+calling the sink or touching the runtime or Lua; the draft stays in the local editor so it can be
+shortened and resubmitted.
 
 Generic platform operations are app-independent and exposed by the runtime contract:
 
@@ -2313,28 +2418,36 @@ the runtime never interprets them. Token deltas, output chunks, tool progress an
 and bounded payloads fail-closed, assigns per-stream sequences and global event identities
 atomically, enforces per-stream, per-instance and total quotas with `EVENT_LOG_FULL`, serves bounded
 cursor reads and stream metadata over a replaceable `EventLogStore` and recovers validated state on
-reopen. `EventLogJsonCodec` is the closed single-line JSON record codec; `MemoryEventLogStore` is
-volatile and `FileEventLogStore` persists one append-only `<root>/eventlog.v1.jsonl` file with
-synced appends and fail-closed recovery that rejects corrupt or torn records, unsupported versions,
-transient kinds and sequence or identity gaps without truncating stored facts. The runtime owns one
-service; `RuntimeHandle::append_event` checks the live app instance and `read_events`,
-`latest_event_sequence`, `event_stream_metadata` and `list_event_streams` expose bounded reads and
-metadata that remain available after instance stop or runtime recreation over the same durable
-store. `projection/v1` defines the projection cursor and checkpoint, owned snapshot and revision,
-ordered live delta envelope referencing its source event, and the `since_sequence`/revision
-reconnect handshake. The generic `ProjectionEngine` is implemented in the same module: it binds a
-caller-supplied `ProjectionSpec` and deterministic `ProjectionReducer` to one app instance event
-stream, rebuilds owned snapshots from bounded durable read pages in ascending sequence order,
-applies ordered live deltas with duplicate/stale suppression and durable-source verification,
-rejects gaps with `PROJECTION_REQUIRES_REBUILD`, restores retained checkpoints by replaying later
-entries, and answers reconnect with bounded retained deltas on `resume` or a fresh
-`rebuild_from_log` snapshot. The durable log is authoritative and projections rebuild from it on
-gaps, reconnect mismatch or restart; the engine never mutates or rewrites the event log. Runtime
-persistence hooks record accepted steer inputs, run status transitions and guarded tool call/result
-facts; app-specific projection implementations and live update transport/Rune reconnect UI are later
-milestones; projection state schemas and reducers (for example the Chat transcript projection)
-belong to Lua apps and plugins. No Lua event log or projection API is implemented yet; app-private
-persistent storage is available through `freya.storage`.
+reopen. Default `EventLogLimits` allow 4,096 entries per stream, 65,536 streams per instance, 256
+entries per bounded read and 65,536 stored entries. The per-instance stream quota is aligned with
+the stored-entry quota so long-lived instances, which own one `run:<run_id>` stream per run and one
+`job:<n>` stream per job, do not exhaust the default quota after a few hundred lifecycle tasks;
+hosts configure tighter bounds with `EventLogLimits` and
+`EventLogService::in_memory_with_limits`/`open_file`. `EventLogJsonCodec` is the closed single-line
+JSON record codec; its duplicate-key scanner bounds JSON container nesting consistently with the
+codec `ValueLimits::max_depth` (capped at `serde_json`'s recursion limit), so an over-deep record
+within the 4 MiB line bound is rejected with `EVENT_LOG_INVALID` before the scanner or parser can
+exhaust the Rust stack. `MemoryEventLogStore` is volatile and `FileEventLogStore` persists one
+append-only `<root>/eventlog.v1.jsonl` file with synced appends and fail-closed recovery that
+rejects corrupt or torn records, unsupported versions, transient kinds and sequence or identity gaps
+without truncating stored facts. The runtime owns one service; `RuntimeHandle::append_event` checks
+the live app instance and `read_events`, `latest_event_sequence`, `event_stream_metadata` and
+`list_event_streams` expose bounded reads and metadata that remain available after instance stop or
+runtime recreation over the same durable store. `projection/v1` defines the projection cursor and
+checkpoint, owned snapshot and revision, ordered live delta envelope referencing its source event,
+and the `since_sequence`/revision reconnect handshake. The generic `ProjectionEngine` is implemented
+in the same module: it binds a caller-supplied `ProjectionSpec` and deterministic
+`ProjectionReducer` to one app instance event stream, rebuilds owned snapshots from bounded durable
+read pages in ascending sequence order, applies ordered live deltas with duplicate/stale suppression
+and durable-source verification, rejects gaps with `PROJECTION_REQUIRES_REBUILD`, restores retained
+checkpoints by replaying later entries, and answers reconnect with bounded retained deltas on
+`resume` or a fresh `rebuild_from_log` snapshot. The durable log is authoritative and projections
+rebuild from it on gaps, reconnect mismatch or restart; the engine never mutates or rewrites the
+event log. Runtime persistence hooks record accepted steer inputs, run status transitions and
+guarded tool call/result facts; app-specific projection implementations and live update
+transport/Rune reconnect UI are later milestones; projection state schemas and reducers (for example
+the Chat transcript projection) belong to Lua apps and plugins. No Lua event log or projection API
+is implemented yet; app-private persistent storage is available through `freya.storage`.
 
 Storage rules:
 
@@ -2416,20 +2529,30 @@ dependency ownership and these explicit policies:
 1. Validate the replacement before touching runtime state: identity and position, manifest kind, App
    Managed trust mode, dependency contract (duplicate providers, missing required providers, self
    dependencies, required-service cycles, and dropping a service another mounted package still
-   requires), and for package roots the discovery manifest, path, symlink, tree and Lua syntax
-   rules. Failures return stable `RELOAD_REJECTED`, `RELOAD_PENDING`, `INVALID_ARGUMENT`,
-   `PACKAGE_NOT_LAUNCHABLE`, `MANIFEST_*`, `PACKAGE_LAYOUT_INVALID`, `PACKAGE_ROOT_INVALID` or
-   `LUA_FAILED` errors and leave the current generation serving.
+   requires), and for package roots the discovery manifest, path, symlink, hidden-entry, bounded
+   tree and Lua syntax rules. Failures return stable `RELOAD_REJECTED`, `RELOAD_PENDING`,
+   `INVALID_ARGUMENT`, `PACKAGE_NOT_LAUNCHABLE`, `MANIFEST_*`, `PACKAGE_LAYOUT_INVALID`,
+   `PACKAGE_ROOT_INVALID` or `LUA_FAILED` errors and leave the current generation serving.
 2. Prepare the new generation in a fresh App Managed realm while the old generation serves. Module
-   cache entries start empty, so changed manifests, entries and package-local modules are re-read. A
-   failed load or publication rolls back staged UI claims and leaves the old generation active for
-   commands, views, action tokens, assets, jobs and interactions; it never leaves a half-registered
-   new implementation.
-3. Active app runs bound to the replaced generation are cancelled before the load starts, and a late
-   run bound to the replaced generation is cancelled after commit; waiters observe `RUN_CANCELLED`
-   and run-bound pending interactions are revoked. Old jobs, pending interactions, capabilities,
-   local UI assets and pending renders are revoked or generation-fenced with structured cancellation
-   (`JOB_CANCELLED`, `INTERACTION_CANCELLED`, `CAPABILITY_REVOKED`, stale renders discarded).
+   cache entries start empty, so changed manifests, entries and package-local modules are re-read.
+   The staged entry load carries the new activation generation token while the live published
+   generation is still the old one, so authority-bearing host calls made during load fail closed
+   with `CAPABILITY_DENIED` (or the structured interaction/job rejection) before any broker check or
+   backend operation: a failed reload's rejected package cannot perform host operations with the old
+   generation's grants. A failed load or publication rolls back staged UI claims and leaves the old
+   generation active for commands, views, action tokens, assets, jobs and interactions with its
+   existing approved grants; it never leaves a half-registered new implementation.
+3. Active app runs bound to the replaced generation are cancelled at the commit boundary, after the
+   replacement publishes and before the old activation drains; waiters observe `RUN_CANCELLED` and
+   run-bound pending interactions are revoked. A failed or cancelled reload never reaches that
+   boundary, so the old generation's active runs and queued steer input stay untouched. Old jobs,
+   pending interactions, capabilities, action bindings, local UI assets and pending renders are
+   revoked or generation-fenced with structured cancellation (`JOB_CANCELLED`,
+   `INTERACTION_CANCELLED`, `CAPABILITY_REVOKED`, stale renders discarded). A failed staged reload
+   rollback revokes only its own activation generation, leaving the still-serving generation's jobs
+   and interactions intact. An in-flight old-generation callback that resumes after publication
+   carries its stale generation token and is rejected before capability, interaction, job or service
+   resolution even when the new generation has fresh grants.
 4. On publication the kernel atomically retires the old registrations and commits the new services,
    events, prompt sections, hooks and tool source; the registry refreshes so only the new tool
    definitions are listed. The old generation cannot answer commands, services, events, UI callbacks
@@ -2438,8 +2561,12 @@ dependency ownership and these explicit policies:
    action tokens keep serving. When the old generation releases, the live staged replacement commits
    under one claims lock: superseded contribution ids keep their last committed tree until the new
    render publishes, dropped ids disappear, peer action tokens refresh to the new revision, and
-   old-generation assets and tokens are revoked. Pending old renders are fenced by scheduler
-   generation and discarded; an invalid new tree keeps the last committed tree with diagnostics.
+   old-generation assets and action bindings are revoked from the asset store and the action binding
+   table immediately, before the replacement render completes. Local UI asset registration is
+   serialised with release and instance close under the coordinator's asset lifecycle lock and
+   revalidates the activation generation before insertion. Pending old renders are fenced by
+   scheduler generation and discarded; an invalid new tree keeps the last committed tree with
+   diagnostics.
 6. Private plugins stay isolated on an app reload and the app plus sibling plugins stay untouched on
    a private plugin reload unless the dependency contract is rejected. `stop_app` after a reload
    unloads the committed generation and closes its scope. App instance id, scope, app settings,
@@ -2505,7 +2632,15 @@ errors. A plugin stuck in `PENDING` must be diagnosable without reading its sour
 
 - Missing capabilities fail at operation time.
 - A high-privilege callee does not implicitly widen a caller's grants; a privileged operation checks
-  the original caller's subject.
+  the original caller's subject. Service calls propagate the original caller's `CallPrincipal`
+  through nested service calls and job work contexts, revalidate it against live state and never add
+  the callee's own grants.
+- `CallContext` activation generation tokens must match the live published generation; staged reload
+  entry loads and stale old-generation callbacks are rejected before capability, interaction, job or
+  service resolution.
+- Old-generation UI action bindings are revoked from the binding table on activation release before
+  the replacement render publishes, and local UI asset registration revalidates activation liveness
+  atomically under the coordinator asset lifecycle lock.
 - Manifest requests do not grant authority without host approval; approval accepts only declared
   requests, and undeclared, denied and revoked checks return `CAPABILITY_UNDECLARED`,
   `CAPABILITY_DENIED` or `CAPABILITY_REVOKED`.
@@ -2539,10 +2674,11 @@ The implemented vertical slice covers parts of stages 1–9, including the `capa
 request/grant model, the Host Capability Broker, guarded tool dispatcher `ToolCall` enforcement and
 runtime storage, network and process broker/lifecycle wiring with the Lua `freya.storage`,
 `freya.network` and `freya.process` SDKs in stage 8, and the self-contained app-private storage,
-network, process and sandbox adapters in `freya-capabilities`; model-call broker enforcement,
-runtime Host Capability Broker/stop-lifecycle wiring and the Lua SDK for sandbox isolation,
-delegated authority, a real network transport driver and real OS-specific process and sandbox
-enforcer backends remain open, and stage 10 is not started.
+network, process and sandbox adapters in `freya-capabilities`, together with activation-generation
+fenced `CallContext` resolution and service caller-principal propagation; model-call broker
+enforcement, runtime Host Capability Broker/stop-lifecycle wiring and the Lua SDK for sandbox
+isolation, a real network transport driver and real OS-specific process and sandbox enforcer
+backends remain open, and stage 10 is not started.
 
 1. **Realm**: one Lua 5.4 state, owner queue, module loader and resource budgets.
 2. **Effect bridge**: Rust-owned registrations, partial-failure rollback and unload.
@@ -2569,12 +2705,14 @@ enforcer backends remain open, and stage 10 is not started.
    snapshots, and the Rune desktop adapter in `projects/freya-rune`.
 8. **Capability completion**: CallContext propagation, storage isolation and delegated authority.
    (The `capability/v1` request/grant model, Host Capability Broker, guarded tool dispatcher
-   `ToolCall` enforcement, runtime storage, network and process broker/lifecycle wiring and
-   immutable Lua `freya.storage`, `freya.network` and `freya.process` SDKs are implemented, and the
-   self-contained app-private storage, network, process and sandbox adapters exist in
-   `freya-capabilities`; model-call broker enforcement, runtime Host Capability Broker and
-   app-instance stop wiring plus the Lua SDK for sandbox isolation, delegated authority, a real
-   network transport driver and real OS-specific process and sandbox enforcer backends remain open.)
+   `ToolCall` enforcement, runtime storage, network and process broker/lifecycle wiring, immutable
+   Lua `freya.storage`, `freya.network` and `freya.process` SDKs, activation-generation fenced
+   `CallContext` resolution and service caller-principal propagation through nested service calls
+   and job work contexts are implemented, and the self-contained app-private storage, network,
+   process and sandbox adapters exist in `freya-capabilities`; model-call broker enforcement,
+   runtime Host Capability Broker and app-instance stop wiring plus the Lua SDK for sandbox
+   isolation, a real network transport driver and real OS-specific process and sandbox enforcer
+   backends remain open.)
 9. **Second reference app**: a non-chat app proving the runtime is not chat-specific. (Implemented
    as the built-in `bundles/automation` non-chat reference app over the unchanged host and shared
    semantic UI; Research is not implemented.)

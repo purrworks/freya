@@ -155,20 +155,20 @@ purr-kit
 
 ## 平台对象模型
 
-| 对象            | 含义                                                                   |
-| --------------- | ---------------------------------------------------------------------- |
-| **Package**     | 包含 Lua、语义 UI View、技能和元数据的可安装单元                       |
-| **Plugin**      | 不可独立启动的包，提供服务、工具、事件、UI View 或策略                 |
-| **App**         | 可启动的包，提供应用命令、实例和 UI View                               |
-| **Realm**       | 由 `freya-lua-host` 拥有的 Lua State、模块缓存、调度器和资源预算       |
-| **AppInstance** | 具有持久身份和状态的 App 运行实例                                      |
-| **Run**         | 具有有序事件和 deadline 的一次可取消执行                               |
-| **CallContext** | Rust 附加的调用者身份与取消；有效授权保存在 Runtime 状态，按该身份解析 |
-| **EffectGroup** | Rust 可为一个已加载包撤销的全部注册与资源                              |
-| **EventLog**    | Runtime 拥有的持久应用事实                                             |
-| **Projection**  | 从事件派生的带版本 UI/应用状态                                         |
-| **UiSnapshot**  | 一个存活 AppInstance 贡献的、拥有所有权且带 Revision 的语义 UI 树      |
-| **UiAction**    | 绑定到 Runtime 签发的不透明可撤销 Action Token 的用户意图              |
+| 对象            | 含义                                                                                                                             |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| **Package**     | 包含 Lua、语义 UI View、技能和元数据的可安装单元                                                                                 |
+| **Plugin**      | 不可独立启动的包，提供服务、工具、事件、UI View 或策略                                                                           |
+| **App**         | 可启动的包，提供应用命令、实例和 UI View                                                                                         |
+| **Realm**       | 由 `freya-lua-host` 拥有的 Lua State、模块缓存、调度器和资源预算                                                                 |
+| **AppInstance** | 具有持久身份和状态的 App 运行实例                                                                                                |
+| **Run**         | 具有有序事件和 deadline 的一次可取消执行                                                                                         |
+| **CallContext** | Rust 附加的执行激活身份、不透明激活 Generation Token、可选委托调用者 Principal 与取消；有效授权保存在 Runtime 状态，按该身份解析 |
+| **EffectGroup** | Rust 可为一个已加载包撤销的全部注册与资源                                                                                        |
+| **EventLog**    | Runtime 拥有的持久应用事实                                                                                                       |
+| **Projection**  | 从事件派生的带版本 UI/应用状态                                                                                                   |
+| **UiSnapshot**  | 一个存活 AppInstance 贡献的、拥有所有权且带 Revision 的语义 UI 树                                                                |
+| **UiAction**    | 绑定到 Runtime 签发的不透明可撤销 Action Token 的用户意图                                                                        |
 
 Conversation Session 和 Persona 属于 Chat App，不是平台顶层组合模型。
 
@@ -230,7 +230,9 @@ Scope 返回 `SCOPE_NOT_FOUND`；Scope 关闭会取消其 Pending Operation，�
 报告都会报告目标 Scope。插件记录持有目标 Provider Scope 的句柄，因此宿主丢弃 Scope 句柄后，
 Pending 记录仍能被父级 Close 找到并清理。调用方丢弃 `mount_in` 或 `reload_in` Future 会取消该
 Future 启动的 Operation：Pending Mount 被移除，Reload 的当前 Generation 继续服务，已加载但
-未提交的 Generation 不会迟到发布。Kernel 不声称能中断插件在 Load Future 之外启动的工作。
+未提交的 Generation 不会迟到发布。`reload_in_with_commit_hook` 是面向宿主的变体：发布成功后、
+旧 Activation 被 Revoke 与 Drain 前，以已提交句柄和被替换 Generation 同步调用回调；失败或被取消
+的重载绝不会调用它。Kernel 不声称能中断插件在 Load Future 之外启动的工作。
 
 实时事件由名称、Payload 类型与分发模式共同确定。Notify、Transform 与 Intercept 链按订阅顺序串行
 执行，慢 Handler 形成背压而不是隐藏任务。订阅默认隔离到精确 Scope，需显式选择 Subtree；关闭
@@ -437,7 +439,11 @@ Capability 授权。
   `eventlog/v1` Runtime 服务：`EventLogService` 以 Fail Closed 方式校验封闭 kind、标签与有界载荷，
   原子分配每流 `EventSequence` 与全局 `LogEventId`，以 `EVENT_LOG_FULL` 强制执行每流、每 Instance
   与总量配额，通过可替换 `EventLogStore` 接缝提供有界游标读取与流元数据，并在重新打开时恢复
-  经过校验的状态。`EventLogJsonCodec` 是封闭单行 JSON 记录编解码器，`MemoryEventLogStore` 是
+  经过校验的状态。默认 `EventLogLimits` 为每流 4,096 条、每 Instance 65,536 条流（与 65,536 条
+  存储条目配额对齐，避免 Runtime 为每个 Run `run:<run_id>`、每个 Job `job:<n>` 使用独立流后在数百个
+  生命周期任务后耗尽配额；宿主可通过 `EventLogLimits` 与 `EventLogService::in_memory_with_limits` /
+  `open_file` 配置更紧的边界）、每次有界读取 256 条、总共 65,536 条。`EventLogJsonCodec`
+  是封闭单行 JSON 记录编解码器，`MemoryEventLogStore` 是
   易失 Store，`FileEventLogStore` 以每行一条记录的形式持久化单个仅追加
   `<root>/eventlog.v1.jsonl` 日志，追加后同步并在检测到写入错误时回滚，恢复时以 Fail Closed
   方式拒绝撕裂或损坏记录。Runtime Handle 的 `append_event`、`read_events`、
@@ -467,7 +473,7 @@ Capability 授权。
   以确定性顺序扫描配置的根目录且不执行包代码，以封闭的 `PACKAGE_ROOT_INVALID`、
   `PACKAGE_LAYOUT_INVALID`、`PACKAGE_DUPLICATE`、`PACKAGE_NOT_FOUND`、
   `PACKAGE_NOT_LAUNCHABLE` 与 `PACKAGE_BUNDLE_INVALID` 错误码拒绝非法根、Stray 文件、符号链接、
-  布局逃逸、重复 ID 与畸形 Package，把每个 Manifest 绑定到使用包根模块约束与可选服务请求的
+  包内隐藏条目、共享树上限违规、布局逃逸、重复 ID 与畸形 Package，把每个 Manifest 绑定到使用包根模块约束与可选服务请求的
   `LuaPackage`，并为每个 `app` 包组装一个带必需私有 Plugin 的可启动 `AppBundle`；Skill 包仅作为
   可发现元数据存在。桌面组合根把发现的 Manifest 配置 Schema 传入 `AppConfigSchemas`，从 App
   Bundle 组合 Launcher 条目并启动解析出的 Profile 默认 App Bundle。宿主拥有的 `PackageStore`
@@ -506,13 +512,18 @@ Scope、Plugin 与 Generation 下解析每个 image 句柄，Fail Closed 拒绝 
 校验后的 Snapshot 在 View 树内以 `UiAssetId` 为键携带拥有所有权的只读 `UiAsset` 像素数据，
 并由 `UiLimits::max_assets` 限额；Lua State、文件路径、URL、句柄字符串与 Runtime 对象绝不进入
 Snapshot。资源注册与已签发句柄会在 Plugin 卸载或重载、Instance 停止或中止、宿主显式注销以及
-宿主 Capability 撤销时被撤销。
+宿主 Capability 撤销时被撤销。资源注册在 Coordinator 的资源生命周期锁下与激活 Release 和 Instance
+关闭串行执行，并在插入前重新校验 Plugin 激活：并发的重载、卸载、停止或撤销要么在未插入任何条目
+的情况下拒绝注册，要么在等待后撤销已插入的 Generation 资源，因此不会留下无法撤销的过期资源或泄漏
+每 Instance 存活资源容量。激活 Release 还会立即从 Action Binding 表撤销被替换 Generation 的绑定，
+因此即使最后一次已提交树在替换渲染发布前继续服务，旧 Generation Token 也立即被拒绝。
 
 每个 AppInstance 拥有一个 purr-kit `Registry`，由该 Instance 的 `LuaToolSource` 提供工具。
 Runtime 实现 `HostDispatcher`：`llm.generate` 构造真实 purr-kit `ModelRequest` 并调用注入的
 `Provider`，`tools.invoke` 与 `RuntimeHandle::invoke_tool` 则走 Runtime 的 Guarded Tool Dispatcher。
-工具分发会从 Rust 附加的 `CallContext` 身份加存活 Plugin 激活解析调用者的 `CapabilitySubject`，
-要求 Runtime 拥有的 `HostCapabilityBroker` 中存在宿主批准的 `CapabilityRequest::ToolCall` 授权，
+工具分发会把 `CallContext` 激活 Generation Token 校验为当前已发布 Plugin 激活，并从 Rust 附加身份
+加存活 Runtime 状态解析调用者的 `CapabilitySubject`（或委托的原始调用者 Principal），确保 Runtime
+拥有的 `HostCapabilityBroker` 中存在宿主批准的 `CapabilityRequest::ToolCall` 授权，
 验证目标工具在 Instance Registry 与 Tool Source 中是同一个活跃 Source 列出 Lua 工具，并用封闭
 Fail Closed Schema 子集验证参数对象是否符合工具声明的 `ToolDefinition.input_schema`，全部通过后才
 以空 `CapSet` 调用 Registry；经 Broker 的 Lua 工具绝不接收直接 purr-kit
@@ -547,7 +558,8 @@ Executor 上等待 purr-kit Future，不会停车阻塞调用线程。Runtime �
 `stop_app`、经由它触发的 Scope 关闭以及 Kernel Shutdown 都可能等待 Realm 命令、Close Hook 或
 Effect Drain 完成。UI 输入或绘制线程不得内联执行这些操作；前端应把它们交给 Host Executor 或
 专用命令 Task，并在结果返回前保持渲染响应。丢弃 `Runtime` 还会 Join 它的 Tokio Host Executor
-线程，因此清理也应走同一条非 UI 路径。
+线程，因此清理也应走同一条非 UI 路径；若最后一个所有者就在 Executor 线程上丢弃，则记录自 Join
+避免死锁，等当前 Task 让出后由该线程完成清理。
 
 成功 Run 会在 Instance Scope 发布一次 `freya.run.completed` 实时事件。它不是 EventLog：Token
 Delta 与实时事件是临时数据，持久 `eventlog/v1` 契约定义完整语义事实。持久 EventLog Runtime 服务
@@ -711,8 +723,13 @@ Deadline。需要时间上界的 Host 必须自行提供 Deadline 或使用可�
 必须 Fail Closed。
 
 跨边界唯一值模型是 `HostValue`：Null、Bool、Integer、有限 Float、UTF-8 String、顺序 Array 和
-字符串键 Map，并受深度、条目数与字符串长度限制。循环引用、混合或稀疏表、Function、Userdata、
-Thread 和非有限数字都会被拒绝。
+字符串键 Map，并受深度、条目数、字符串长度与整个值总预算限制。`ValueLimits` 约束
+`max_depth`、每容器 `max_items`、每字符串或 Key 的 `max_string_bytes`，以及 `max_total_values`
+（每个访问到的值与 Map Key，默认 65,536）与 `max_total_string_bytes`（全部复制的字符串与 Key，
+默认 4 MiB）。共享的无环表、字符串与 Key 转换为独立拷贝，但每次重复出现都计入整个值预算，因此
+小型共享 DAG 或重复出现的大共享字符串会以 `VALUE_LIMIT_EXCEEDED` 失败，而不会指数展开或无界
+复制。循环引用、混合或稀疏表、Function、Userdata、Thread 和非有限数字都会被拒绝。
+`HostValue::validate` 以迭代方式检查相同边界；转换值时 Lua 分配失败映射为 `MEMORY_LIMIT`。
 
 `RealmHandle::load` 执行一个入口源码并返回原始 `LuaRegistrations`：带 Realm 本地
 `CallbackId` 的服务、事件、工具和命令回调，以及暂存的 View 与 Action 描述。它不解释这些注册。
@@ -729,7 +746,7 @@ Thread 和非有限数字都会被拒绝。
 - `freya.hooks.register(definition, callback)`：暂存带封闭 `observe`/`transform`/`intercept`
   模式的有界后端 Hook 描述；`freya.hooks.invoke(name, mode, payload?)` 通过宿主接缝调用 Hook 链。
 - `freya.services.call(name, arguments?)`：通过受保护的同步宿主接缝调用同一 App Instance 内
-  已声明依赖的 Lua 服务。
+  已声明依赖的 Lua 服务，并把原始调用者 Principal 传播给被调用方回调。
 - `freya.tools.register(definition, callback)` 与 `freya.tools.invoke(name, arguments)`。
 - `freya.llm.generate(request)`。
 - `freya.app.command(name, callback)`。
@@ -838,13 +855,17 @@ App 可以启动并拥有 Instance，Plugin 贡献服务、工具、事件或 UI
 类型的有界 App 配置 Schema。`PackageManifest::parse_str` 与 `parse_file` 解析文档化的封闭
 `app.toml` 子集（上限 64 KiB UTF-8），以行列诊断和稳定 `MANIFEST_INVALID`、
 `MANIFEST_UNSUPPORTED`、`MANIFEST_PATH_ESCAPE` 错误码 Fail Closed 地拒绝未知表、未知字段、重复
-Key、错误类型与不支持版本；`PackageManifest::validate` 重新校验 Rust Builder 构造的 Manifest。
+Key、错误类型、不支持的版本以及超过 16 层的数组或内联表值嵌套；`PackageManifest::validate`
+重新校验 Rust Builder 构造的 Manifest。
 `manifest/v1` Schema 是封闭的，不包含 Chat、Persona、Agent、对话或 Subagent 字段。Manifest 解析
 与路径约束已在 `freya-runtime::manifest` 实现；仓库发现、布局校验、Manifest 到 `LuaPackage` 绑定
 与 App Bundle 组装已在 `freya-runtime::package` 实现。`discover_packages` 以确定性顺序扫描配置的
-Package 根，忽略隐藏条目与可选的 `README.md`（存在时必须非空），要求真实 Package 目录含常规
-`app.toml` 文件，把入口约束在规范 Package 根内，拒绝符号链接、Stray 文件、非 `.lua` 入口、不可读
-或语法非法 Lua 源码与跨根重复 ID，并返回携带 Manifest、规范根、已解析入口与绑定 Manifest 的
+Package 根，忽略 Package 根中的隐藏条目与可选的 `README.md`（存在时必须非空），要求真实 Package
+目录含常规 `app.toml` 文件，把入口约束在规范 Package 根内，并使用与安装共用的有界树遍历器校验
+每个 Package 树（拒绝 Package 内隐藏条目、非根 `app.toml` 且非 `.lua` 的文件、符号链接、特殊文件、
+语法非法 Lua 源码，并强制执行 `PackageInstallLimits` 的文件数、目录数、单文件字节、总字节、相对
+路径长度与深度上限；默认 256 个文件、64 个目录、单文件 1 MiB、总计 4 MiB、嵌套目录 16 层、相对
+路径 512 字节），拒绝跨根重复 ID，并返回携带 Manifest、规范根、已解析入口与绑定 Manifest 的
 `LuaPackage` 的所有权描述符。绑定保留包 ID、版本、提供/必需/可选服务名、元数据、UI 声明与配置
 Schema，把规范 Package 根作为包内 `require` 根并保持 `RealmTrustMode::AppManaged`；Capability
 声明仍只是请求。仓库 Package 根 `bundles/`、`plugins/` 与 `skills/` 已存在并各自携带入库的
@@ -882,13 +903,14 @@ Inline 包 Fail Closed 拒绝模块加载，Host Trusted Realm 保留环境 `pac
 字段、Capability 请求或 UI 节点都不会暴露 Store 路径、安装 Token 或卸载权限。安装绝不执行包
 代码、不启动 Lua Realm、不授予 Capability，也不打开网络连接。
 
-本地安装源必须是位于 Store 根目录之外（既不在其内部，也不包含它）的真实 Package 目录。校验以
-Fail Closed 方式镜像发现与包一致性规则，并增加严格的安装条目限制：有界 UTF-8 文件名；拒绝
-Symlink、隐藏条目、特殊文件、路径逃逸或非根 `app.toml` 文件；仅接受根目录 `app.toml`、受限
-`.lua` 入口与 `.lua` 源文件（拒绝原生模块、Bytecode 文件与 Rockspec）；Lua 5.4 文本必须语法
-合法；并强制执行 `PackageInstallLimits` 的文件数、目录数、单文件字节、总字节、路径长度与深度
-上限（默认 256 个文件、64 个目录、单文件 1 MiB、总计 4 MiB、嵌套目录 16 层、相对路径 512
-字节）。新包安装到 `<root>/<package-id>`：先在规范根目录内创建隐藏 Staging 目录，递归复制，
+本地安装源必须是位于 Store 根目录之外（既不在其内部，也不包含它）的真实 Package 目录。源校验
+复用与发现和包一致性相同的 Fail Closed 有界 Package 树遍历器与隐藏条目策略：有界 UTF-8 文件名；
+拒绝 Symlink、隐藏条目、特殊文件、路径逃逸或非根 `app.toml` 文件；仅接受根目录 `app.toml`、
+受限 `.lua` 入口与 `.lua` 源文件（拒绝原生模块、Bytecode 文件与 Rockspec）；Lua 5.4 文本必须
+语法合法；并强制执行 `PackageInstallLimits` 的文件数、目录数、单文件字节、总字节、路径长度与
+深度上限（默认 256 个文件、64 个目录、单文件 1 MiB、总计 4 MiB、嵌套目录 16 层、相对路径 512
+字节）；安装把结构性失败映射为 `PACKAGE_INSTALL_INVALID`。新包安装到
+`<root>/<package-id>`：先在规范根目录内创建隐藏 Staging 目录，递归复制，
 重新校验 Staging 树，再以同一文件系统 Rename 提交。除非显式启用
 `PackageReplacePolicy::AllowNewerVersion` 并按文档化的确定性版本顺序确认新版本严格更新（忽略
 `+` 之后的 Build Metadata；数字标识符按数值比较；同主版本 Release 排序高于 Pre-release；前缀
@@ -927,8 +949,9 @@ Runtime 包热重载作为仅宿主可用的 `RuntimeHandle` 契约实现；任�
 Capability 请求或 UI Action 都不能触发重载。`reload_app` 替换一个存活 Instance 的 App 包激活，
 `reload_plugin` 替换一个已挂载的 App 私有 Plugin，`reload_discovered_package` 根据已验证的
 `DiscoveredPackage` 选择 App 或 Plugin，`reload_package_from_root` 在触碰任何 Runtime 状态前使用与
-Package 发现相同的 Fail Closed Manifest、路径约束、符号链接、树结构与 Lua 语法规则重新校验磁盘上
-的包目录。每个入口返回拥有所有权的 `ReloadOutcome`，携带 Instance、包 ID、App/Plugin 位置、被替换
+Package 发现相同的 Fail Closed Manifest、路径约束、符号链接、隐藏条目、有界树结构与 Lua 语法规则
+重新校验磁盘上的包目录。每个入口返回拥有所有权的
+`ReloadOutcome`，携带 Instance、包 ID、App/Plugin 位置、被替换
 与已提交的版本和激活 Generation，以及旧 Generation 清理 Drain 是否干净。App Instance
 ID、Scope、私有 Plugin、App 设置、Store 与持久
 EventLog 保持不变；Lua Realm 与模块缓存是新的，因此任意 Lua 内存不会被保留，只有显式持久化或
@@ -942,17 +965,25 @@ Lua 语法（`MANIFEST_*`、`MANIFEST_PATH_ESCAPE`、`PACKAGE_LAYOUT_INVALID`、
 Lua 加载回调或模块失败（`LUA_FAILED`）、同一 Instance 的并发重载（`RELOAD_PENDING`）以及已停止或
 未知 Instance（`INSTANCE_STOPPED`/`INSTANCE_NOT_FOUND`）。Kernel 在旧 Generation 继续服务时准备新
 Generation；加载或发布失败会让旧 Generation 继续为命令、View、Action Token、资源、Job 与交互服务，
-Rollback 只释放暂存的 UI Claim，不触碰已提交 Claim。
+Rollback 只释放暂存的 UI Claim，不触碰已提交 Claim。暂存激活的 Context 携带自己的激活 Generation
+Token，而当前已发布 Generation 仍是旧值，因此重载入口 Chunk 发起的带权限宿主调用会在任何 Broker
+检查或后端操作之前 Fail Closed（Capability 调用返回
+`CAPABILITY_DENIED`，Interaction/Job 返回其结构化
+拒绝）：失败重载被拒绝的新包无法借用旧 Generation 的授权，旧 Generation 保留已批准权限并继续服务。
 
 成功时 Kernel 原子发布新 Generation 并 Drain 旧激活：刷新 Tool Registry 移除旧定义，Event、Prompt
-Section、Hook 与服务切换到新 Generation，旧 Generation 的 Job、待决 Interaction、Capability 与本地
-UI 资源以结构化取消撤销；旧 Generation 的活跃 App Run 在加载开始前取消（提交后绑定到被替换
-Generation 的迟到 Run 也会取消，等待者看到 `RUN_CANCELLED`）。UI
-Coordinator 在同一 Plugin 的旧已提交
-Claim、Target、树、Token 与资源继续服务时暂存替换 Generation 的 Claim；旧 Generation 的 Release 在
-一个 Claim 锁内提交存活的暂存替换，移除新 Generation 不再声明的贡献，在替换渲染时刷新对等 View
-Token 并撤销旧资源。待决旧渲染按调度器 Generation Fence 丢弃，非法新树保留最后一次已提交树并记录
-诊断。重载后的 `stop_app` 会卸载已提交 Generation 并关闭其 Scope。
+Section、Hook 与服务切换到新 Generation，旧 Generation 的 Job、待决 Interaction、Capability、Action
+Binding 与本地 UI 资源以结构化取消撤销；旧 Generation 的活跃 App Run 在提交边界取消，即替换发布后、
+旧激活 Drain 前（等待者看到 `RUN_CANCELLED`）。失败或被取消的重载绝不触发该提交边界，旧 Generation
+的活跃 Run 与排队 Steer 输入保持不变；失败回滚只 tombstone 它自己的激活 Generation，绝不影响仍在
+服务的 Generation 的 Job、Interaction 或 Run，后续 Provider
+Cascade 重启使用最后一次已知可用 Factory。发布后才恢复执行的旧
+Generation 在途回调携带过期 Generation Token，即使新 Generation 已获得新授权，也会在 Capability、
+Interaction、Job 或服务解析前被拒绝。UI Coordinator 在同一 Plugin 的旧已提交 Claim、Target、树、
+Token 与资源继续服务时暂存替换 Generation 的 Claim；旧 Generation 的 Release 在一个 Claim 锁内提交
+存活的暂存替换，移除新 Generation 不再声明的贡献，立即撤销被替换 Generation 的 Action Binding 与
+资源，并在替换渲染时刷新对等 View Token。待决旧渲染按调度器 Generation Fence 丢弃，非法新树保留
+最后一次已提交树并记录诊断。重载后的 `stop_app` 会卸载已提交 Generation 并关闭其 Scope。
 
 每次已提交重载向 Instance 的 `instance:packages` 持久流（`RuntimeHandle::package_event_stream`）追加
 一条有界 `eventlog/v1` `workflow_transition` 事实：源/目标状态标签是被替换与已提交的包版本，Payload
@@ -1042,9 +1073,18 @@ Lua 包使用语义节点树描述 UI：
   Token、稳定 Key、无障碍标签和命名 Action。节点不携带 HTML、CSS、URL、文件路径、脚本或
   前端对象。
 - Runtime 按 `UiLimits` 校验每一棵树，Fail Closed 地拒绝未知节点类型、字段、样式键和未声明
-  Action，并发布拥有所有权、包含实例身份和单调 Revision 的 `UiSnapshot`。
+  Action，并发布拥有所有权、包含实例身份和单调 Revision 的 `UiSnapshot`。`UiLimits` 约束深度、
+  节点数、每节点子节点数、单字符串字节（`max_text_bytes` 64 KiB）、整树保留文本总字节
+  （`max_total_text_bytes` 4 MiB，对 Key、Label、文本、Value、Placeholder、Action 名称、选项与
+  资源句柄求和）、选项数、Action 与去重资源数；超过总文本预算的树会在继续克隆拥有字符串之前以
+  `UI_TREE_INVALID` 拒绝。
 - 交互节点按名称引用 Action；Runtime 将其替换为绑定实例、作用域、插件代际、View、Action 和
   Revision 的不透明 `UiActionToken`，并在卸载、重载和停止时撤销。
+  `RuntimeHandle::dispatch_ui_action` 在触碰 Realm 前以迭代方式对 Action Payload 校验 Runtime
+  `ValueLimits` 的深度、条目、字符串、整个值总预算与有限性边界，非法 Payload 以
+  `UI_ACTION_REJECTED` 拒绝且不运行 Lua 回调；直接调用 `LuaPackageRuntime::invoke_ui_action` 与
+  `RealmHandle::invoke_ui_action` 同样在 Lua 运行前以 `VALUE_LIMIT_EXCEEDED` 或 `VALUE_INVALID`
+  拒绝非法参数 Payload。
 - 受信任前端外壳拥有窗口、菜单、对话框、覆盖层与全局界面框架；Package 只能在授权的语义
   Slot（`main`、`sidebar`、`panel`、`status`）内渲染。
 - `projects/freya-rune` 的 Rune 桌面适配器把校验后的 `UiNode` 树映射为 Rune 元素；不支持的
@@ -1099,16 +1139,23 @@ purr-kit。
 `CapabilityRequest`）：存储作用域（`app`、`instance`）、精确网络 Host、进程执行、Host 解析的本地
 资源访问、模型调用和工具调用。Manifest 请求不产生权限：只有与已声明请求匹配的宿主批准
 （`HostCapabilityBroker::approve`）才成为有效 `CapabilityGrant`。授权绑定到 Runtime 解析的
-`CapabilitySubject`，包含 App 包、App Instance、Plugin、激活 Generation 与 Kernel Scope；
-`CallContext` 只标识调用者（App、Instance、Run、Plugin 与取消），绝不携带授权集或 Capability
-对象。检查只读取调用者 Subject 自己的授权，并以 `CAPABILITY_UNDECLARED`（无声明或未声明该请求）、
-`CAPABILITY_DENIED`（已声明但未批准、缺少调用者身份或权限不可用）或 `CAPABILITY_REVOKED`
-（Subject、Plugin、Instance 或 Scope 已撤销）Fail Closed。Unload 与 Reload 撤销该 Plugin 的激活
-Subject，Stop 撤销 Instance，Scope 关闭撤销 Scope；重新加载后的激活必须重新声明并获得批准。
-高权限被调用方的授权绝不并入调用者：被调用方代表调用者执行特权操作时，必须检查原始调用者的
-Subject。Runtime 在 Runtime 状态中拥有一个 Broker，并为 Guarded 工具调用、每次 `freya.storage`
-操作、每次 `freya.network` 请求与每次 `freya.process` 运行查询它。已解析的 Manifest
-Capability 声明在激活时作为请求绑定到存活激活 Subject；宿主仍需
+`CapabilitySubject`，包含 App 包、App Instance、Plugin、激活 Generation 与 Kernel Scope。
+`CallContext` 标识执行激活（App、Instance、Run、Plugin、不透明激活 Generation Token 与取消），
+并在服务回调代表另一激活执行时可携带 Rust 拥有的原始调用者 `CallPrincipal`；它绝不携带授权集或
+Capability 对象。解析会校验 Context 的激活 Generation Token 与当前已发布 Kernel Generation 一致且
+对应包 Runtime 仍活跃，因此暂存重载的入口 Chunk 或过期的旧 Generation 回调会在任何 Broker 检查或
+宿主操作之前以 `CAPABILITY_DENIED` Fail Closed 拒绝。服务调用把原始调用者 Principal 附加到被调用方
+Context，在嵌套服务调用与提交的 Job 工作 Context 中保持它，并在每次 Capability 检查与复查时对存活
+状态重新校验，绝不并入被调用方自己的授权。Interaction 与 Job 解析绑定到执行激活，同时仍要求
+Generation Token 匹配。仅宿主可用的 `RuntimeHandle::call_service` 入口以 App 包激活身份执行，并把
+App 激活 Subject 作为委托 Principal 传入。检查只读取调用者 Subject 自己的授权，并以
+`CAPABILITY_UNDECLARED`（无声明或未声明该请求）、`CAPABILITY_DENIED`（已声明但未批准、缺少调用者
+身份或权限不可用）或 `CAPABILITY_REVOKED`（Subject、Plugin、Instance 或 Scope 已撤销）Fail Closed。
+Unload 与 Reload 撤销该 Plugin 的激活 Subject，Stop 撤销 Instance，Scope 关闭撤销 Scope；重新加载后
+的激活必须重新声明并获得批准。高权限被调用方的授权绝不并入调用者：被调用方代表调用者执行特权
+操作时，必须检查原始调用者的 Subject。Runtime 在 Runtime 状态中拥有一个 Broker，并为 Guarded 工具
+调用、每次 `freya.storage` 操作、每次 `freya.network` 请求与每次 `freya.process`
+运行查询它。已解析的 Manifest Capability 声明在激活时作为请求绑定到存活激活 Subject；宿主仍需
 通过 `approve_plugin_capabilities` 批准匹配授权。仅宿主可调用的 `RuntimeHandle` 入口
 （`declare_plugin_capabilities`、`approve_plugin_capabilities`、
 `effective_plugin_capabilities`、`revoke_plugin_capabilities` 与
@@ -1246,17 +1293,25 @@ Host 不依赖 Rune。
 
 - 无状态展示映射（`map_snapshot`、`map_view`）把经过校验的只读 `ui/v1` Snapshot 与 View 树转换
   为 Rune `El` 树，保留带作用域的稳定 Key、语义无障碍 Role 与 Label、封闭的样式 Token 映射，以及
-  连接到调用方 `UiActionSink` 的非阻塞按压处理器。`image` 节点通过 `rune::Pixels::from_rgba` 与
+  连接到调用方 `UiActionSink` 的非阻塞按压处理器。`image` 节点通过共享 `Arc<[u8]>` 的
+  `rune::Pixels::from_shared` 句柄（在 `PresentationState` 中按存活 `UiAssetId` 缓存）与
   `pixels_fit`（由封闭 `fit` Token 映射为 `SurfaceFit`）将 Snapshot 拥有的 `UiAsset` 像素映射为
-  按已校验资源尺寸布局的无障碍 `image` Role 元素；缺失资源条目映射为中性宿主占位元素而不 Panic，
-  UI 线程绝不调用 Lua 或 Runtime。
+  按已校验资源尺寸布局的无障碍 `image` Role 元素，因此重复映射复用同一像素身份，不会每次复制
+  最多 16 MiB；协调会移除已从 Snapshot 移除或撤销的资源缓存句柄。缺失资源条目映射为中性宿主占位
+  元素而不 Panic，UI 线程绝不调用 Lua 或 Runtime。
 - 受控输入与展示状态（`PresentationState`、`map_snapshot_with_state`、`map_view_with_state`）
   在 Rune UI 线程上按贡献作用域的稳定节点 Key 保存长期存活的 Rune `TextEdit` 编辑器、IME 组合、
   光标/选择与待处理 Action 守卫。`text_input` 映射为真正的 Rune 输入元素并绑定 App State 的
   Edit Lens；本地编辑不会逐键分发 Action，Return 提交当前草稿。Snapshot 值在不覆盖活跃组合或
   本地草稿的前提下协调；Rune 以稳定 Key 保留焦点与滚动偏移；Checkbox 按压显示临时乐观状态；
   每个 Snapshot Revision 的 Action Token 只被认领一次，因此过期处理器无法分发，重复按压也不会
-  重复分发。协调时会移除已消失节点与贡献的编辑器、草稿、光标/选择、IME 组合、焦点与待处理守卫，
+  重复分发。声明可选 `draft_input`（命名同树受控 `text_input`）的按钮把当前本地草稿作为 Action
+  Payload 提交，并保留该草稿直到已接受 Snapshot 结算 Action，拒绝的 Action 不会丢失草稿；Runtime
+  校验 `draft_input` 必须指向同树 `text_input`。受控 Select 拥有本地弹出列表，提供无障碍 Listbox/
+  Option Role、指针与键盘选择、Escape/外部点击关闭，并以已提交 Snapshot 选择为准。超过
+  `MAX_CONTROLLED_TEXT_INPUT_BYTES`（65,536 UTF-8 字节，与默认 `UiLimits::max_text_bytes` 一致）的
+  受控草稿在提交时本地拒绝，不认领 Token、不调用 Sink，也不触碰 Runtime 或 Lua，并保留在本地
+  编辑器中。协调时会移除已消失节点与贡献的编辑器、草稿、光标/选择、IME 组合、焦点与待处理守卫，
   因此之后复用的 Key 或重新加载的贡献会从新 Snapshot 重新开始而不会复活旧草稿；被移除的聚焦编辑器
   会在 UI 更新路径上失焦。
 - 后台 Runtime 桥（`RuntimeBridge`）拥有一个专用 `std::thread`，通过小型 Thread Waker 执行器驱动
@@ -1266,7 +1321,10 @@ Host 不依赖 Rune。
   `AppHandle::update_if` 送达 Rune UI 线程。UI 线程只缓存拥有的展示数据（生命周期状态、最新
   `UiSnapshot` 和有界 Diagnostic），绝不调用或等待 Lua，也不调用 Runtime 操作。接受的 Action 请求
   按顺序经 `dispatch_ui_action` 处理；拒绝和失败会成为 UI Diagnostic，成功的 Action 会让 Runtime
-  重新渲染并推进 Revision，从而唤醒 Watcher，使旧 Token 过期。每个入队请求都带有提交时当前的
+  重新渲染并推进 Revision，从而唤醒 Watcher，使旧 Token 过期。Action 分发与生命周期命令以及
+  Snapshot、交互与 Run 事件监听并发推进，因此慢 Action 不会阻塞 Stop、Start、Cancel、Steer 或
+  审批解决；若 Action 返回 Ok 但 Snapshot Revision 未推进（例如替换 View 树非法），桥会通过有界
+  Diagnostic 释放待处理守卫，控件不会永久失效。每个入队请求都带有提交时当前的
   Snapshot 实例与 Revision 标记；更新的 Snapshot、贡献移除、实例停止或显式队列清空会丢弃作用域
   已经过期的待处理请求，而在途的过期或已撤销 Token 只会成为有界 Diagnostic，不会执行 Lua 或复活
   已移除的 View。
@@ -1300,7 +1358,8 @@ Host 不依赖 Rune。
   `run:event:<sequence>`、`run:command-input`、`run:start`、`run:steer-input`、`run:steer-send`、
   `run:cancel`）以及可访问的 `region`、`textbox`、`button` 角色与 Label。它展示活动 Run 的
   ID/状态、关闭标记、丢弃事件计数、有界流文本与事件视图；命令与 Steer 输入是宿主拥有的有界
-  `TextEdit` 草稿，在提交、Run 替换与停止时清空，空或超长草稿在本地拒绝。空闲时取消是安全的
+  `TextEdit` 草稿，在本地按文档字节上限截断，并保留到桥或 Runtime 接受命令为止，因此被拒绝的
+  提交不会丢失已输入文本；仅在已接受提交、Run 替换与停止时清空，空或超长草稿在本地拒绝。空闲时取消是安全的
   No-op，所有控件只入队有界桥命令。缺失、协议版本不受支持、实例不匹配或重复贡献 ID 的 Snapshot 不会被映射，
   只保留宿主占位内容。当之前渲染过的贡献从更新的 Snapshot 中消失时，外壳会为该贡献与 Slot 保留
   一个宿主拥有的 `ContributionPlaceholder`，并把它插在已移除 View 原先大致 Slot 位置，绝不保留
@@ -1399,13 +1458,20 @@ Context；序列化位于 `EventLogCodec` 适配器边界，Runtime 在可替换
   分配、全局 `LogEventId` 分配、配额、有界游标读取与恢复校验；它持有一个 Mutex，绝不在 await
   期间持锁，也不执行 Lua 或 Provider 代码。配额限制每流条目数、每 Instance 流数与总存储条目数，
   追加或恢复超出配额时以 `EVENT_LOG_FULL` 拒绝；失败的追加不消耗序号或身份，失败 Store 写入也
-  不改变序号与身份状态。`EventLogLimits` 携带非零容量、读取与 `ValueLimits` 边界。
+  不改变序号与身份状态。`EventLogLimits` 携带非零容量、读取与 `ValueLimits` 边界，默认值为每流
+  4,096 条、每 Instance 65,536 条流、每次有界读取 256 条与总共 65,536 条存储条目。由于 Runtime 为
+  每个 Run（`run:<run_id>`）与每个 Job（`job:<n>`）记录独立持久流，默认每 Instance 流配额与存储
+  条目配额对齐，长生命周期 Instance 在 Fail Closed 配额生效前可记录数千个生命周期任务；需要更低
+  保留上限的宿主显式配置边界。
   `EventLogStore` 是可替换存储接缝；`MemoryEventLogStore` 易失，`FileEventLogStore` 将每行一条
   记录存储在单个仅追加 `<root>/eventlog.v1.jsonl` 日志中，每次追加后同步，检测到写入错误时回滚。
   恢复以 Fail Closed 方式逐个校验记录：畸形 JSON、重复或未知字段、零事件 ID 或序号、非有限或
   超额载荷、未知或临时 kind（如 Token Delta）、不支持的 Schema 版本、重复或乱序事件 ID，以及
   缺失、重复或乱序流序号，均以 `EVENT_LOG_INVALID`、`EVENT_LOG_UNSUPPORTED` 或
-  `EVENT_LOG_FULL` 拒绝。损坏或撕裂的尾部（包括缺少末尾换行）会被拒绝，既不截断也不改写已存储
+  `EVENT_LOG_FULL` 拒绝。Codec 的重复 Key 扫描按 Codec `ValueLimits::max_depth`（并以
+  `serde_json` 递归上限封顶）约束 JSON 容器嵌套，因此在 4 MiB 行上限内过深的 JSON 行会以
+  `EVENT_LOG_INVALID`
+  失败，而不是耗尽 Rust 栈。损坏或撕裂的尾部（包括缺少末尾换行）会被拒绝，既不截断也不改写已存储
   事实，不做静默数据丢失。Runtime 拥有一个服务：`Runtime::new` 及其变体使用易失内存服务，
   `Runtime::with_event_log` 与 `Runtime::without_provider_with_event_log` 接受配置好的服务（例如
   `EventLogService::open_file`）。`RuntimeHandle::append_event` 以 `INSTANCE_NOT_FOUND` 或
@@ -1437,8 +1503,10 @@ Projection）、实时 Projection 更新传输与前端/Rune 重连 UI 仍是后
 `bundles/subagent` 插件（`freya.subagent`，注入 `freya.default_loop`）是已实现的有界切片：封闭的
 `submit`/`fan_out`/`status`/`result`/`list`/`cancel`/`clear` 服务操作，每个 Subagent 对应一个通用
 `freya.jobs` 后台 Job，其回调以显式 `approval = "never"` 调用同步 default-loop `run` 操作，每次激活
-内存内最多跟踪 16 条记录，并通过通用 Job 原语记录持久 `job:<n>` 生命周期事实。Subagent UI、持久
-Subagent Projection/历史、异步审批策略路径与冷恢复仍是后续里程碑。
+内存内最多跟踪 16 条记录，并通过通用 Job 原语记录持久 `job:<n>` 生命周期事实。default loop 内执行的
+工具调用通过委托服务与 Job Principal 继续归属于发起请求的调用者激活，因此宿主为发起调用的调用者
+批准 `CapabilityRequest::ToolCall`，而不是向 default loop Provider 隐式授予工具权限。Subagent UI、
+持久 Subagent Projection/历史、异步审批策略路径与冷恢复仍是后续里程碑。
 
 ## 仓库布局
 
@@ -1496,24 +1564,29 @@ Profile 配置 UI 与 App 专属设置 UI 尚未实现。`freya-runtime::interac
 ## 桌面打包、签名与发布
 
 `scripts/package_desktop.py` 是仅依赖标准库的 Python 3 工具，用于构建或接收预构建的 `freya` 二进制
-并生成确定性的发布产物。发布版本从 `projects/freya-rune/Cargo.toml` 解析，显式 `--version` 或
-`FREYA_VERSION` 必须与之匹配；Target Triple 默认取 `rustc -vV`，也可用 `--target` 指定。打包必须显式
-选择签名策略：`--unsigned` 记录 `signed: false`，`--sign` 与 `--require-signing`
-都是要求平台原生签名
-与校验的等价 Fail Closed 选项。未选择策略会以 `SIGNING_MODE_REQUIRED` 失败；凭据、工具、签名或校验
-失败都会在向输出目录复制任何产物之前中止，因此未签名产物绝不会被表述为已签名。
+并生成归一化的发布产物。未签名（签名前）的归档、元数据与 Checksum 在多次运行之间逐字节确定；
+平台签名与 Notarization 会加入时间戳和签名材料，因此已签名产物会变化。发布版本从
+`projects/freya-rune/Cargo.toml` 解析，显式 `--version` 或 `FREYA_VERSION` 必须与之匹配；Target
+Triple 默认取 `rustc -vV`，也可用 `--target` 指定。打包必须显式选择签名策略：`--unsigned` 记录
+`signed: false`，`--sign` 与 `--require-signing` 都是要求平台原生签名与校验的等价 Fail Closed 选项。
+未选择策略会以 `SIGNING_MODE_REQUIRED` 失败；凭据、工具、签名或校验失败都会在向输出目录复制任何
+产物之前中止，因此未签名产物绝不会被表述为已签名。
 
 暂存阶段在不执行 Lua 的前提下校验并复制仓库 Package 根 `bundles/`、`plugins/` 与
 `skills/`：每个根必须
 是真实目录，每个 Package 必须包含声明 `schema = "manifest/v1"` 与受限 `.lua` 入口的常规 `app.toml`，
-实际条目必须是常规文件，拒绝符号链接与特殊文件，排除隐藏与生成本地文件，并对可见的敏感文件（`*.key`、
-`*.pem`、`*.p12`、`*.pfx`、`*.jks`、`*.keystore`）Fail Closed。归档包含 `LICENSE` 与 `README.md`。
+实际条目必须是常规文件，拒绝符号链接与特殊文件，在任意嵌套层级排除隐藏、本地与仓库生成文件
+（`*.pyc`、`*.pyo`、`*.local`、`*.tsbuildinfo`、`*.rs.bk`，以及目录 `__pycache__`、`node_modules`、
+`dist`、`dist-isolation`、`target`），并对可见的敏感文件（`*.key`、`*.pem`、`*.p12`、`*.pfx`、
+`*.jks`、`*.keystore`）Fail Closed。归档包含 `LICENSE` 与 `README.md`。
 Linux 生成包含 `freya`、三个 Package 根、`LICENSE` 与 `README.md` 的
 `freya-<version>-<target>.tar.gz`；Windows 生成包含 `freya.exe` 的等价 `.zip`；macOS 生成包含
 `Freya.app` 的 `.zip`，其中 `Contents/Info.plist`、`Contents/MacOS/freya`、Package 根以及
 `Contents/Resources` 下的 `LICENSE` 与 `README.md` 按 Bundle 布局放置。归档的时间戳、所有权与权限会
-归一化以得到逐字节确定性结果，每个归档都会重新打开并 Fail Closed 校验必需布局、与暂存条目一致、
-Checksum 一致，以及不存在路径遍历、链接、重复条目或缺失二进制。
+归一化，使未签名（签名前）产物逐字节确定；已签名产物因签名/Notarization 时间戳与签名不同而会变化。
+每个归档都会重新打开并 Fail Closed 校验必需布局、与暂存条目一致、成员可读性、Checksum 一致，以及
+不存在路径遍历、链接、特殊设备/FIFO 成员、重复条目或缺失二进制；损坏或截断归档会以结构化
+`ARCHIVE_INVALID` 错误失败。
 
 每次运行写入归档、记录版本、Target、平台、归档 Checksum 与字节数、包含的 Package 根与 Package、
 Checksum 文件名及签名状态的 `freya-release/v1` JSON 元数据文档（`freya-<version>-<target>.json`），
@@ -1523,9 +1596,16 @@ Notarization
 与 `xcrun stapler staple`/`validate`）；Windows 使用 `signtool sign` 与 `signtool verify /pa /all`，
 支持 PFX 路径加密码或证书 Thumbprint；Linux 使用 `gpg --detach-sign --armor` 与
 `gpg --verify`，密钥由
-`FREYA_GPG_KEY_ID` 指定。凭据与工具路径只来自环境变量；可选 GPG 密码经 stdin 传给 GPG，签名命令不会
-写入日志，失败诊断会脱敏已知密钥。宿主 Runner 可用 `FREYA_CODESIGN_TOOL`、`FREYA_XCRUN_TOOL`、
-`FREYA_SIGNTOOL_TOOL`、`FREYA_GPG_TOOL`、`FREYA_CARGO_TOOL` 与 `FREYA_RUSTC_TOOL` 覆盖工具路径。
+`FREYA_GPG_KEY_ID` 指定。凭据与工具路径来自环境变量而不是仓库文件；签名命令不会写入日志，失败诊断
+会脱敏已知密钥。子进程 `cargo`、`rustc` 与辅助工具使用过滤后的环境运行，排除全部 `FREYA_*` 签名
+凭据与无关秘密，同时保留 `PATH`、`HOME`、Locale 与 Cargo/Rust 工具链必需变量；有意的调用方仍可
+显式覆盖环境变量。命令行暴露取决于工具：GPG 密码经 stdin 而不是 argv 传入；`codesign` 接收身份与
+可选 Keychain 路径；`xcrun notarytool` 优先使用 Keychain Profile，其 apple-id/team-id/password 回退
+会把 `--password` 写入 argv（签名主机上的本地进程可见）；`signtool` 优先使用证书存储 Thumbprint
+流程，其 PFX 回退会把 `/f` 与 `/p` 写入 argv；发布工作流的 Keychain 准备步骤会把临时 Keychain/证书
+密码作为参数传给 `security`，仅在该临时 Runner 上可见。临时签名材料会在每个 Job 后清理。宿主
+Runner 可用 `FREYA_CODESIGN_TOOL`、`FREYA_XCRUN_TOOL`、`FREYA_SIGNTOOL_TOOL`、`FREYA_GPG_TOOL`、
+`FREYA_CARGO_TOOL` 与 `FREYA_RUSTC_TOOL` 覆盖工具路径。
 
 `projects/freya-rune` 保持打包资源查找的通用性，不加入 App 专属逻辑。显式 `DesktopConfig` 根与
 `FREYA_PACKAGE_ROOTS` 保持最高优先级；否则组合根先扫描当前工作目录下已存在的 `bundles/`、
@@ -1535,15 +1615,25 @@ macOS App Bundle 的 `Contents/MacOS` 目录时同级的 `Contents/Resources` �
 前提下覆盖该纯解析辅助函数。
 
 `.github/workflows/release.yml` 在推送 `v*` Tag 与手动 `workflow_dispatch`（必需 `version` 输入，
-`allow_unsigned` 默认 `false`）时运行。它使用与 CI 相同的固定 SHA checkout 与 Rust 1.99.1 Toolchain
-Action，仅在写入 Release 的 Job 上申请 `contents: write`（工作流默认保持
-`contents: read`），使用不可
-取消的 Concurrency Group 串行化发布，创建 Draft Release，通过脚本校验版本与 Tag 一致，并行打包并签名
-Linux/macOS/Windows，上传各平台归档、元数据与 Checksum，最后在 Finalize 阶段下载资产、校验并合并排序
-`SHA256SUMS`，为已签名发布可选添加 GPG 签名，然后发布 Release。缺少签名 Secret 或工具时签名路径
-Fail Closed；`allow_unsigned: true` 会显式传入 `--unsigned` 并在各平台元数据中记录 `signed: false`。
-工作流绝不回显秘密值，并在每个 Job 之后清理临时签名材料。所需签名环境变量与本地命令在两份 README
-均有文档；现有 `CI Required` 检查保持不变。
+`allow_unsigned` 默认 `false`）时运行。手动触发通过 Job `if` 守卫限制在受保护默认分支
+`refs/heads/main`；Tag 推送在创建 Draft Release 前校验 Tag 指向已 Checkout 的 `HEAD`
+且该提交是受保护
+`origin/main` 的祖先。它使用与 CI 相同的固定 SHA checkout 与 Rust 1.99.1 Toolchain Action，仅在写入
+Release 的 Job 上申请 `contents: write`（工作流默认保持 `contents: read`），所有 Checkout 设置
+`persist-credentials: false`，将各平台签名 Secret 收窄到对应 Matrix 项，并在每次 `gh release` 调用中
+传入 `--repo "$GITHUB_REPOSITORY"`。其不可取消 Concurrency Group 以解析出的发布 Tag
+（`release-v<version>`）为键，使同一版本的手动触发与 Tag 推送串行执行而非竞争 Draft。Prepare Job 在
+通过脚本校验版本/Tag/`HEAD` 一致后创建 Draft Release；Package Job 在上传前校验各自预期归档、元数据、
+Checksum 与签名状态契约；Finalize Job 下载 Draft 资产并校验三个平台归档（一个 Linux `.tar.gz` 与两个
+`.zip`）、三个带预期签名标记的 `freya-release/v1` 元数据文档、三个平台 Checksum 文件以及合并排序后的
+`SHA256SUMS`（六个预期条目经 `sha256sum --check --strict` 校验）全部存在且一致。默认签名模式校验每个
+平台元数据中已验证的签名标记，要求并校验 Linux 平台的 `.sha256.asc` GPG Checksum 签名（并校验任何已
+上传的 `.sha256.asc`），同时生成合并后的 `SHA256SUMS.asc` GPG 签名；显式未签名手动触发要求
+元数据记录 `signed: false`、拒绝意外签名并完全跳过 GPG。签名路径缺少 Secret 或工具时 Fail Closed；
+`allow_unsigned: true` 会显式传入 `--unsigned` 并在各平台元数据中记录
+`signed: false`。工作流绝不回显
+秘密值，并在每个 Job 之后清理临时签名材料。所需签名环境变量与本地命令在两份 README 均有文档；
+`CI Required` 在不削弱现有检查的前提下加入打包测试 Job。
 
 剩余打包缺口包括平台安装器（`.dmg`/`.pkg`、`.deb`/`.rpm`、`.msi`/NSIS）、自动更新、应用商店分发、
 Lua Package Store 签名/校验、桌面 Package 安装器 UI 与远程 Package Registry Driver。当前打包路径签名
@@ -1559,27 +1649,31 @@ pnpm install
 make setup
 make fmt
 make fmt-check
+make test-package
 make feature-check
 make doc
 make supply-chain
 make ci
 ```
 
-`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试、Clippy、特性检查、Rustdoc
-和 cargo-deny，所有警告均按错误处理。首次克隆后运行 `make setup`，同时安装 JavaScript 工具链
-和固定版本的 cargo-deny。桌面打包与签名使用 `python3 scripts/package_desktop.py --unsigned` 或
-`--require-signing`，其标准库测试通过 `python3 scripts/test_package_desktop.py` 运行。
+`make ci` 是当前完整门禁：格式检查、锁定依赖的 Cargo Check、测试、桌面打包测试、Clippy、与 CI 一致的
+Diff 检查下的特性契约、Rustdoc 以及带相同 Diff 检查的 cargo-deny，所有警告均按错误处理。首次克隆后
+运行 `make setup`，同时安装 JavaScript 工具链和固定版本的 cargo-deny。桌面打包与签名使用
+`python3 scripts/package_desktop.py --unsigned` 或 `--require-signing`，其标准库测试通过
+`python3 scripts/test_package_desktop.py` 或 `make test-package` 运行。
 
 `docs/plans/` 和 `docs/design-notes/` 是忽略的本地工作笔记，不是发布产物或格式门禁输入。
 
 ## 持续集成
 
 GitHub Actions 与本地门禁一致。`CI Required` 是 `main` 的必需检查，聚合格式检查、锁定检查、
-测试、Clippy、Rustdoc、特性与锁文件契约、cargo-deny、Windows/macOS 测试与二进制构建、Rune
-桌面构建与 Headless UI 测试，以及固定 Rust 1.99.1 工具链。
+测试、桌面打包与发布工作流测试、Clippy、Rustdoc、特性与锁文件契约、cargo-deny、Windows/macOS 测试
+与二进制构建、Rune 桌面构建与 Headless UI 测试，以及固定 Rust 1.99.1 工具链。`test` Job 会安装与
+Rune 桌面 Job 相同的 `libxkbcommon0` 与 `libwayland-client0` 运行时库，CI Checkout 均禁用持久化
+凭据。打包契约覆盖 `scripts/package_desktop.py`、其标准库测试以及两个工作流文件。
 
-`.github/workflows/release.yml` 包含用于 Tag 发布的打包与签名 Job，不添加空的前端 Job，也不削弱
-必需的 `CI Required` 检查。平台安装器与后续签名扩展属于其后续实现里程碑。
+`.github/workflows/release.yml` 包含用于 Tag 发布与受保护 `main` 手动触发的打包与签名 Job，不添加空
+的前端 Job，也不削弱必需的 `CI Required` 检查。平台安装器与后续签名扩展属于其后续实现里程碑。
 
 ## 里程碑
 

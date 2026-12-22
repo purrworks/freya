@@ -706,7 +706,7 @@ fn subagent_runs_tool_calls_with_a_loop_grant_and_assembles_prompt_context() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let instance = start_subagent_app(&runtime, vec![echo_tool_plugin(), prompt_section_plugin()]);
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let spec_value = HostValue::map([
         (
             "input".to_owned(),
@@ -1702,6 +1702,75 @@ fn subagent_tracked_history_full_rejects_only_new_submissions_when_all_are_activ
         Ok(record) => panic!("blocker job must be cancelled, got {}", record.state()),
     }
     expect_ok(block_on(runtime.stop_app(&instance)), "stop full app");
+}
+
+#[test]
+fn subagent_fan_out_partial_failure_cancels_earlier_batch_jobs() {
+    let runtime = scripted_runtime_with_job_limits("unused", 2, 1);
+    let instance = start_subagent_app(&runtime, Vec::new());
+    let (blocker_id, blocker_handle) = blocker_job(&runtime, &instance);
+    let fan_out = HostValue::map([
+        ("op".to_owned(), HostValue::String("fan_out".to_owned())),
+        (
+            "specs".to_owned(),
+            HostValue::Array(vec![
+                spec("first fan out", DEFAULT_MODEL),
+                spec("second fan out", DEFAULT_MODEL),
+            ]),
+        ),
+    ]);
+    let reply = service_call(&runtime, &instance, fan_out);
+    assert_failure(&reply, "JOB_FULL", "fan_out partial capacity");
+    let detail = reply
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(HostValue::as_str)
+        .unwrap_or("");
+    assert!(
+        detail.contains("fan_out.specs[2]"),
+        "the failing spec index must be preserved: {reply:?}"
+    );
+
+    // The first submitted batch job must be cancelled best-effort and remain
+    // absent from the subagent tracker.
+    let jobs = expect_ok(runtime.list_jobs(&instance), "list host jobs after fan_out");
+    let cancelled: Vec<&freya_runtime::JobSummary> = jobs
+        .iter()
+        .filter(|job| job.plugin_id().as_str() == SUBAGENT_ID && job.state() == JobState::Cancelled)
+        .collect();
+    assert_eq!(
+        cancelled.len(),
+        1,
+        "the earlier fan_out submission must be cancelled: {jobs:?}"
+    );
+    let first_job = cancelled[0].job_id();
+    assert_ne!(first_job, blocker_id);
+    let record = expect_ok(runtime.job(&first_job), "cancelled fan_out job record");
+    assert_eq!(record.state(), JobState::Cancelled);
+    expect_err(
+        block_on(runtime.wait_job(&first_job)),
+        "cancelled fan_out job wait",
+    );
+
+    let listed = service_call(&runtime, &instance, empty_op("list"));
+    assert_eq!(
+        listed.get("count"),
+        Some(&HostValue::Integer(0)),
+        "{listed:?}"
+    );
+    let status = service_call(
+        &runtime,
+        &instance,
+        id_arguments("status", &first_job.to_string()),
+    );
+    assert_failure(&status, "SUBAGENT_UNKNOWN", "partial fan_out status");
+
+    assert_eq!(runtime.cancel_job(&blocker_id), Ok(true));
+    match block_on(blocker_handle.wait()) {
+        Err(error) => assert_eq!(error.code(), RuntimeErrorCode::JobCancelled),
+        Ok(record) => panic!("blocker job must be cancelled, got {}", record.state()),
+    }
+    expect_ok(block_on(runtime.stop_app(&instance)), "stop fan_out app");
 }
 
 #[test]

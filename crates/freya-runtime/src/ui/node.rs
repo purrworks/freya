@@ -245,6 +245,10 @@ pub enum UiNode {
         label: String,
         /// Opaque token authorizing the button's action.
         action: UiActionToken,
+        /// Optional key of a `text_input` node in the same tree whose current
+        /// controlled draft is attached to the button's action payload as
+        /// `{"value": <draft>}`.
+        draft_input: Option<UiKey>,
         /// Semantic style tokens applied to the button.
         style: UiStyle,
     },

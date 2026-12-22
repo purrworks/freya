@@ -16,7 +16,7 @@ use freya_lua_host::{
     CallContext, CallbackId, Cancellation, HostValue, LuaBackendHookMode,
     LuaBackendHookRegistration, LuaEventMode, LuaEventRegistration, LuaEventScope, LuaHost,
     LuaHostError, LuaHostErrorCode, LuaPromptSectionRegistration, LuaViewRegistration, RealmFuture,
-    RealmHandle,
+    RealmHandle, ValueLimits,
 };
 
 use crate::capability::{CapabilityAuthority, CapabilitySubject};
@@ -24,6 +24,7 @@ use crate::interaction::InteractionCoordinator;
 use crate::jobs::JobCoordinator;
 use crate::lua::package::LuaPackage;
 use crate::lua::tool::{tool_definition, LuaTool, LuaToolSource};
+use crate::runtime::{activation_generation_token, RealmBlockRegistry};
 use crate::ui::{LuaPackageRole, UiCoordinator};
 
 /// The stable adapter name the Lua host reports when it maps one of its
@@ -58,8 +59,10 @@ pub struct LuaPackageRuntime {
     plugin: PluginId,
     generation: Generation,
     base_context: CallContext,
+    value_limits: ValueLimits,
     activation: ActivationHandle,
     active: AtomicBool,
+    realm_blocks: Option<Arc<RealmBlockRegistry>>,
 }
 
 struct LuaRuntimeRegistrations {
@@ -70,6 +73,7 @@ struct LuaRuntimeRegistrations {
     backend_hooks: Vec<LuaBackendHookRegistration>,
     scope_id: ScopeId,
     provider_scope_id: ScopeId,
+    realm_blocks: Option<Arc<RealmBlockRegistry>>,
 }
 
 impl LuaPackageRuntime {
@@ -79,6 +83,7 @@ impl LuaPackageRuntime {
         plugin: PluginId,
         generation: Generation,
         base_context: CallContext,
+        value_limits: ValueLimits,
         activation: ActivationHandle,
     ) -> Self {
         Self {
@@ -90,12 +95,22 @@ impl LuaPackageRuntime {
             backend_hooks: registrations.backend_hooks,
             scope_id: registrations.scope_id,
             provider_scope_id: registrations.provider_scope_id,
+            realm_blocks: registrations.realm_blocks,
             plugin,
             generation,
             base_context,
+            value_limits,
             activation,
             active: AtomicBool::new(true),
         }
+    }
+
+    /// Returns whether this runtime's realm is currently blocked in a
+    /// synchronous cross-realm wait.
+    pub(crate) fn realm_is_blocked(&self) -> bool {
+        self.realm_blocks
+            .as_ref()
+            .is_some_and(|blocks| blocks.is_blocked(&self.plugin))
     }
 
     /// Returns the plugin identity that owns this runtime.
@@ -300,8 +315,11 @@ impl LuaPackageRuntime {
     /// [`LuaHostErrorCode::RealmClosed`], an unknown view reports
     /// [`LuaHostErrorCode::UiViewNotFound`], an unknown action reports
     /// [`LuaHostErrorCode::UiActionNotFound`] and a Lua error or invalid return
-    /// value reports [`LuaHostErrorCode::UiActionFailed`]. All checks happen
-    /// before the realm is touched.
+    /// value reports [`LuaHostErrorCode::UiActionFailed`]. An argument payload
+    /// outside the realm [`ValueLimits`] reports
+    /// [`LuaHostErrorCode::ValueLimitExceeded`] or
+    /// [`LuaHostErrorCode::ValueInvalid`] without running the callback. All
+    /// checks happen before the realm is touched.
     pub fn invoke_ui_action(
         &self,
         view_id: &str,
@@ -332,6 +350,9 @@ impl LuaPackageRuntime {
             }
         };
         if let Err(error) = ensure_uncancelled(context) {
+            return RealmFuture::ready(Err(error));
+        }
+        if let Err(error) = arguments.validate(&self.value_limits) {
             return RealmFuture::ready(Err(error));
         }
         self.realm
@@ -461,6 +482,7 @@ pub struct LuaPluginFactory {
     interaction_coordinator: Option<Arc<InteractionCoordinator>>,
     job_coordinator: Option<Arc<JobCoordinator>>,
     capability_authority: Option<Arc<CapabilityAuthority>>,
+    realm_blocks: Option<Arc<RealmBlockRegistry>>,
     runtime: Arc<Mutex<RuntimeSlot>>,
 }
 
@@ -528,8 +550,15 @@ impl LuaPluginFactory {
             interaction_coordinator: None,
             job_coordinator: None,
             capability_authority: None,
+            realm_blocks: None,
             runtime: Arc::new(Mutex::new(RuntimeSlot::default())),
         }
+    }
+
+    /// Shares the instance's blocked-realm registry with the package runtime.
+    pub(crate) fn with_realm_blocks(mut self, blocks: Arc<RealmBlockRegistry>) -> Self {
+        self.realm_blocks = Some(blocks);
+        self
     }
 
     /// Publishes the package's Lua tools through `source`.
@@ -668,6 +697,7 @@ impl LuaPluginFactory {
             interaction_coordinator: self.interaction_coordinator.clone(),
             job_coordinator: self.job_coordinator.clone(),
             capability_authority: self.capability_authority.clone(),
+            realm_blocks: self.realm_blocks.clone(),
             runtime: Arc::clone(&self.runtime),
         }
     }
@@ -690,6 +720,7 @@ impl PluginFactory for LuaPluginFactory {
             interaction_coordinator: self.interaction_coordinator.clone(),
             job_coordinator: self.job_coordinator.clone(),
             capability_authority: self.capability_authority.clone(),
+            realm_blocks: self.realm_blocks.clone(),
             runtime: Arc::clone(&self.runtime),
             generation: None,
         }))
@@ -717,6 +748,7 @@ struct LuaPlugin {
     interaction_coordinator: Option<Arc<InteractionCoordinator>>,
     job_coordinator: Option<Arc<JobCoordinator>>,
     capability_authority: Option<Arc<CapabilityAuthority>>,
+    realm_blocks: Option<Arc<RealmBlockRegistry>>,
     runtime: Arc<Mutex<RuntimeSlot>>,
     generation: Option<Generation>,
 }
@@ -730,6 +762,7 @@ impl LuaPlugin {
             .base_context
             .clone()
             .with_plugin(plugin_id.as_str())
+            .with_activation_generation(activation_generation_token(generation))
             .with_cancellation(Cancellation::new());
 
         let realm = self
@@ -885,10 +918,12 @@ impl LuaPlugin {
                 backend_hooks: batch.hooks,
                 scope_id,
                 provider_scope_id,
+                realm_blocks: self.realm_blocks.clone(),
             },
             plugin_id.clone(),
             generation,
             base_context.clone(),
+            self.host.limits().value_limits,
             context.activation(),
         ));
         lock(&self.runtime).set(generation, Arc::clone(&runtime));
@@ -1114,6 +1149,15 @@ async fn run_event_callback(
     handler: EventHandlerContext,
     base_context: CallContext,
 ) -> Result<HostValue, KernelError> {
+    if runtime.realm_is_blocked() {
+        return Err(adapter_failure(LuaHostError::new(
+            LuaHostErrorCode::EventRejected,
+            format!(
+                "an event callback for plugin {} would deadlock against its blocked realm",
+                runtime.plugin_id()
+            ),
+        )));
+    }
     let payload = (**envelope.payload()).clone();
     let scope_id = envelope.scope_id();
     let owner = envelope.owner_id();

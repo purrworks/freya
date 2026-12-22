@@ -39,15 +39,17 @@ crates.io 上裸名 `freya` 是一个无关的 GUI 库，因此发布的库 crat
 工作区在 `rust-toolchain.toml` 与 `Cargo.toml` 中固定 Rust 1.99.1，因为 Rune 桌面依赖需要该
 工具链。首次运行 `make setup` 安装 JavaScript 工具链和固定版本的 cargo-deny，再运行
 `make fmt`，使用 `rustfmt` 格式化 Rust，并使用 Prettier 格式化 Markdown。运行 `make fmt-check`
-可以只检查而不修改文件。运行 `make doc` 可以检查 Rustdoc，运行 `make ci` 可以执行当前完整
-门禁：格式检查、锁定依赖的 Cargo Check、测试、Clippy、特性检查、Rustdoc 和 cargo-deny，所有
-警告均按错误处理。
+可以只检查而不修改文件。运行 `make test-package` 可执行标准库桌面打包与发布工作流测试。运行
+`make doc` 可以检查 Rustdoc，运行 `make ci` 可以执行当前完整门禁：格式检查、锁定依赖的 Cargo
+Check、测试、桌面打包测试、Clippy、带 Diff 检查的特性契约、Rustdoc 和 cargo-deny，所有警告均按
+错误处理。
 
 ## 持续集成
 
 每个 Pull Request 都会运行 `CI Required`，该检查也是 `main` 的必需状态。它覆盖本地门禁、
-特性与锁文件契约、cargo-deny、Rune 桌面构建与 Headless 测试、Windows/macOS 测试与二进制构建，
-以及固定 Rust 1.99.1 工具链。
+特性与锁文件契约、cargo-deny、桌面打包与发布工作流测试、Rune 桌面构建与 Headless 测试、
+Windows/macOS 测试与二进制构建，以及固定 Rust 1.99.1 工具链。`test` Job 会安装与桌面 Job 相同
+的 Rune Linux 运行时库，所有工作流 Checkout 均禁用持久化凭据。
 
 ## 桌面打包与发布
 
@@ -88,12 +90,15 @@ python3 scripts/test_package_desktop.py
   元数据；Linux GPG 签名会额外生成 `<checksum-file>.asc`。
 
 打包在不执行 Package 代码的前提下校验仓库 Package 根 `bundles/`、`plugins/` 与 `skills/`：
-Manifest 必须声明 `schema = "manifest/v1"`
-与受限 Lua 入口，拒绝符号链接与特殊文件，排除隐藏与生成本地
-文件（`.DS_Store`、`.env` 等），并对可见的敏感文件（`*.key`、`*.pem`、`*.p12`、`*.pfx` 等）
-Fail Closed。归档生成会归一化时间戳、所有权和权限，使重复运行得到逐字节确定性结果；每个生成的
-归档都会被重新打开，校验必需布局、排序 Checksum，以及不存在路径遍历、链接、重复条目或缺失
-二进制。
+Manifest 必须声明 `schema = "manifest/v1"` 与受限 Lua 入口，拒绝符号链接与特殊文件，在任意嵌套
+层级排除隐藏、本地与生成文件（`.DS_Store`、`.env`、`__pycache__`、`node_modules`、`dist/`、
+`dist-isolation/`、`target/`、`*.pyc`、`*.pyo`、`*.local`、`*.tsbuildinfo`、`*.rs.bk` 等），并对
+可见的敏感文件（`*.key`、`*.pem`、`*.p12`、`*.pfx` 等）Fail Closed。归档生成会归一化时间戳、
+所有权和权限，使重复的未签名（签名前）运行得到逐字节确定性的归档、元数据与 Checksum；平台签名与
+Notarization 会加入时间戳和签名材料，因此已签名产物在两次运行之间会变化。每个生成的归档都会被
+重新打开并 Fail Closed 校验必需布局、排序 Checksum、成员可读性，以及不存在路径遍历、链接、
+特殊设备/FIFO 成员、重复条目或缺失二进制；损坏或截断的归档会以结构化 `ARCHIVE_INVALID` 错误
+失败。
 
 启动时 `freya` 可执行文件优先使用显式 `DesktopConfig` Package 根或 `FREYA_PACKAGE_ROOTS`，其次
 扫描当前工作目录下已存在的 `bundles/`、`plugins/` 与 `skills/` 根；当前目录没有这些根时，最后回退到
@@ -101,17 +106,24 @@ Fail Closed。归档生成会归一化时间戳、所有权和权限，使重复
 可执行文件位于 `Contents/MacOS` 时使用同级的 `Contents/Resources` 目录。所有候选都没有根时，保留
 内嵌 Demo 回退。
 
-签名凭据只来自环境变量，绝不来自仓库文件或命令行，命令失败诊断会脱敏已知签名密钥：
+签名凭据来自环境变量而不是仓库文件，命令失败诊断会脱敏已知签名密钥。子进程 `cargo`、`rustc`
+与辅助工具使用过滤后的环境运行，排除全部 `FREYA_*` 签名凭据与无关秘密，同时保留 `PATH`、`HOME`、
+Locale 与 Cargo/Rust 工具链必需变量。具体命令行暴露取决于工具：GPG 密码经 stdin 传入而不是 argv；
+`codesign` 只接收身份与可选 Keychain 路径；`xcrun notarytool` 优先使用 Keychain Profile（不传密码
+参数），apple-id/team-id/password 回退会把 `--password` 传给 notarytool，签名主机上的本地进程可见；
+`signtool` 优先使用证书存储 Thumbprint 流程，PFX 回退会把 `/f` 与 `/p` 传给 signtool，签名主机上的
+本地进程可见；发布工作流的临时 Keychain 准备步骤会把 Keychain/证书密码作为参数传给 `security`，
+仅在该临时 Runner 上可见。临时签名材料随后会被清理。
 
 - **macOS：** 必须设置 `FREYA_MACOS_SIGN_IDENTITY` 并使用 `codesign`；可用 `FREYA_MACOS_KEYCHAIN`
-  指定 Keychain。可选 Notarization 需要 `FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE`，或同时设置
-  `FREYA_MACOS_NOTARY_APPLE_ID`、`FREYA_MACOS_NOTARY_TEAM_ID` 与
+  指定 Keychain。可选 Notarization 需要 `FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE`（优先，避免密码
+  参数），或同时设置 `FREYA_MACOS_NOTARY_APPLE_ID`、`FREYA_MACOS_NOTARY_TEAM_ID` 与
   `FREYA_MACOS_NOTARY_PASSWORD`；脚本用 `xcrun notarytool` 提交临时归档，用
   `xcrun stapler staple` 装订 Bundle，并用 `xcrun stapler validate` 校验。拒绝 Ad-hoc 身份 `-`。
 - **Windows：** 必须且只能配置 `FREYA_WINDOWS_SIGN_PFX`（搭配
-  `FREYA_WINDOWS_SIGN_PFX_PASSWORD`）或 `FREYA_WINDOWS_SIGN_THUMBPRINT`，并使用 `signtool`；可选
-  `FREYA_WINDOWS_SIGN_TIMESTAMP_URL` 添加 RFC 3161 时间戳。签名使用
-  `signtool verify /pa /all` 校验。
+  `FREYA_WINDOWS_SIGN_PFX_PASSWORD`）或 `FREYA_WINDOWS_SIGN_THUMBPRINT`（优先的证书存储流程，
+  以 `/sha1` 传入），并使用 `signtool`；可选 `FREYA_WINDOWS_SIGN_TIMESTAMP_URL` 添加 RFC 3161
+  时间戳。签名使用 `signtool verify /pa /all` 校验。
 - **Linux：** `FREYA_GPG_KEY_ID` 名称必须指向已导入的 GPG 私钥，可选
   `FREYA_GPG_PASSPHRASE` 经 stdin 传入而不是出现在参数中；GPG 使用 `--armor` 对 Checksum 文件生成
   分离签名并校验该签名。
@@ -120,12 +132,23 @@ Fail Closed。归档生成会归一化时间戳、所有权和权限，使重复
 `FREYA_GPG_TOOL`、`FREYA_CARGO_TOOL` 与 `FREYA_RUSTC_TOOL` 覆盖。
 
 `.github/workflows/release.yml` 在推送 `v*` Tag 以及手动 `workflow_dispatch`（输入 `version` 与
-`allow_unsigned`，默认 `false`）时运行。它首先创建 Draft Release，使用固定 SHA 的 checkout/toolchain
-Action 与 Rust 1.99.1 并行打包 Linux、macOS 与 Windows，接入各平台签名 Secret 并校验每个平台产物，
-随后在 Finalize Job 中下载 Draft 资产，校验并合并排序后的 `SHA256SUMS`，可选使用 GPG 签名合并后的
-Checksum，最后发布 Release。`allow_unsigned` 保持 `false` 时，缺少签名 Secret 或工具会 Fail Closed；
-设为 `true` 时使用 `--unsigned` 运行打包脚本，并在每个平台元数据中记录 `signed: false`。工作流使用的
-仓库 Secret 与变量如下：
+`allow_unsigned`，默认 `false`）时运行。手动触发通过 Job `if` 守卫限制在受保护默认分支
+`refs/heads/main`；Tag 推送在创建 Draft Release 前校验 Tag 提交与 `HEAD` 一致且是受保护
+`origin/main` 的祖先。工作流顶层保持 `contents: read`，仅在写入 Release 的 Job 上授予
+`contents: write`，所有 Checkout 设置
+`persist-credentials: false`，签名 Secret 按平台 Matrix 项收窄，
+每次 `gh release` 调用都传入 `--repo "$GITHUB_REPOSITORY"`。其不可取消 Concurrency Group 以解析出的
+发布 Tag（`release-v<version>`）为键，因此同一版本的手动触发与 Tag 推送会串行执行而不是竞争。工作流
+创建 Draft Release，使用固定 SHA 的 checkout/toolchain Action 与 Rust 1.99.1 并行打包 Linux、macOS
+与 Windows，在上传前校验每个平台预期归档、元数据、Checksum 与签名状态契约，随后在 Finalize Job 中
+下载 Draft 资产，校验三个平台归档（一个 Linux `.tar.gz` 与两个 `.zip`）、三个 `freya-release/v1`
+元数据文件、三个平台 Checksum 文件以及合并排序后的 `SHA256SUMS`（六个条目通过
+`sha256sum --check --strict` 校验）全部存在且一致。默认签名模式下，Finalize 校验每个平台元数据中
+已验证的签名标记，要求并校验 Linux 平台的 `.sha256.asc` GPG Checksum 签名（并校验任何已上传的
+`.sha256.asc`），同时生成合并后的 `SHA256SUMS.asc` GPG 签名；显式未签名发布
+（`allow_unsigned: true`）要求元数据记录 `signed: false`、拒绝意外签名并完全跳过 GPG。签名路径缺少
+签名 Secret 或工具会 Fail Closed；手动触发设置 `allow_unsigned: true` 时会显式传入 `--unsigned`，
+并在每个平台元数据中记录 `signed: false`。工作流使用的仓库 Secret 与变量如下：
 
 - macOS：`FREYA_MACOS_SIGN_IDENTITY`；可选证书导入使用 `FREYA_MACOS_SIGN_CERT_BASE64`、
   `FREYA_MACOS_SIGN_CERT_PASSWORD` 与 `FREYA_MACOS_KEYCHAIN_PASSWORD`；可选 Notarization 变量同上。
@@ -390,8 +413,9 @@ App 时退回内置 Demo 冒烟 App），未配置模型时使用无 Provider �
 以及 App 专属持久 Projection/实时传输仍是后续桌面里程碑。`freya` 桌面可执行文件可
 通过 `scripts/package_desktop.py` 完成本地打包、平台原生签名 Hook 与校验，
 `.github/workflows/release.yml` 则自动发布已签名或显式未签名的 Release；详见
-[桌面打包与发布](#桌面打包与发布)。目标架构见 [docs/architecture.md](docs/architecture.md)，Lua Host
-契约见 [docs/lua-host.md](docs/lua-host.md)。
+[桌面打包与发布](#桌面打包与发布)。目标架构见
+[docs/CN/architecture.md](docs/CN/architecture.md)，Lua Host 契约见
+[docs/CN/lua-host.md](docs/CN/lua-host.md)。
 
 ## 许可证
 

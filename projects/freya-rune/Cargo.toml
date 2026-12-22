@@ -11,14 +11,14 @@ name = "freya"
 path = "src/main.rs"
 
 [dependencies]
-freya-capabilities = { path = "../../crates/freya-capabilities" }
-freya-runtime = { path = "../../crates/freya-runtime" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "b4a3bde47846006ec4731377e66ba614519e0137", default-features = false, features = ["full-runtime", "text-edit", "text-full", "embedded-fonts", "accessibility"] }
+freya-capabilities = { version = "0.1.0", path = "../../crates/freya-capabilities" }
+freya-runtime = { version = "0.1.0", path = "../../crates/freya-runtime" }
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "b4a3bde47846006ec4731377e66ba614519e0137", default-features = false, features = ["full-runtime", "text-edit", "text-full", "embedded-fonts", "accessibility"] }
 
 [dev-dependencies]
 # Adapter tests use the runtime's hidden test-only identity, opaque-token and
 # unavailable-provider runtime constructors; production dependencies stay unchanged.
-freya-runtime = { path = "../../crates/freya-runtime", features = ["test-support"] }
+freya-runtime = { version = "0.1.0", path = "../../crates/freya-runtime", features = ["test-support"] }
 
 [lints]
 workspace = true

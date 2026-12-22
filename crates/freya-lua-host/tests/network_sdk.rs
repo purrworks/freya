@@ -394,7 +394,7 @@ fn network_response_bound_is_enforced_before_returning_to_lua() {
         &realm,
         "return freya.network.request({ host = 'api.example.com', payload = 'x' })",
     ));
-    assert_eq!(error.code(), LuaHostErrorCode::HostFailed);
+    assert_eq!(error.code(), LuaHostErrorCode::NetworkRejected);
     assert!(error.message().contains("byte limit"));
     assert_eq!(dispatcher.calls().len(), 1);
     realm.shutdown();

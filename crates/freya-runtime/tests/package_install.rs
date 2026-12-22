@@ -637,6 +637,83 @@ fn install_limits_bound_files_directories_bytes_paths_and_depth() {
 }
 
 #[test]
+fn install_limits_accept_a_package_at_exact_boundaries_and_reject_hidden_directories() {
+    let directory = TestDirectory::new("limit-boundary");
+    let root = directory.path().join("plugins");
+    expect_ok(fs::create_dir_all(&root), "create package root");
+    let sources = directory.path().join("sources");
+    let manifest = manifest_for("app", "freya.install.boundary", "1.0.0");
+    let entry = "return {}\n";
+    let module = "return { value = 1 }\n";
+    let source = write_source_package(
+        &sources,
+        "boundary",
+        "app",
+        "freya.install.boundary",
+        "1.0.0",
+        entry,
+    );
+    expect_ok(
+        fs::create_dir_all(source.join("host").join("lib")),
+        "create nested module directory",
+    );
+    expect_ok(
+        fs::write(source.join("host").join("lib").join("value.lua"), module),
+        "write nested module",
+    );
+
+    let max_file_bytes = u64::try_from(manifest.len())
+        .unwrap_or(u64::MAX)
+        .max(u64::try_from(entry.len()).unwrap_or(u64::MAX))
+        .max(u64::try_from(module.len()).unwrap_or(u64::MAX));
+    let max_total_bytes =
+        u64::try_from(manifest.len() + entry.len() + module.len()).unwrap_or(u64::MAX);
+    let max_path_bytes = "host/lib/value.lua".len();
+    let limits = PackageInstallLimits::default()
+        .with_max_files(3)
+        .with_max_directories(2)
+        .with_max_file_bytes(max_file_bytes)
+        .with_max_total_bytes(max_total_bytes)
+        .with_max_depth(2)
+        .with_max_path_bytes(max_path_bytes);
+    let store = expect_ok(
+        PackageStore::open_with_limits(&root, limits),
+        "open exact-boundary store",
+    );
+    let installed = expect_ok(
+        store.install_directory(&source),
+        "install exact-boundary package",
+    );
+    assert_eq!(installed.id().as_str(), "freya.install.boundary");
+    assert_no_hidden_entries(&root);
+
+    let hidden_root = directory.path().join("hidden-root");
+    expect_ok(
+        fs::create_dir_all(&hidden_root),
+        "create hidden package root",
+    );
+    let hidden_store = expect_ok(PackageStore::open(&hidden_root), "open hidden-entry store");
+    let hidden_source = write_source_package(
+        &sources,
+        "hidden-directory",
+        "app",
+        "freya.install.hidden-directory",
+        "1.0.0",
+        "return {}\n",
+    );
+    expect_ok(
+        fs::create_dir_all(hidden_source.join("host").join(".hidden")),
+        "create hidden package directory",
+    );
+    let error = expect_install_err(
+        hidden_store.install_directory(&hidden_source),
+        RuntimeErrorCode::PackageInstallInvalid,
+    );
+    assert!(error.message().contains("hidden"), "{error}");
+    assert_no_hidden_entries(&hidden_root);
+}
+
+#[test]
 fn installation_validates_lua_syntax_without_executing_package_code() {
     let directory = TestDirectory::new("no-exec");
     let root = directory.path().join("plugins");

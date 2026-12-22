@@ -76,30 +76,38 @@ local function start_loop(request)
         error = nil,
     }
     records[loop_id] = record
-    record.task = freya.async.spawn(function()
-        local ok, value = pcall(loop.run, request)
-        if ok then
-            if type(value) == "table" and value.stop_reason == "cancelled" then
-                record.state = "cancelled"
-                record.error = value.error or {
-                    code = "LOOP_CANCELLED",
-                    message = "the default loop was cancelled",
-                }
+    local spawn_ok, spawned = pcall(function()
+        return freya.async.spawn(function()
+            local ok, value = pcall(loop.run, request)
+            if ok then
+                if type(value) == "table" and value.stop_reason == "cancelled" then
+                    record.state = "cancelled"
+                    record.error = value.error or {
+                        code = "LOOP_CANCELLED",
+                        message = "the default loop was cancelled",
+                    }
+                else
+                    record.state = "completed"
+                    record.result = value
+                end
             else
-                record.state = "completed"
-                record.result = value
+                local normalized = normalize_error(value, "LOOP_FAILED")
+                if normalized.code == "CANCELLED" or normalized.code == "LOOP_CANCELLED" then
+                    record.state = "cancelled"
+                    normalized.code = "LOOP_CANCELLED"
+                else
+                    record.state = "failed"
+                end
+                record.error = normalized
             end
-        else
-            local normalized = normalize_error(value, "LOOP_FAILED")
-            if normalized.code == "CANCELLED" or normalized.code == "LOOP_CANCELLED" then
-                record.state = "cancelled"
-                normalized.code = "LOOP_CANCELLED"
-            else
-                record.state = "failed"
-            end
-            record.error = normalized
-        end
+        end)
     end)
+    if not spawn_ok then
+        records[loop_id] = nil
+        local normalized = normalize_error(spawned, "LOOP_FAILED")
+        return failure(normalized.code, normalized.message)
+    end
+    record.task = spawned
     return {
         ok = true,
         loop_id = loop_id,

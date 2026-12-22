@@ -885,7 +885,7 @@ fn chat_tool_call_turn_appends_tool_results_and_passes_bounded_history_to_the_ne
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let instance = start_chat(&runtime, vec![echo_tool_plugin()]);
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, CHAT_ID);
     let before = expect_ok_label(runtime.ui_snapshot(&instance), "initial snapshot");
     let reply = chat_command(&runtime, &instance, message_input("use the echo tool"));
     assert_eq!(reply.get("ok"), Some(&HostValue::Bool(true)), "{reply:?}");
@@ -1073,7 +1073,7 @@ fn chat_run_consumes_steer_input_at_the_next_turn_boundary_and_appends_it() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let instance = start_chat(&runtime, vec![echo_tool_plugin()]);
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, CHAT_ID);
     let before = expect_ok_label(runtime.ui_snapshot(&instance), "initial snapshot");
     let handle = expect_ok_label(
         runtime.start_run(&instance, "chat", message_input("start chat")),

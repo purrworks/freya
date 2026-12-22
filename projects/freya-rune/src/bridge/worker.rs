@@ -12,14 +12,14 @@ use freya_runtime::{
     AppInstanceId, ApprovalDecision, HostValue, InteractionResponse, InteractionToken, LuaPackage,
     PendingInteractionSnapshot, RunEventKind, RunEventSequence, RunEventStreamOutcome, RunId,
     RunState, RunSteerReceipt, RunSteerRequest, RuntimeError, RuntimeErrorCode, UiActionRequest,
-    UiSnapshot,
+    UiActionToken, UiSnapshot,
 };
 use rune::AppHandle;
 
 use super::{
-    ActionScope, BridgeDiagnostic, BridgeDriver, BridgeFuture, BridgeStartError, BridgeStatus,
-    BridgeUiState, InteractionUpdate, PresentationUpdate, RunUpdate, SnapshotUpdate, UiActionQueue,
-    MAX_BRIDGE_DIAGNOSTICS,
+    ActionScope, ActionSettlement, BridgeDiagnostic, BridgeDriver, BridgeFuture, BridgeStartError,
+    BridgeStatus, BridgeUiState, InteractionUpdate, PresentationUpdate, RunUpdate, SnapshotUpdate,
+    UiActionQueue, MAX_BRIDGE_DIAGNOSTICS,
 };
 use crate::run::{
     append_bounded_stream_text, validate_run_command, validate_run_input, RunEventEntry,
@@ -109,6 +109,7 @@ struct BridgeOutbox {
     interactions: InteractionUpdate,
     run: RunUpdate,
     diagnostics: VecDeque<BridgeDiagnostic>,
+    settled_actions: Vec<ActionSettlement>,
     scheduled: bool,
 }
 
@@ -259,6 +260,11 @@ impl BridgeOutbox {
         self.diagnostics.push_back(diagnostic);
     }
 
+    fn push_settled_action(&mut self, token: UiActionToken, succeeded: bool) {
+        self.settled_actions
+            .push(ActionSettlement { token, succeeded });
+    }
+
     fn drain(&mut self) -> PresentationUpdate {
         self.scheduled = false;
         PresentationUpdate {
@@ -267,6 +273,7 @@ impl BridgeOutbox {
             interactions: mem::take(&mut self.interactions),
             run: mem::replace(&mut self.run, RunUpdate::None),
             diagnostics: self.diagnostics.drain(..).collect(),
+            settled_actions: mem::take(&mut self.settled_actions),
         }
     }
 }
@@ -283,20 +290,12 @@ enum OperationOutcome {
         instance: AppInstanceId,
         result: Result<(), RuntimeError>,
     },
-    Action {
-        instance: Option<AppInstanceId>,
-        result: Result<(), RuntimeError>,
-    },
 }
 
 enum OperationFuture {
     Start(BridgeFuture<Result<AppInstanceId, RuntimeError>>),
     Stop {
         instance: AppInstanceId,
-        future: BridgeFuture<Result<(), RuntimeError>>,
-    },
-    Action {
-        instance: Option<AppInstanceId>,
         future: BridgeFuture<Result<(), RuntimeError>>,
     },
 }
@@ -314,17 +313,14 @@ impl OperationFuture {
                         result,
                     })
             }
-            Self::Action { instance, future } => {
-                future
-                    .as_mut()
-                    .poll(context)
-                    .map(|result| OperationOutcome::Action {
-                        instance: instance.clone(),
-                        result,
-                    })
-            }
         }
     }
+}
+
+struct ActionOperation {
+    instance: Option<AppInstanceId>,
+    token: UiActionToken,
+    future: BridgeFuture<Result<(), RuntimeError>>,
 }
 
 struct RunDelta {
@@ -375,6 +371,7 @@ struct BridgeWorker<S: BridgeUiState> {
     wait_future: Option<BridgeFuture<Result<UiSnapshot, RuntimeError>>>,
     interaction_wait: Option<BridgeFuture<Result<PendingInteractionSnapshot, RuntimeError>>>,
     operation: Option<OperationFuture>,
+    action: Option<ActionOperation>,
     run: Option<ActiveRun>,
 }
 
@@ -397,6 +394,7 @@ impl<S: BridgeUiState> BridgeWorker<S> {
             wait_future: None,
             interaction_wait: None,
             operation: None,
+            action: None,
             run: None,
         }
     }
@@ -408,28 +406,42 @@ impl<S: BridgeUiState> BridgeWorker<S> {
             if self.wake.is_shutdown() {
                 break;
             }
+            let mut progressed = false;
 
             if let Some(operation) = self.operation.as_mut() {
                 let mut context = Context::from_waker(&waker);
-                match operation.poll(&mut context) {
-                    Poll::Ready(outcome) => {
-                        self.operation = None;
-                        self.finish_operation(outcome);
+                if let Poll::Ready(outcome) = operation.poll(&mut context) {
+                    self.operation = None;
+                    self.finish_operation(outcome);
+                    progressed = true;
+                }
+            }
+
+            let action_outcome = match self.action.as_mut() {
+                Some(action) => {
+                    let mut context = Context::from_waker(&waker);
+                    Some(action.future.as_mut().poll(&mut context))
+                }
+                None => None,
+            };
+            if let Some(Poll::Ready(result)) = action_outcome {
+                if let Some(action) = self.action.take() {
+                    self.finish_action(action.instance, action.token, result);
+                    progressed = true;
+                }
+            }
+
+            if self.operation.is_none() {
+                match self.command_rx.try_recv() {
+                    Ok(command) => {
+                        self.handle_command(command);
+                        progressed = true;
                     }
-                    Poll::Pending => thread::park(),
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
                 }
-                continue;
             }
 
-            match self.command_rx.try_recv() {
-                Ok(command) => {
-                    self.handle_command(command);
-                    continue;
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
-            }
-
-            if self.active.is_some() {
+            if self.active.is_some() && self.operation.is_none() {
                 if self.wait_future.is_none() {
                     if let Some(active) = self.active.as_ref() {
                         let seen_revision = active.last_revision.unwrap_or(u64::MAX);
@@ -470,25 +482,19 @@ impl<S: BridgeUiState> BridgeWorker<S> {
 
             if let Some(wait_future) = self.wait_future.as_mut() {
                 let mut context = Context::from_waker(&waker);
-                match wait_future.as_mut().poll(&mut context) {
-                    Poll::Ready(result) => {
-                        self.wait_future = None;
-                        self.finish_snapshot_wait(result);
-                        continue;
-                    }
-                    Poll::Pending => {}
+                if let Poll::Ready(result) = wait_future.as_mut().poll(&mut context) {
+                    self.wait_future = None;
+                    self.finish_snapshot_wait(result);
+                    progressed = true;
                 }
             }
 
             if let Some(interaction_wait) = self.interaction_wait.as_mut() {
                 let mut context = Context::from_waker(&waker);
-                match interaction_wait.as_mut().poll(&mut context) {
-                    Poll::Ready(result) => {
-                        self.interaction_wait = None;
-                        self.finish_interaction_wait(result);
-                        continue;
-                    }
-                    Poll::Pending => {}
+                if let Poll::Ready(result) = interaction_wait.as_mut().poll(&mut context) {
+                    self.interaction_wait = None;
+                    self.finish_interaction_wait(result);
+                    progressed = true;
                 }
             }
 
@@ -504,7 +510,7 @@ impl<S: BridgeUiState> BridgeWorker<S> {
                     run.event_wait = None;
                 }
                 self.finish_run_event_wait(result);
-                continue;
+                progressed = true;
             }
 
             let completion_outcome = match self.run.as_mut().and_then(|run| run.completion.as_mut())
@@ -520,19 +526,25 @@ impl<S: BridgeUiState> BridgeWorker<S> {
                     run.completion = None;
                 }
                 self.finish_run_completion(result);
-                continue;
+                progressed = true;
             }
 
             self.prune_finished_run();
 
-            if let Some(request) = self.actions.try_take_current() {
-                self.start_action(request);
-                continue;
+            if self.operation.is_none() && self.action.is_none() {
+                if let Some(request) = self.actions.try_take_current() {
+                    self.start_action(request);
+                    progressed = true;
+                }
             }
 
+            if progressed {
+                continue;
+            }
             thread::park();
         }
         self.operation = None;
+        self.action = None;
         self.wait_future = None;
         self.interaction_wait = None;
         self.run = None;
@@ -838,17 +850,20 @@ impl<S: BridgeUiState> BridgeWorker<S> {
     }
 
     fn start_action(&mut self, request: UiActionRequest) {
-        self.wait_future = None;
+        let token = request.token();
         let instance = self.active.as_ref().map(|active| active.id.clone());
         let future = self.driver.dispatch_ui_action(request);
-        self.operation = Some(OperationFuture::Action { instance, future });
+        self.action = Some(ActionOperation {
+            instance,
+            token,
+            future,
+        });
     }
 
     fn finish_operation(&mut self, outcome: OperationOutcome) {
         match outcome {
             OperationOutcome::Start(result) => self.finish_start(result),
             OperationOutcome::Stop { instance, result } => self.finish_stop(instance, result),
-            OperationOutcome::Action { instance, result } => self.finish_action(instance, result),
         }
     }
 
@@ -971,25 +986,149 @@ impl<S: BridgeUiState> BridgeWorker<S> {
         }
     }
 
-    fn finish_action(&mut self, instance: Option<AppInstanceId>, result: Result<(), RuntimeError>) {
-        let error = match result {
-            Ok(()) => return,
-            Err(error) => error,
+    fn finish_action(
+        &mut self,
+        instance: Option<AppInstanceId>,
+        token: UiActionToken,
+        result: Result<(), RuntimeError>,
+    ) {
+        let active_id = self.active.as_ref().map(|active| active.id.clone());
+        match (&instance, &active_id) {
+            (Some(action_instance), Some(current)) if action_instance == current => {}
+            (None, None) => {
+                // No instance was active when this action was dispatched; its
+                // rejection diagnostic still belongs on the UI without
+                // touching any instance state.
+                match result {
+                    Err(error) => self.publish(|outbox| {
+                        outbox.push_diagnostic(BridgeDiagnostic::action_failed(None, &error));
+                        outbox.push_settled_action(token, false);
+                    }),
+                    Ok(()) => self.publish(|outbox| outbox.push_settled_action(token, true)),
+                }
+                return;
+            }
+            _ => {
+                // The instance was stopped or replaced while this action was in
+                // flight; its outcome is fenced and must not touch the new state.
+                return;
+            }
+        }
+        let active_id = match active_id {
+            Some(active) => active,
+            None => return,
         };
-        let gone = is_instance_gone(&error);
-        if gone && self.active.is_some() {
-            self.active = None;
-            self.run = None;
-            self.interaction_wait = None;
-            self.actions.set_scope(ActionScope::idle());
-            self.publish(|outbox| {
-                outbox.set_idle();
-                outbox.push_diagnostic(BridgeDiagnostic::action_failed(instance, &error));
-            });
-        } else {
-            self.publish(|outbox| {
-                outbox.push_diagnostic(BridgeDiagnostic::action_failed(instance, &error));
-            });
+        match result {
+            Err(error) => {
+                let gone = is_instance_gone(&error);
+                if gone {
+                    self.active = None;
+                    self.run = None;
+                    self.interaction_wait = None;
+                    self.wait_future = None;
+                    self.actions.set_scope(ActionScope::idle());
+                    self.publish(|outbox| {
+                        outbox.set_idle();
+                        outbox.push_diagnostic(BridgeDiagnostic::action_failed(instance, &error));
+                        outbox.push_settled_action(token, false);
+                    });
+                } else {
+                    self.publish(|outbox| {
+                        outbox.push_diagnostic(BridgeDiagnostic::action_failed(instance, &error));
+                        outbox.push_settled_action(token, false);
+                    });
+                }
+            }
+            Ok(()) => {
+                let previous_revision = self.active.as_ref().and_then(|a| a.last_revision);
+                let snapshot = match self.driver.ui_snapshot(&active_id) {
+                    Ok(snapshot) if snapshot.instance_id() == &active_id => Some(snapshot),
+                    Ok(_) => {
+                        self.publish(|outbox| {
+                            outbox.push_diagnostic(BridgeDiagnostic::snapshot_failed(
+                                active_id.clone(),
+                                None,
+                                "the post-action snapshot belongs to another app instance",
+                            ));
+                            outbox.push_settled_action(token, false);
+                        });
+                        return;
+                    }
+                    Err(error) if is_instance_gone(&error) => {
+                        self.active = None;
+                        self.run = None;
+                        self.interaction_wait = None;
+                        self.wait_future = None;
+                        self.actions.set_scope(ActionScope::idle());
+                        self.publish(|outbox| {
+                            outbox.set_idle();
+                            outbox
+                                .push_diagnostic(BridgeDiagnostic::action_failed(instance, &error));
+                            outbox.push_settled_action(token, false);
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        self.publish(|outbox| {
+                            outbox.push_diagnostic(BridgeDiagnostic::snapshot_failed(
+                                active_id.clone(),
+                                Some(error.code()),
+                                error.message(),
+                            ));
+                            outbox.push_settled_action(token, false);
+                        });
+                        return;
+                    }
+                };
+                let snapshot = match snapshot {
+                    Some(snapshot) => snapshot,
+                    None => return,
+                };
+                let advanced =
+                    previous_revision.is_none_or(|revision| snapshot.revision() > revision);
+                if !advanced {
+                    let render_failed = match self.driver.ui_render_failures(&active_id) {
+                        Ok(failures) => failures.into_iter().next(),
+                        Err(error) if is_instance_gone(&error) => {
+                            self.active = None;
+                            self.run = None;
+                            self.interaction_wait = None;
+                            self.wait_future = None;
+                            self.actions.set_scope(ActionScope::idle());
+                            self.publish(|outbox| {
+                                outbox.set_idle();
+                                outbox.push_diagnostic(BridgeDiagnostic::action_failed(
+                                    instance, &error,
+                                ));
+                                outbox.push_settled_action(token, false);
+                            });
+                            return;
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some(failure) = render_failed {
+                        self.publish(|outbox| {
+                            outbox.push_diagnostic(BridgeDiagnostic::action_render_failed(
+                                Some(active_id.clone()),
+                                &failure,
+                            ));
+                            outbox.push_settled_action(token, false);
+                        });
+                    } else {
+                        self.publish(|outbox| outbox.push_settled_action(token, true));
+                    }
+                    return;
+                }
+                if let Some(active) = self.active.as_mut() {
+                    active.last_revision = Some(snapshot.revision());
+                }
+                self.actions
+                    .set_scope(ActionScope::running(&active_id, Some(snapshot.revision())));
+                self.publish(|outbox| {
+                    outbox.set_snapshot(snapshot);
+                    outbox.push_settled_action(token, true);
+                });
+            }
         }
     }
 

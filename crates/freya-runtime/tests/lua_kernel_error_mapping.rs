@@ -4,6 +4,7 @@
 mod common;
 mod support;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use freya_kernel::{
@@ -103,11 +104,21 @@ fn invalid_lua_syntax_keeps_the_lua_code_and_message_inside_the_load_failure() {
 
 #[test]
 fn a_missing_package_file_keeps_the_io_code_and_path() {
+    static NEXT_MISSING_PACKAGE: AtomicU64 = AtomicU64::new(1);
     let kernel = Kernel::new();
     let scope = expect_ok(kernel.scope().create_child(ScopeVisibility::Inherit));
+    let counter = NEXT_MISSING_PACKAGE.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir()
-        .join("freya-lua-host-missing-package")
+        .join(format!(
+            "freya-lua-host-missing-package-{}-{counter}",
+            std::process::id()
+        ))
         .join("init.lua");
+    assert!(
+        !path.exists(),
+        "the missing package path must be fresh: {}",
+        path.display()
+    );
     let package =
         LuaPackage::new("lua.missing", "1.0.0").with_source(PackageSource::file(path.clone()));
 

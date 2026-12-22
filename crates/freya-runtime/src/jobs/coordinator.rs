@@ -39,7 +39,7 @@
 //! data only and never grant authority; every operation revalidates live
 //! runtime state.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -367,10 +367,12 @@ struct JobTable {
     queue: VecDeque<JobId>,
     terminal: BTreeMap<JobId, JobRecord>,
     terminal_order: VecDeque<JobId>,
-    /// Highest revoked activation generation per plugin. Any late submission
-    /// bound to that generation or an older one is rejected, so a delayed
-    /// activation cannot register a job after its revocation effect ran.
-    revoked_generations: BTreeMap<PluginId, Generation>,
+    /// Exact revoked activation generations per plugin. A late submission bound
+    /// to one of these generations is rejected, so a delayed activation cannot
+    /// register a job after its revocation effect ran. A failed staged reload
+    /// rollback tombstones only its own generation and never affects the
+    /// still-serving previous generation.
+    revoked_generations: BTreeMap<PluginId, BTreeSet<Generation>>,
     closed: bool,
 }
 
@@ -428,12 +430,10 @@ impl JobCoordinator {
                 "the app instance job table is closed and rejects new jobs",
             ));
         }
-        if let Some(revoked) = state.revoked_generations.get(&plugin) {
-            if generation <= *revoked {
-                return Err(job_rejected(format!(
-                    "plugin {plugin} generation {generation} is revoked and cannot submit jobs"
-                )));
-            }
+        if state.is_revoked(&plugin, generation) {
+            return Err(job_rejected(format!(
+                "plugin {plugin} generation {generation} is revoked and cannot submit jobs"
+            )));
         }
         if state.active.len() >= self.limits.max_active_jobs {
             return Err(RuntimeError::new(
@@ -869,8 +869,10 @@ impl JobCoordinator {
     /// Queued work is dropped (releasing its realm callback), running work is
     /// cancelled through its token and settles cancellation when its task
     /// unwinds, waiters wake with [`RuntimeErrorCode::JobCancelled`], and no
-    /// active or retained terminal record of that generation remains. Later
-    /// submissions for the revoked generation or older are rejected.
+    /// active or retained terminal record of that generation remains. The
+    /// revoked generation is tombstoned exactly: later submissions for that
+    /// generation are rejected, while an older still-serving generation stays
+    /// untouched when a failed staged reload rolls back a newer generation.
     pub(crate) fn revoke_plugin_generation(
         &self,
         plugin: &PluginId,
@@ -878,20 +880,16 @@ impl JobCoordinator {
         reason: &str,
     ) {
         let mut state = lock(&self.state);
-        let previous = state.revoked_generations.get(plugin).copied();
-        if previous.is_none_or(|current| generation > current) {
-            let _previous = state.revoked_generations.insert(plugin.clone(), generation);
-        }
-        let revoked = state
+        let _inserted = state
             .revoked_generations
-            .get(plugin)
-            .copied()
-            .unwrap_or(generation);
+            .entry(plugin.clone())
+            .or_default()
+            .insert(generation);
         let affected: Vec<JobId> = state
             .active
             .iter()
             .filter(|(_, entry)| {
-                entry.record.plugin_id() == plugin && entry.record.generation() <= revoked
+                entry.record.plugin_id() == plugin && entry.record.generation() == generation
             })
             .map(|(job_id, _)| *job_id)
             .collect();
@@ -901,7 +899,7 @@ impl JobCoordinator {
         let stale: Vec<JobId> = state
             .terminal
             .iter()
-            .filter(|(_, record)| record.plugin_id() == plugin && record.generation() <= revoked)
+            .filter(|(_, record)| record.plugin_id() == plugin && record.generation() == generation)
             .map(|(job_id, _)| *job_id)
             .collect();
         for job_id in stale {
@@ -1040,7 +1038,7 @@ impl JobTable {
     fn is_revoked(&self, plugin: &PluginId, generation: Generation) -> bool {
         self.revoked_generations
             .get(plugin)
-            .is_some_and(|revoked| generation <= *revoked)
+            .is_some_and(|revoked| revoked.contains(&generation))
     }
 
     fn retain_terminal(&mut self, record: JobRecord, max_retained: usize) {

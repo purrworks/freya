@@ -17,9 +17,17 @@ pub struct UiLimits {
     pub max_children: usize,
     /// Maximum UTF-8 byte length of any single string in a tree.
     ///
-    /// This applies to node keys, labels, text content and option values and
-    /// labels.
+    /// This applies to node keys, labels, text content, input values,
+    /// placeholders, action names, option values and labels, selected values
+    /// and image asset handles.
     pub max_text_bytes: usize,
+    /// Maximum total UTF-8 bytes of all retained strings in one tree.
+    ///
+    /// Every node key, label, text, input value, placeholder, action name,
+    /// option value and label, selected value and image asset handle counts
+    /// once toward this whole-tree budget, so many individually valid strings
+    /// cannot make the owned Rust tree expansion unbounded.
+    pub max_total_text_bytes: usize,
     /// Maximum number of options one select node may declare.
     pub max_options: usize,
     /// Maximum number of action references one tree may contain.
@@ -45,6 +53,7 @@ impl UiLimits {
             || self.max_nodes == 0
             || self.max_children == 0
             || self.max_text_bytes == 0
+            || self.max_total_text_bytes == 0
             || self.max_options == 0
             || self.max_actions == 0
             || self.max_assets == 0
@@ -65,6 +74,7 @@ impl Default for UiLimits {
             max_nodes: 4096,
             max_children: 256,
             max_text_bytes: 65_536,
+            max_total_text_bytes: 4 * 1024 * 1024,
             max_options: 256,
             max_actions: 256,
             max_assets: 32,

@@ -431,36 +431,43 @@ end
 
 local function extract_send_message(arguments)
     if arguments == nil then
-        return state.draft, true
+        return state.draft, true, nil, nil, false
     end
     if type(arguments) ~= "table" then
-        return nil, false, "CHAT_INVALID_REQUEST", "send expects a table or null"
+        return nil, false, "CHAT_INVALID_REQUEST", "send expects a table or null", false
     end
     for key in pairs(arguments) do
         if key ~= "value" and key ~= "message" then
-            return nil, false, "CHAT_INVALID_REQUEST", "send contains an unknown field"
+            return nil, false, "CHAT_INVALID_REQUEST", "send contains an unknown field", false
         end
     end
     if arguments.value ~= nil and arguments.message ~= nil then
-        return nil, false, "CHAT_INVALID_REQUEST", "send must not provide both value and message"
+        return nil, false, "CHAT_INVALID_REQUEST", "send must not provide both value and message", false
     end
     local raw = arguments.message
+    local from_value = false
     if raw == nil then
         raw = arguments.value
+        from_value = arguments.value ~= nil
     end
     if raw == nil then
-        return state.draft, true
+        return state.draft, true, nil, nil, false
     end
     if type(raw) ~= "string" then
-        return nil, false, "CHAT_INVALID_REQUEST", "the chat message must be a string"
+        return nil, false, "CHAT_INVALID_REQUEST", "the chat message must be a string", false
     end
-    return raw, false
+    -- A declared draft-input button sends the current controlled draft as
+    -- `value`; the accepted turn consumes it and any rejection keeps it.
+    return raw, from_value, nil, nil, from_value
 end
 
 local function handle_send_action(arguments)
-    local raw, consume_draft, code, detail = extract_send_message(arguments)
+    local raw, consume_draft, code, detail, from_value = extract_send_message(arguments)
     if raw == nil then
         return fail_status(code, detail, false)
+    end
+    if from_value then
+        state.draft = raw
     end
     local message, message_code, message_detail = check_message(raw)
     if message == nil then

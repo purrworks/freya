@@ -122,6 +122,14 @@ impl LuaBackendHookMode {
 /// registrations outside the range fail closed with `REGISTRATION_INVALID`.
 pub const MAX_REGISTRATION_PRIORITY: i64 = 1_000_000;
 
+/// Maximum number of staged registrations one package entry load may record.
+///
+/// The bound covers every staged registration kind together: services,
+/// commands, tools, UI views, UI actions, event subscriptions, prompt sections
+/// and backend hooks. Exceeding it rejects the load with
+/// `REGISTRATION_INVALID` and rolls back the staged batch and its callbacks.
+pub const MAX_REGISTRATIONS_PER_LOAD: usize = 256;
+
 /// One named callback registration recorded during a package entry load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LuaCallbackRegistration {
@@ -242,4 +250,18 @@ pub struct LuaRegistrations {
     pub views: Vec<LuaViewRegistration>,
     /// UI actions registered with `freya.ui.action`.
     pub actions: Vec<LuaUiActionRegistration>,
+}
+
+impl LuaRegistrations {
+    /// Returns the total number of staged registrations across every kind.
+    pub fn registration_count(&self) -> usize {
+        self.services.len()
+            + self.events.len()
+            + self.prompt_sections.len()
+            + self.hooks.len()
+            + self.tools.len()
+            + self.commands.len()
+            + self.views.len()
+            + self.actions.len()
+    }
 }

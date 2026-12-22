@@ -106,6 +106,7 @@ fn app_context(runtime: &Runtime, instance: &AppInstanceId) -> CallContext {
         .with_app(APP_ID)
         .with_instance(instance.as_str())
         .with_plugin(app.plugin_id().as_str())
+        .with_activation_generation(app.generation().to_string())
 }
 
 fn run_context(runtime: &Runtime, instance: &AppInstanceId, run: &RunId) -> CallContext {

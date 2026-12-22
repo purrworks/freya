@@ -1693,6 +1693,157 @@ fn event_log_json_codec_round_trips_closed_kinds_and_rejects_invalid_records() {
 }
 
 #[test]
+fn event_log_json_codec_and_recovery_reject_over_deep_json_without_stack_overflow() {
+    let codec = EventLogJsonCodec::new();
+    let deep_array = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    let error = expect_error(codec.decode(&deep_array), "deep JSON record");
+    assert_eq!(error.code(), RuntimeErrorCode::EventLogInvalid);
+    assert!(
+        error.message().contains("nesting"),
+        "the nesting reason was lost: {}",
+        error.message()
+    );
+
+    let deep_payload_record = format!(
+        "{{\"version\":\"eventlog/v1\",\"event_id\":1,\"instance_id\":\"{}\",\"stream_id\":\"deep\",\"sequence\":1,\"kind\":\"message\",\"payload\":{}{}}}",
+        instance(1).as_str(),
+        "[".repeat(100_000),
+        "]".repeat(100_000)
+    );
+    assert!(
+        deep_payload_record.len() <= EventLogJsonCodec::MAX_RECORD_BYTES,
+        "the deep test record must fit the documented line bound"
+    );
+    let error = expect_error(
+        codec.decode(&deep_payload_record),
+        "deep payload JSON record",
+    );
+    assert_eq!(error.code(), RuntimeErrorCode::EventLogInvalid);
+    assert!(
+        error.message().contains("nesting"),
+        "the nesting reason was lost: {}",
+        error.message()
+    );
+
+    let instance_id = instance(1);
+    let stream_id = stream("deep");
+    let mut payload = HostValue::Null;
+    for _ in 0..ValueLimits::default().max_depth {
+        payload = HostValue::Array(vec![payload]);
+    }
+    let nested_entry = stored_entry(
+        1,
+        &instance_id,
+        &stream_id,
+        1,
+        EventLogKind::Message(MessageEvent::new(payload)),
+    );
+    let encoded = expect_ok(codec.encode(&nested_entry), "encode bounded nested payload");
+    assert_eq!(
+        expect_ok(codec.decode(&encoded), "decode bounded nested payload"),
+        nested_entry,
+        "payloads within the value depth limit must still round-trip"
+    );
+
+    let temp = TempRoot::new("deep-json");
+    let log_path = temp.path().join(FileEventLogStore::FILE_NAME);
+    {
+        let service = match EventLogService::open_file(temp.path(), default_limits()) {
+            Ok(service) => service,
+            Err(error) => panic!("open baseline for deep JSON: {error}"),
+        };
+        expect_ok(
+            service.append(&instance_id, &stream_id, sample_message()),
+            "baseline append",
+        );
+    }
+    append_raw(&log_path, &format!("{deep_payload_record}\n"));
+    let error = expect_error(
+        EventLogService::open_file(temp.path(), default_limits()),
+        "recover log with deep JSON line",
+    );
+    assert_eq!(error.code(), RuntimeErrorCode::EventLogInvalid);
+    assert!(
+        error.message().contains("nesting"),
+        "the nesting reason was lost during recovery: {}",
+        error.message()
+    );
+}
+
+#[test]
+fn event_log_payloads_enforce_whole_value_budgets_consistently() {
+    let value_limits = ValueLimits {
+        max_total_values: 3,
+        max_total_string_bytes: 4,
+        ..ValueLimits::default()
+    };
+    let codec = match EventLogJsonCodec::with_value_limits(value_limits) {
+        Ok(codec) => codec,
+        Err(error) => panic!("codec with whole-value budgets: {error}"),
+    };
+    let instance_id = instance(1);
+    let stream_id = stream("budget");
+    let too_many_values = stored_entry(
+        1,
+        &instance_id,
+        &stream_id,
+        1,
+        EventLogKind::Message(MessageEvent::new(HostValue::Array(vec![
+            HostValue::Null,
+            HostValue::Null,
+            HostValue::Null,
+        ]))),
+    );
+    expect_code(
+        codec.encode(&too_many_values),
+        RuntimeErrorCode::EventLogInvalid,
+        "encode total value budget",
+    );
+    let too_many_bytes = stored_entry(
+        2,
+        &instance_id,
+        &stream_id,
+        2,
+        EventLogKind::Message(MessageEvent::new(HostValue::String("hello".to_owned()))),
+    );
+    expect_code(
+        codec.encode(&too_many_bytes),
+        RuntimeErrorCode::EventLogInvalid,
+        "encode total string byte budget",
+    );
+    let limits = match EventLogLimits::new(value_limits, 8, 4, 8, 16) {
+        Ok(limits) => limits,
+        Err(error) => panic!("event log limits with whole-value budgets: {error}"),
+    };
+    let service = match EventLogService::in_memory_with_limits(limits) {
+        Ok(service) => service,
+        Err(error) => panic!("service with whole-value budgets: {error}"),
+    };
+    expect_code(
+        service.append(
+            &instance_id,
+            &stream_id,
+            EventLogKind::Message(MessageEvent::new(HostValue::Array(vec![
+                HostValue::Null,
+                HostValue::Null,
+                HostValue::Null,
+            ]))),
+        ),
+        RuntimeErrorCode::EventLogInvalid,
+        "append total value budget",
+    );
+    expect_code(
+        service.append(
+            &instance_id,
+            &stream_id,
+            EventLogKind::Message(MessageEvent::new(HostValue::String("hello".to_owned()))),
+        ),
+        RuntimeErrorCode::EventLogInvalid,
+        "append total string byte budget",
+    );
+}
+
+#[test]
 fn event_log_vocabulary_stays_generic_without_chat_or_agent_kinds() {
     let spellings: Vec<&str> = sample_kinds().iter().map(EventLogKind::as_str).collect();
     assert_eq!(spellings.len(), 6);

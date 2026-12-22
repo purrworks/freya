@@ -3,9 +3,10 @@
 //! These tests drive the public `freya_runtime::package` discovery APIs with
 //! deterministic temporary package roots. They assert deterministic owned
 //! results, canonical roots and confined entries, package-root module
-//! confinement, fail-closed layout/manifest/duplicate/symlink/stray-file
-//! errors, manifest binding without code execution, capability declarations
-//! that never grant authority and non-launchable plugin and skill packages.
+//! confinement, fail-closed layout/manifest/duplicate/symlink/stray-file/hidden
+//! entry/shared tree-bound errors, manifest binding without code execution,
+//! capability declarations that never grant authority and non-launchable
+//! plugin and skill packages.
 
 mod support;
 
@@ -972,5 +973,265 @@ fn discovery_rejects_oversized_root_readmes_and_lua_sources_before_loading_them(
     assert!(
         error.message().contains("byte file limit"),
         "oversized Lua source must be rejected by the bounded read: {error}"
+    );
+}
+
+#[test]
+fn discovery_rejects_hidden_entries_inside_package_trees() {
+    let directory = TestDirectory::new("hidden-entries");
+    let hidden_file_root = directory.path().join("hidden-file-root");
+    let hidden_file_package = write_package(
+        &hidden_file_root,
+        "app",
+        &app_manifest("freya.test.hidden-file", "Hidden File"),
+        "return {}\n",
+    );
+    expect_ok(
+        fs::write(hidden_file_package.join(".secret"), "hidden"),
+        "write hidden file",
+    );
+    let error = expect_package_err(
+        discover_packages(&[hidden_file_root]),
+        RuntimeErrorCode::PackageLayoutInvalid,
+    );
+    assert!(
+        error.message().contains("hidden"),
+        "a hidden package file must be rejected by discovery: {error}"
+    );
+
+    let hidden_directory_root = directory.path().join("hidden-directory-root");
+    let hidden_directory_package = write_package(
+        &hidden_directory_root,
+        "app",
+        &app_manifest("freya.test.hidden-directory", "Hidden Directory"),
+        "return {}\n",
+    );
+    expect_ok(
+        fs::create_dir_all(hidden_directory_package.join("host").join(".hidden")),
+        "create hidden directory",
+    );
+    expect_ok(
+        fs::write(
+            hidden_directory_package
+                .join("host")
+                .join(".hidden")
+                .join("module.lua"),
+            "return {}\n",
+        ),
+        "write hidden directory module",
+    );
+    let error = expect_package_err(
+        discover_packages(&[hidden_directory_root]),
+        RuntimeErrorCode::PackageLayoutInvalid,
+    );
+    assert!(
+        error.message().contains("hidden"),
+        "a hidden package directory must be rejected by discovery: {error}"
+    );
+}
+
+#[test]
+fn discovery_rejects_package_trees_beyond_the_shared_install_limits() {
+    let directory = TestDirectory::new("tree-limits");
+
+    let file_count_root = directory.path().join("file-count-root");
+    let file_count_package = write_package(
+        &file_count_root,
+        "app",
+        &app_manifest("freya.test.too-many-files", "Too Many Files"),
+        "return {}\n",
+    );
+    for index in 0..(PackageInstallLimits::DEFAULT_MAX_FILES - 1) {
+        expect_ok(
+            fs::write(
+                file_count_package
+                    .join("host")
+                    .join(format!("mod{index:03}.lua")),
+                "return\n",
+            ),
+            "write package module",
+        );
+    }
+    let error = expect_package_err(
+        discover_packages(&[file_count_root]),
+        RuntimeErrorCode::PackageLayoutInvalid,
+    );
+    assert!(
+        error.message().contains(&format!(
+            "maximum of {} files",
+            PackageInstallLimits::DEFAULT_MAX_FILES
+        )),
+        "an oversized package file count must be rejected: {error}"
+    );
+
+    let directory_count_root = directory.path().join("directory-count-root");
+    let directory_count_package = write_package(
+        &directory_count_root,
+        "app",
+        &app_manifest("freya.test.too-many-directories", "Too Many Directories"),
+        "return {}\n",
+    );
+    for index in 0..PackageInstallLimits::DEFAULT_MAX_DIRECTORIES {
+        expect_ok(
+            fs::create_dir_all(
+                directory_count_package
+                    .join("host")
+                    .join(format!("dir{index:02}")),
+            ),
+            "create package directory",
+        );
+    }
+    let error = expect_package_err(
+        discover_packages(&[directory_count_root]),
+        RuntimeErrorCode::PackageLayoutInvalid,
+    );
+    assert!(
+        error.message().contains(&format!(
+            "maximum of {} directories",
+            PackageInstallLimits::DEFAULT_MAX_DIRECTORIES
+        )),
+        "an oversized package directory count must be rejected: {error}"
+    );
+
+    let depth_root = directory.path().join("depth-root");
+    let depth_package = write_package(
+        &depth_root,
+        "app",
+        &app_manifest("freya.test.too-deep", "Too Deep"),
+        "return {}\n",
+    );
+    let mut nested = depth_package.join("host");
+    for index in 0..PackageInstallLimits::DEFAULT_MAX_DEPTH {
+        nested = nested.join(format!("d{index:02}"));
+        expect_ok(fs::create_dir_all(&nested), "create nested directory");
+    }
+    let error = expect_package_err(
+        discover_packages(&[depth_root]),
+        RuntimeErrorCode::PackageLayoutInvalid,
+    );
+    assert!(
+        error.message().contains(&format!(
+            "maximum depth of {}",
+            PackageInstallLimits::DEFAULT_MAX_DEPTH
+        )),
+        "an oversized package depth must be rejected: {error}"
+    );
+
+    let path_root = directory.path().join("path-root");
+    let path_package = write_package(
+        &path_root,
+        "app",
+        &app_manifest("freya.test.path-too-long", "Path Too Long"),
+        "return {}\n",
+    );
+    let long_first = "a".repeat(255);
+    let long_second = "b".repeat(255);
+    expect_ok(
+        fs::create_dir_all(path_package.join(&long_first).join(&long_second)),
+        "create long path directories",
+    );
+    expect_ok(
+        fs::write(
+            path_package
+                .join(&long_first)
+                .join(&long_second)
+                .join("c.lua"),
+            "return {}\n",
+        ),
+        "write long path module",
+    );
+    let error = expect_package_err(
+        discover_packages(&[path_root]),
+        RuntimeErrorCode::PackageLayoutInvalid,
+    );
+    assert!(
+        error.message().contains(&format!(
+            "{} byte path limit",
+            PackageInstallLimits::DEFAULT_MAX_PATH_BYTES
+        )),
+        "an oversized package path must be rejected: {error}"
+    );
+
+    let total_bytes_root = directory.path().join("total-bytes-root");
+    let total_bytes_package = write_package(
+        &total_bytes_root,
+        "app",
+        &app_manifest("freya.test.too-many-bytes", "Too Many Bytes"),
+        "return {}\n",
+    );
+    let file_limit = match usize::try_from(PackageInstallLimits::DEFAULT_MAX_FILE_BYTES) {
+        Ok(limit) => limit,
+        Err(_) => panic!("the package file byte limit must fit usize on this target"),
+    };
+    let large_source = format!(
+        "-- {}\nreturn\n",
+        "a".repeat(file_limit - "-- \nreturn\n".len())
+    );
+    assert_eq!(large_source.len(), file_limit);
+    for name in ["large-a.lua", "large-b.lua", "large-c.lua", "large-d.lua"] {
+        expect_ok(
+            fs::write(total_bytes_package.join("host").join(name), &large_source),
+            "write large Lua source",
+        );
+    }
+    let error = expect_package_err(
+        discover_packages(&[total_bytes_root]),
+        RuntimeErrorCode::PackageLayoutInvalid,
+    );
+    assert!(
+        error.message().contains(&format!(
+            "{} byte total limit",
+            PackageInstallLimits::DEFAULT_MAX_TOTAL_BYTES
+        )),
+        "an oversized package byte total must be rejected: {error}"
+    );
+}
+
+#[test]
+fn discovery_accepts_package_trees_at_the_default_structural_bounds() {
+    let directory = TestDirectory::new("tree-boundary");
+    let root = directory.path().join("boundary-root");
+    let package_root = write_package(
+        &root,
+        "boundary",
+        &app_manifest("freya.test.boundary", "Boundary"),
+        "return {}\n",
+    );
+
+    // `host` is depth 1. A chain of fifteen directories reaches depth 16.
+    let mut nested = package_root.join("host");
+    for index in 1..PackageInstallLimits::DEFAULT_MAX_DEPTH {
+        nested = nested.join(format!("d{index:02}"));
+        expect_ok(
+            fs::create_dir_all(&nested),
+            "create boundary depth directory",
+        );
+    }
+    // `host`, the fifteen chain directories and forty-eight siblings make 64.
+    let extra_directories =
+        PackageInstallLimits::DEFAULT_MAX_DIRECTORIES - PackageInstallLimits::DEFAULT_MAX_DEPTH;
+    for index in 0..extra_directories {
+        expect_ok(
+            fs::create_dir_all(package_root.join("host").join(format!("extra{index:02}"))),
+            "create boundary sibling directory",
+        );
+    }
+    // `app.toml` and `host/init.lua` plus 254 modules make 256 files.
+    let extra_files = PackageInstallLimits::DEFAULT_MAX_FILES - 2;
+    for index in 0..extra_files {
+        expect_ok(
+            fs::write(
+                package_root.join("host").join(format!("mod{index:03}.lua")),
+                "return\n",
+            ),
+            "write boundary module",
+        );
+    }
+
+    let discovered = expect_ok(discover_packages(&[root]), "discover boundary package");
+    assert_eq!(discovered.packages().len(), 1);
+    assert_eq!(
+        discovered.packages()[0].id().as_str(),
+        "freya.test.boundary"
     );
 }

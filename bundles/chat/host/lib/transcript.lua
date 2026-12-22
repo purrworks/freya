@@ -34,26 +34,29 @@ local ROLE_TONES = {
     status = "muted",
 }
 
+-- Reserves the three-byte ellipsis inside max_bytes and cuts only at a valid
+-- UTF-8 boundary, so the result never splits a multi-byte character. Bounds of
+-- three bytes or fewer return only ellipsis bytes instead of an invalid prefix.
 function M.truncate_utf8(text, max_bytes)
+    if max_bytes <= 0 then
+        return ""
+    end
     if #text <= max_bytes then
         return text
     end
-    if max_bytes <= 3 then
-        return string.sub(text, 1, max_bytes)
+    local ellipsis = "..."
+    if max_bytes <= #ellipsis then
+        return string.sub(ellipsis, 1, max_bytes)
     end
-    local limit = max_bytes - 3
-    local index = limit
-    while index > 0 do
-        local byte = string.byte(text, index)
-        if byte < 0x80 then
-            return string.sub(text, 1, index) .. "..."
+    local limit = max_bytes - #ellipsis
+    while limit > 0 do
+        local next_byte = string.byte(text, limit + 1)
+        if next_byte == nil or next_byte < 0x80 or next_byte >= 0xC0 then
+            break
         end
-        if byte >= 0xC0 then
-            return string.sub(text, 1, index - 1) .. "..."
-        end
-        index = index - 1
+        limit = limit - 1
     end
-    return "..."
+    return string.sub(text, 1, limit) .. ellipsis
 end
 
 function M.new_store()
@@ -315,6 +318,7 @@ function M.render_tree(state)
                                 key = "send-button",
                                 label = "Send",
                                 action = "send",
+                                draft_input = "composer-input",
                                 style = { variant = "primary" },
                             },
                             {

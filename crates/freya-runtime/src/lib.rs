@@ -17,7 +17,8 @@
 //! trees, snapshots, opaque action tokens
 //! and limits are defined in the [`ui`] module, and [`UiTree::from_host_value`]
 //! converts and validates a Lua [`HostValue`] tree fail-closed against those
-//! limits. Bounded local UI image assets are registered by the host through
+//! limits, including the whole-tree retained text byte budget. Bounded local UI
+//! image assets are registered by the host through
 //! [`RuntimeHandle::register_local_ui_asset`] and resolved for Lua through the
 //! capability-checked `freya.ui.asset` seam; validated image nodes carry owned
 //! bounded [`UiAsset`] pixels inside committed snapshots. Each app instance owns one runtime UI coordinator over a
@@ -30,9 +31,11 @@
 //! revoked, unloaded and stopped tokens are rejected. [`RuntimeHandle::ui_snapshot`]
 //! returns an owned snapshot, [`RuntimeHandle::wait_ui_snapshot`] parks without
 //! polling until the revision changes or the instance stops, and
-//! [`RuntimeHandle::dispatch_ui_action`] authorizes an opaque token before
+//! [`RuntimeHandle::dispatch_ui_action`] authorizes an opaque token and validates
+//! the action payload iteratively against the runtime value limits before
 //! invoking the owning package's Lua action on its realm owner thread and
-//! re-rendering the affected view. The versioned `run/v1` interaction protocol
+//! re-rendering the affected view; invalid payloads are rejected with
+//! [`RuntimeErrorCode::UiActionRejected`] without running Lua. The versioned `run/v1` interaction protocol
 //! DTOs, generic run states, steer requests and receipts with per-run input
 //! sequences, and transient run events with per-run event sequences are
 //! defined in the [`run_protocol`] module. Each active run owns a bounded FIFO
@@ -292,15 +295,16 @@ pub use extensions::{
     PROMPT_SECTION_PROTOCOL_VERSION, SCOPED_EVENT_PROTOCOL_VERSION,
 };
 pub use freya_lua_host::{
-    CallContext, Cancellation, HostDispatcher, HostInteractionRequest, HostJobRequest,
-    HostLlmRequest, HostLlmResponse, HostLogLevel, HostLogRecord, HostNetworkRequest,
-    HostProcessOutput, HostProcessRequest, HostProcessSandbox, HostStorageEntry, HostStorageScope,
-    HostToolCall, HostValue, LuaHostError, LuaHostErrorCode, LuaViewRegistration, PackageSource,
-    RealmLimits, RealmTrustMode, ValueLimits, MAX_NETWORK_HOST_BYTES, MAX_NETWORK_PAYLOAD_BYTES,
-    MAX_NETWORK_RESPONSE_BYTES, MAX_NETWORK_TIMEOUT_MS, MAX_PROCESS_ARGUMENTS,
-    MAX_PROCESS_ARGUMENT_BYTES, MAX_PROCESS_PROGRAM_BYTES, MAX_PROCESS_STDERR_BYTES,
-    MAX_PROCESS_STDOUT_BYTES, MAX_PROCESS_TIMEOUT_MS, MAX_STORAGE_KEY_BYTES,
-    MAX_STORAGE_LIST_ENTRIES, MAX_STORAGE_PREFIX_BYTES, MAX_STORAGE_VALUE_BYTES,
+    CallContext, CallPrincipal, Cancellation, HostDispatcher, HostInteractionRequest,
+    HostJobRequest, HostLlmRequest, HostLlmResponse, HostLogLevel, HostLogRecord,
+    HostNetworkRequest, HostProcessOutput, HostProcessRequest, HostProcessSandbox,
+    HostStorageEntry, HostStorageScope, HostToolCall, HostValue, LuaHostError, LuaHostErrorCode,
+    LuaViewRegistration, PackageSource, RealmLimits, RealmTrustMode, ValueLimits,
+    MAX_NETWORK_HOST_BYTES, MAX_NETWORK_PAYLOAD_BYTES, MAX_NETWORK_RESPONSE_BYTES,
+    MAX_NETWORK_TIMEOUT_MS, MAX_PROCESS_ARGUMENTS, MAX_PROCESS_ARGUMENT_BYTES,
+    MAX_PROCESS_PROGRAM_BYTES, MAX_PROCESS_STDERR_BYTES, MAX_PROCESS_STDOUT_BYTES,
+    MAX_PROCESS_TIMEOUT_MS, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_LIST_ENTRIES,
+    MAX_STORAGE_PREFIX_BYTES, MAX_STORAGE_VALUE_BYTES,
 };
 pub use identity::{AppInstanceId, RunId};
 pub use interaction::{

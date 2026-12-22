@@ -26,10 +26,21 @@ confidence-threshold = 0.8
 ignore = true
 
 [bans]
-multiple-versions = "warn"
-wildcards = "allow"
+# The locked graph currently resolves one version per crate, so duplicates are
+# denied; a future legitimate duplicate requires an explicit reviewed exception
+# rather than accumulating silently.
+multiple-versions = "deny"
+# Workspace path dependencies and the pinned Rune git dependency declare exact
+# version requirements; path-only or unversioned dependencies are rejected.
+wildcards = "deny"
 highlight = "all"
-workspace-default-features = "allow"
+# Inter-workspace dependencies must opt out of default features explicitly.
+workspace-default-features = "deny"
+# Deliberate exception: transitive dependencies pulled by Rune, purr-kit and
+# common ecosystem crates (serde, tokio, syn, libc and others) enable their own
+# default features, and a workspace cannot disable defaults on transitive
+# dependencies. Direct workspace dependency feature contracts are enforced by
+# `workspace-default-features`, scripts/check_features.py and cargo tree.
 external-default-features = "allow"
 allow-workspace = true
 
@@ -37,7 +48,6 @@ allow-workspace = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
-
-[sources.allow-org]
-github = ["anomalyco"]
+# Allow only the pinned Rune repository URL instead of an entire GitHub org.
+# scripts/check_features.py additionally pins the exact resolved revision.
+allow-git = ["https://github.com/anomalyco/rune"]

@@ -6,9 +6,12 @@
 //! otherwise holds only package directories. Each package directory must
 //! contain `app.toml` as a regular file at its root, parse and validate as
 //! `manifest/v1`, resolve its declared entry inside the canonical package root
-//! as a `.lua` regular file, contain no symlink or unsupported entry anywhere
-//! and hold only readable, syntactically valid Lua 5.4 text files. Package ids
-//! must be unique across every configured root.
+//! as a `.lua` regular file, contain no symlink, hidden entry, duplicate-name
+//! entry name or unsupported entry anywhere and hold only readable,
+//! syntactically valid Lua 5.4 text files within the shared package tree
+//! bounds (`PackageInstallLimits`: file count, directory count, per-file and
+//! total bytes, relative path length and depth). Package ids must be unique
+//! across every configured root.
 //!
 //! The scan returns owned descriptors carrying the validated manifest, the
 //! canonical package root, the resolved entry path and the manifest-bound
@@ -20,11 +23,11 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use freya_lua_host::validate_lua_source;
-
 use crate::error::{RuntimeError, RuntimeErrorCode};
 use crate::lua::LuaPackage;
 use crate::manifest::{PackageId, PackageKind, PackageManifest, ResolvedEntryPath};
+
+use super::install::{walk_package_tree, PackageInstallLimits};
 
 /// File name of the package manifest at a package root.
 pub const PACKAGE_MANIFEST_FILE: &str = "app.toml";
@@ -35,14 +38,13 @@ pub const PACKAGE_ROOT_README: &str = "README.md";
 /// Repository package root directory names under a repository root.
 pub const REPOSITORY_PACKAGE_ROOTS: [&str; 3] = ["bundles", "plugins", "skills"];
 
-/// Maximum bytes read from one discovered root README or Lua source.
+/// Maximum bytes read from one discovered root README.
 ///
 /// Discovery never reads a package text file without a bound. The bound matches
 /// `PackageInstallLimits::DEFAULT_MAX_FILE_BYTES` so a package the local store
 /// would reject is also rejected by discovery instead of being loaded into
-/// host memory.
-const MAX_DISCOVERED_TEXT_FILE_BYTES: u64 =
-    super::install::PackageInstallLimits::DEFAULT_MAX_FILE_BYTES;
+/// host memory; package tree files use the same bound in the shared walker.
+const MAX_DISCOVERED_TEXT_FILE_BYTES: u64 = PackageInstallLimits::DEFAULT_MAX_FILE_BYTES;
 
 /// One package found and validated during discovery.
 ///
@@ -157,10 +159,13 @@ pub fn repository_package_roots(
 /// be a real package directory. Empty roots are valid and yield no packages.
 /// Every discovered manifest must parse and validate as `manifest/v1`, its
 /// entry must resolve to a `.lua` regular file confined to the canonical
-/// package root, the package tree must contain no symlink, special entry or
-/// invalid Lua 5.4 source, no discovered root README or Lua source may exceed
-/// `PackageInstallLimits::DEFAULT_MAX_FILE_BYTES` (discovery reads them with
-/// that hard bound), and package ids must be unique across all roots.
+/// package root, and the package tree must satisfy the same bounded walker and
+/// hidden-entry policy as local installation: no symlink, hidden or duplicate
+/// entry name, special or unsupported entry, no invalid Lua 5.4 source, and no
+/// file, directory, per-file byte, total byte, relative path or depth limit
+/// exceeded (`PackageInstallLimits` defaults). Discovery reads a root README
+/// with the same per-file byte bound, and package ids must be unique across all
+/// roots.
 ///
 /// Discovery executes no package code and grants no capability.
 ///
@@ -168,11 +173,11 @@ pub fn repository_package_roots(
 ///
 /// Returns [`RuntimeErrorCode::PackageRootInvalid`] for a missing, unreadable,
 /// non-directory or symlink package root, [`RuntimeErrorCode::PackageLayoutInvalid`]
-/// for a stray root file, missing manifest file, symlink or unsupported package
-/// entry, non-`.lua` entry or unreadable/invalid Lua source,
-/// [`RuntimeErrorCode::PackageDuplicate`] for a duplicate package id, and the
-/// manifest parser's `MANIFEST_*` failures for malformed, unsupported or
-/// escaping manifests and entries.
+/// for a stray root file, hidden package entry, missing manifest file, symlink
+/// or unsupported package entry, non-`.lua` entry, package tree limit or
+/// unreadable/invalid Lua source, [`RuntimeErrorCode::PackageDuplicate`] for a
+/// duplicate package id, and the manifest parser's `MANIFEST_*` failures for
+/// malformed, unsupported or escaping manifests and entries.
 pub fn discover_packages(roots: &[PathBuf]) -> Result<DiscoveredPackages, RuntimeError> {
     let mut canonical_roots = Vec::with_capacity(roots.len());
     let mut packages: BTreeMap<PackageId, DiscoveredPackage> = BTreeMap::new();
@@ -223,10 +228,12 @@ pub fn discover_repository_packages(
 ///
 /// This is the same validation [`discover_packages`] applies to a package
 /// directory: a real non-symlink directory, a strict `manifest/v1` `app.toml`
-/// at its root, a confined `.lua` entry, no symlink or unsupported tree entry
-/// and syntactically valid Lua 5.4 sources throughout the tree. The runtime
-/// hot reload path uses it to re-read a changed on-disk package root before
-/// mounting the new generation, so an invalid tree never reaches the Lua host.
+/// at its root, a confined `.lua` entry, no symlink, hidden or unsupported tree
+/// entry, syntactically valid Lua 5.4 sources throughout the tree and the shared
+/// `PackageInstallLimits` file, directory, byte, path and depth bounds. The
+/// runtime hot reload path uses it to re-read a changed on-disk package root
+/// before mounting the new generation, so an invalid tree never reaches the
+/// Lua host.
 pub(crate) fn validate_package_directory(
     package_root: &Path,
 ) -> Result<DiscoveredPackage, RuntimeError> {
@@ -258,8 +265,19 @@ fn discover_package(package_root: &Path) -> Result<DiscoveredPackage, RuntimeErr
             manifest.entry().as_str()
         )));
     }
-    let lua_sources = scan_package_tree(&canonical_root)?;
-    if !lua_sources.iter().any(|source| source == entry.as_path()) {
+    let tree = walk_package_tree(
+        &canonical_root,
+        &PackageInstallLimits::default(),
+        RuntimeErrorCode::PackageLayoutInvalid,
+    )?;
+    let entry_relative = entry.as_path().strip_prefix(&canonical_root).map_err(|_| {
+        layout_invalid(format!(
+            "package entry `{}` resolves outside package root `{}`",
+            manifest.entry().as_str(),
+            canonical_root.display()
+        ))
+    })?;
+    if !tree.files.iter().any(|source| source == entry_relative) {
         return Err(layout_invalid(format!(
             "package `{}` entry `{}` is not a regular Lua source under the package root",
             canonical_root.display(),
@@ -398,56 +416,6 @@ fn read_package_root(canonical_root: &Path) -> Result<Vec<PathBuf>, RuntimeError
         )));
     }
     Ok(directories)
-}
-
-fn scan_package_tree(package_root: &Path) -> Result<Vec<PathBuf>, RuntimeError> {
-    let mut pending = vec![package_root.to_path_buf()];
-    let mut sources = Vec::new();
-    while let Some(directory) = pending.pop() {
-        let entries = read_directory_sorted(&directory, false)?;
-        for entry in entries {
-            let path = entry.path();
-            let file_type = entry.file_type().map_err(|error| {
-                layout_invalid(format!(
-                    "package entry `{}` could not be inspected: {error}",
-                    path.display()
-                ))
-            })?;
-            if file_type.is_symlink() {
-                return Err(layout_invalid(format!(
-                    "package `{}` contains symlink `{}`; package sources must stay regular files inside the package root",
-                    package_root.display(),
-                    path.display()
-                )));
-            }
-            if file_type.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if file_type.is_file() {
-                if path.extension().and_then(|value| value.to_str()) == Some("lua") {
-                    let description = format!("package `{}` Lua source", package_root.display());
-                    let source = read_bounded_text_file(&path, &description)?;
-                    validate_lua_source(&source).map_err(|error| {
-                        layout_invalid(format!(
-                            "package `{}` Lua source `{}` is invalid: {error}",
-                            package_root.display(),
-                            path.display()
-                        ))
-                    })?;
-                    sources.push(path);
-                }
-                continue;
-            }
-            return Err(layout_invalid(format!(
-                "package `{}` contains unsupported entry `{}`",
-                package_root.display(),
-                path.display()
-            )));
-        }
-    }
-    sources.sort();
-    Ok(sources)
 }
 
 fn read_directory_sorted(

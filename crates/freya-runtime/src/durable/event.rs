@@ -605,7 +605,44 @@ pub(super) fn validate_payload(
     value: &HostValue,
     limits: &ValueLimits,
 ) -> Result<(), RuntimeError> {
-    validate_payload_at(label, value, limits, 0)
+    let mut budget = PayloadBudget::default();
+    validate_payload_at(label, value, limits, 0, &mut budget)
+}
+
+#[derive(Default)]
+struct PayloadBudget {
+    values: usize,
+    string_bytes: usize,
+}
+
+impl PayloadBudget {
+    fn charge_value(&mut self, label: &str, limits: &ValueLimits) -> Result<(), RuntimeError> {
+        self.values = self.values.saturating_add(1);
+        if self.values > limits.max_total_values {
+            return Err(event_log_invalid(format!(
+                "{label} exceeds {} total values",
+                limits.max_total_values
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_string(
+        &mut self,
+        label: &str,
+        text: &str,
+        limits: &ValueLimits,
+    ) -> Result<(), RuntimeError> {
+        validate_payload_string(label, text, limits)?;
+        self.string_bytes = self.string_bytes.saturating_add(text.len());
+        if self.string_bytes > limits.max_total_string_bytes {
+            return Err(event_log_invalid(format!(
+                "{label} exceeds {} total string bytes",
+                limits.max_total_string_bytes
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn validate_payload_at(
@@ -613,7 +650,9 @@ fn validate_payload_at(
     value: &HostValue,
     limits: &ValueLimits,
     depth: usize,
+    budget: &mut PayloadBudget,
 ) -> Result<(), RuntimeError> {
+    budget.charge_value(label, limits)?;
     match value {
         HostValue::Null | HostValue::Bool(_) | HostValue::Integer(_) => Ok(()),
         HostValue::Float(number) => {
@@ -625,7 +664,7 @@ fn validate_payload_at(
                 )))
             }
         }
-        HostValue::String(text) => validate_payload_string(label, text, limits),
+        HostValue::String(text) => budget.charge_string(label, text, limits),
         HostValue::Array(items) => {
             if depth >= limits.max_depth {
                 return Err(event_log_invalid(format!(
@@ -640,7 +679,7 @@ fn validate_payload_at(
                 )));
             }
             for item in items {
-                validate_payload_at(label, item, limits, depth + 1)?;
+                validate_payload_at(label, item, limits, depth + 1, budget)?;
             }
             Ok(())
         }
@@ -658,8 +697,9 @@ fn validate_payload_at(
                 )));
             }
             for (key, item) in entries {
-                validate_payload_string(label, key, limits)?;
-                validate_payload_at(label, item, limits, depth + 1)?;
+                budget.charge_value(label, limits)?;
+                budget.charge_string(label, key, limits)?;
+                validate_payload_at(label, item, limits, depth + 1, budget)?;
             }
             Ok(())
         }

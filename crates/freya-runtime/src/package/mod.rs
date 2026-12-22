@@ -7,7 +7,8 @@
 //! - [`discover_packages`] and [`discover_repository_packages`] scan
 //!   configured package roots deterministically, parse and validate each
 //!   `manifest/v1` [`PackageManifest`](crate::manifest::PackageManifest),
-//!   confine each entry under its canonical package root, reject symlink,
+//!   confine each entry under its canonical package root, apply the shared
+//!   bounded package tree walker and hidden-entry policy, reject symlink,
 //!   stray-file, layout, duplicate and malformed package states fail-closed
 //!   and bind each manifest into a runtime
 //!   [`LuaPackage`](crate::LuaPackage);

@@ -20,8 +20,13 @@ on:
 permissions:
   contents: read
 
+# Manual dispatches resolve to the same `release-v<version>` group as the
+# matching tag push, so a dispatch and a tag push for one version serialize
+# instead of racing the draft release and its assets.
 concurrency:
-  group: release-${{ github.ref }}
+  group:
+    release-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) ||
+    github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -34,6 +39,11 @@ env:
 jobs:
   prepare:
     name: Prepare release
+    # Manual release dispatch is restricted to the protected default branch.
+    # Tag pushes are admitted here and checked for reachability from main below.
+    if:
+      github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref ==
+      'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -46,20 +56,40 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: 1.99.1
-      - name: Resolve release version and signing policy
+      - name: Resolve release version, protected-branch ancestry and signing policy
         id: release
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ inputs.version }}
           ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
           set -euo pipefail
           python=python3
           command -v python3 >/dev/null 2>&1 || python=python
+          # Checkout keeps persist-credentials disabled, so use gh's credential
+          # helper for the one read-only fetch of the protected default branch.
+          git -c credential.helper='!gh auth git-credential' fetch --no-tags origin \
+            "+refs/heads/main:refs/remotes/origin/main"
+          if ! git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
+            echo "::error::could not resolve protected default branch origin/main" >&2
+            exit 1
+          fi
+          head_commit="$(git rev-parse HEAD)"
+          main_commit="$(git rev-parse refs/remotes/origin/main)"
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::workflow_dispatch release runs are restricted to refs/heads/main (got $GITHUB_REF)" >&2
+              exit 1
+            fi
+            if [ "$head_commit" != "$main_commit" ]; then
+              echo "::error::workflow_dispatch HEAD $head_commit does not match current protected main $main_commit" >&2
+              exit 1
+            fi
             version="$INPUT_VERSION"
             if [ -z "$version" ]; then
               echo "::error::workflow_dispatch requires a version input" >&2
@@ -75,12 +105,20 @@ jobs:
                 exit 1
                 ;;
             esac
+            tag_commit="$(git rev-list -n 1 "refs/tags/$tag")"
+            if [ "$tag_commit" != "$head_commit" ]; then
+              echo "::error::tag $tag points to $tag_commit, not checked out HEAD $head_commit" >&2
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main; then
+              echo "::error::tag $tag commit $tag_commit is not reachable from protected main $main_commit" >&2
+              exit 1
+            fi
           fi
           if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
             tag_commit="$(git rev-list -n 1 "refs/tags/$tag")"
-            head_commit="$(git rev-parse HEAD)"
             if [ "$tag_commit" != "$head_commit" ]; then
-              echo "::error::tag $tag points to $tag_commit, not $head_commit" >&2
+              echo "::error::tag $tag points to $tag_commit, not checked out HEAD $head_commit" >&2
               exit 1
             fi
           fi
@@ -121,15 +159,18 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::release $TAG already exists; refusing to overwrite it" >&2
             exit 1
           fi
-          gh release create "$TAG" --draft --title "Freya $TAG" --target "$GITHUB_SHA" --generate-notes
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "Freya $TAG" --target "$GITHUB_SHA" --generate-notes
 
   package:
     name: Package (${{ matrix.platform }})
     needs: prepare
+    if:
+      github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref ==
+      'refs/heads/main')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
@@ -146,6 +187,8 @@ jobs:
             platform: windows
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: 1.99.1
@@ -193,6 +236,8 @@ jobs:
           python=python3
           command -v python3 >/dev/null 2>&1 || python=python
           CERT_BASE64="$CERT_BASE64" CERT_PATH="$p12" "$python" -c 'import base64, os, pathlib; pathlib.Path(os.environ["CERT_PATH"]).write_bytes(base64.b64decode(os.environ["CERT_BASE64"]))'
+          # `security` requires the keychain/certificate passwords as arguments on
+          # this ephemeral runner; the temporary keychain and p12 are deleted below.
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
@@ -205,10 +250,15 @@ jobs:
         shell: bash
         env:
           PFX_BASE64: ${{ secrets.FREYA_WINDOWS_SIGN_PFX_BASE64 }}
+          THUMBPRINT: ${{ secrets.FREYA_WINDOWS_SIGN_THUMBPRINT }}
         run: |
           set -euo pipefail
+          if [ -n "$THUMBPRINT" ]; then
+            echo "Using FREYA_WINDOWS_SIGN_THUMBPRINT from the certificate store; PFX import is skipped."
+            exit 0
+          fi
           if [ -z "$PFX_BASE64" ]; then
-            echo "No FREYA_WINDOWS_SIGN_PFX_BASE64 secret is configured; using FREYA_WINDOWS_SIGN_THUMBPRINT from the certificate store."
+            echo "No FREYA_WINDOWS_SIGN_PFX_BASE64 secret is configured; the packaging step will fail closed."
             exit 0
           fi
           pfx="$RUNNER_TEMP/freya-signing.pfx"
@@ -247,27 +297,40 @@ jobs:
       - name: Package and sign desktop release
         shell: bash
         env:
-          FREYA_MACOS_SIGN_IDENTITY: ${{ secrets.FREYA_MACOS_SIGN_IDENTITY }}
-          FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE }}
-          FREYA_MACOS_NOTARY_APPLE_ID: ${{ secrets.FREYA_MACOS_NOTARY_APPLE_ID }}
-          FREYA_MACOS_NOTARY_TEAM_ID: ${{ secrets.FREYA_MACOS_NOTARY_TEAM_ID }}
-          FREYA_MACOS_NOTARY_PASSWORD: ${{ secrets.FREYA_MACOS_NOTARY_PASSWORD }}
-          FREYA_WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.FREYA_WINDOWS_SIGN_PFX_PASSWORD }}
-          FREYA_WINDOWS_SIGN_THUMBPRINT: ${{ secrets.FREYA_WINDOWS_SIGN_THUMBPRINT }}
-          FREYA_WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.FREYA_WINDOWS_SIGN_TIMESTAMP_URL }}
-          FREYA_GPG_KEY_ID: ${{ secrets.FREYA_GPG_KEY_ID }}
-          FREYA_GPG_PASSPHRASE: ${{ secrets.FREYA_GPG_PASSPHRASE }}
+          UNSIGNED: ${{ needs.prepare.outputs.unsigned }}
+          FREYA_MACOS_SIGN_IDENTITY:
+            ${{ matrix.platform == 'macos' && secrets.FREYA_MACOS_SIGN_IDENTITY || '' }}
+          FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE:
+            ${{ matrix.platform == 'macos' && secrets.FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE || '' }}
+          FREYA_MACOS_NOTARY_APPLE_ID:
+            ${{ matrix.platform == 'macos' && secrets.FREYA_MACOS_NOTARY_APPLE_ID || '' }}
+          FREYA_MACOS_NOTARY_TEAM_ID:
+            ${{ matrix.platform == 'macos' && secrets.FREYA_MACOS_NOTARY_TEAM_ID || '' }}
+          FREYA_MACOS_NOTARY_PASSWORD:
+            ${{ matrix.platform == 'macos' && secrets.FREYA_MACOS_NOTARY_PASSWORD || '' }}
+          FREYA_WINDOWS_SIGN_PFX_PASSWORD:
+            ${{ matrix.platform == 'windows' && secrets.FREYA_WINDOWS_SIGN_PFX_PASSWORD || '' }}
+          FREYA_WINDOWS_SIGN_THUMBPRINT:
+            ${{ matrix.platform == 'windows' && secrets.FREYA_WINDOWS_SIGN_THUMBPRINT || '' }}
+          FREYA_WINDOWS_SIGN_TIMESTAMP_URL:
+            ${{ matrix.platform == 'windows' && secrets.FREYA_WINDOWS_SIGN_TIMESTAMP_URL || '' }}
+          FREYA_GPG_KEY_ID: ${{ matrix.platform == 'linux' && secrets.FREYA_GPG_KEY_ID || '' }}
+          FREYA_GPG_PASSPHRASE:
+            ${{ matrix.platform == 'linux' && secrets.FREYA_GPG_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
           python=python3
           command -v python3 >/dev/null 2>&1 || python=python
           checksum_name="freya-${FREYA_RELEASE_VERSION}-${FREYA_TARGET}.sha256"
           mode_args=()
-          if [ "${{ needs.prepare.outputs.unsigned }}" = "true" ]; then
-            mode_args+=(--unsigned)
-          else
-            mode_args+=(--require-signing)
-          fi
+          case "$UNSIGNED" in
+            true) mode_args+=(--unsigned) ;;
+            false) mode_args+=(--require-signing) ;;
+            *)
+              echo "::error::unexpected release signing policy: $UNSIGNED" >&2
+              exit 1
+              ;;
+          esac
           "$python" scripts/package_desktop.py \
             --version "$FREYA_RELEASE_VERSION" \
             --target "$FREYA_TARGET" \
@@ -280,25 +343,41 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          UNSIGNED: ${{ needs.prepare.outputs.unsigned }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          checksum="dist/freya-${FREYA_RELEASE_VERSION}-${FREYA_TARGET}.sha256"
-          files=(dist/*.tar.gz dist/*.zip dist/freya-*.json "$checksum")
-          if [ -f "${checksum}.asc" ]; then
-            files+=("${checksum}.asc")
-          fi
-          existing=()
+          case "${{ matrix.platform }}" in
+            linux) extension="tar.gz" ;;
+            macos | windows) extension="zip" ;;
+            *)
+              echo "::error::unexpected packaging platform '${{ matrix.platform }}'" >&2
+              exit 1
+              ;;
+          esac
+          archive="dist/freya-${VERSION}-${FREYA_TARGET}.${extension}"
+          metadata="dist/freya-${VERSION}-${FREYA_TARGET}.json"
+          checksum="dist/freya-${VERSION}-${FREYA_TARGET}.sha256"
+          files=("$archive" "$metadata" "$checksum")
           for file in "${files[@]}"; do
-            if [ -f "$file" ]; then
-              existing+=("$file")
+            if [ ! -f "$file" ]; then
+              echo "::error::missing expected release asset $file" >&2
+              exit 1
             fi
           done
-          if [ "${#existing[@]}" -lt 3 ]; then
-            echo "::error::expected archive, metadata and checksum files in dist" >&2
-            exit 1
+          if [ "$UNSIGNED" = "true" ]; then
+            if [ -f "${checksum}.asc" ]; then
+              echo "::error::unsigned release must not include ${checksum}.asc" >&2
+              exit 1
+            fi
+          elif [ "${{ matrix.platform }}" = "linux" ]; then
+            if [ ! -f "${checksum}.asc" ]; then
+              echo "::error::signed Linux release is missing ${checksum}.asc" >&2
+              exit 1
+            fi
+            files+=("${checksum}.asc")
           fi
-          gh release upload "$TAG" "${existing[@]}"
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY"
       - name: Remove temporary macOS signing keychain
         if: always() && matrix.platform == 'macos'
         shell: bash
@@ -321,6 +400,9 @@ jobs:
     needs:
       - prepare
       - package
+    if:
+      github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref ==
+      'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -336,14 +418,129 @@ jobs:
           rm -rf release-assets
           mkdir -p release-assets
           gh release download "$TAG" --dir release-assets --repo "$GITHUB_REPOSITORY"
+      - name: Verify expected platform archives, metadata flags and checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          UNSIGNED: ${{ needs.prepare.outputs.unsigned }}
+        run: |
+          set -euo pipefail
+          python=python3
+          command -v python3 >/dev/null 2>&1 || python=python
+          "$python" - "$VERSION" "$UNSIGNED" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          version = sys.argv[1]
+          unsigned = sys.argv[2] == "true"
+          root = pathlib.Path("release-assets")
+          prefix = "freya-{}-".format(version)
+          archives = sorted(
+              path
+              for path in root.iterdir()
+              if path.name.startswith(prefix)
+              and (path.name.endswith(".tar.gz") or path.name.endswith(".zip"))
+          )
+          if len(archives) != 3:
+              print("::error::expected three platform archives, found {}".format([p.name for p in archives]), file=sys.stderr)
+              raise SystemExit(1)
+          platforms = {}
+          for archive in archives:
+              if archive.name.endswith(".tar.gz"):
+                  target = archive.name[len(prefix) : -len(".tar.gz")]
+                  expected_platform = "linux"
+              else:
+                  target = archive.name[len(prefix) : -len(".zip")]
+                  expected_platform = None
+              if not target:
+                  print("::error::archive {} has no target triple".format(archive.name), file=sys.stderr)
+                  raise SystemExit(1)
+              metadata_path = root / "freya-{}-{}.json".format(version, target)
+              checksum_path = root / "freya-{}-{}.sha256".format(version, target)
+              signature_path = root / "freya-{}-{}.sha256.asc".format(version, target)
+              for required in (metadata_path, checksum_path):
+                  if not required.is_file():
+                      print("::error::missing expected release asset {}".format(required.name), file=sys.stderr)
+                      raise SystemExit(1)
+              try:
+                  metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+              except (OSError, ValueError) as error:
+                  print("::error::invalid release metadata {}: {}".format(metadata_path.name, error), file=sys.stderr)
+                  raise SystemExit(1)
+              if metadata.get("schema") != "freya-release/v1":
+                  print("::error::{} does not use freya-release/v1".format(metadata_path.name), file=sys.stderr)
+                  raise SystemExit(1)
+              if metadata.get("version") != version or metadata.get("target") != target:
+                  print("::error::{} version/target mismatch".format(metadata_path.name), file=sys.stderr)
+                  raise SystemExit(1)
+              platform = metadata.get("platform")
+              if platform not in ("linux", "macos", "windows"):
+                  print("::error::{} has unsupported platform {!r}".format(metadata_path.name, platform), file=sys.stderr)
+                  raise SystemExit(1)
+              if expected_platform == "linux" and platform != "linux":
+                  print("::error::{} is a tar.gz archive but platform is {}".format(archive.name, platform), file=sys.stderr)
+                  raise SystemExit(1)
+              if expected_platform is None and platform not in ("macos", "windows"):
+                  print("::error::{} is a zip archive but platform is {}".format(archive.name, platform), file=sys.stderr)
+                  raise SystemExit(1)
+              if metadata.get("archive") != archive.name:
+                  print("::error::{} does not name archive {}".format(metadata_path.name, archive.name), file=sys.stderr)
+                  raise SystemExit(1)
+              if metadata.get("signed") is not (not unsigned):
+                  print("::error::{} signed flag does not match requested policy".format(metadata_path.name), file=sys.stderr)
+                  raise SystemExit(1)
+              signing = metadata.get("signing")
+              if not isinstance(signing, dict):
+                  print("::error::{} is missing signing metadata".format(metadata_path.name), file=sys.stderr)
+                  raise SystemExit(1)
+              if unsigned:
+                  if signing.get("mode") != "unsigned" or signing.get("signed") is not False:
+                      print("::error::{} must record unsigned signing state".format(metadata_path.name), file=sys.stderr)
+                      raise SystemExit(1)
+              else:
+                  if (
+                      signing.get("mode") != "signed"
+                      or signing.get("signed") is not True
+                      or signing.get("verified") is not True
+                  ):
+                      print("::error::{} must record verified signing state".format(metadata_path.name), file=sys.stderr)
+                      raise SystemExit(1)
+              expected_checksum_names = {archive.name, metadata_path.name}
+              checksum_names = set()
+              for line in checksum_path.read_text(encoding="utf-8").splitlines():
+                  if "  " not in line:
+                      print("::error::malformed checksum line in {}".format(checksum_path.name), file=sys.stderr)
+                      raise SystemExit(1)
+                  checksum_names.add(line.split("  ", 1)[1])
+              if checksum_names != expected_checksum_names:
+                  print("::error::{} checksum entries do not match expected archive/metadata".format(checksum_path.name), file=sys.stderr)
+                  raise SystemExit(1)
+              if unsigned:
+                  if signature_path.exists():
+                      print("::error::unsigned release must not include {}".format(signature_path.name), file=sys.stderr)
+                      raise SystemExit(1)
+              elif platform == "linux" and not signature_path.is_file():
+                  print("::error::signed Linux release is missing {}".format(signature_path.name), file=sys.stderr)
+                  raise SystemExit(1)
+              if platform in platforms:
+                  print("::error::duplicate platform {} in release assets".format(platform), file=sys.stderr)
+                  raise SystemExit(1)
+              platforms[platform] = archive.name
+          if set(platforms) != {"linux", "macos", "windows"}:
+              print("::error::expected linux, macos and windows assets, found {}".format(sorted(platforms)), file=sys.stderr)
+              raise SystemExit(1)
+          PY
       - name: Merge and verify platform checksums
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          checksums=(release-assets/*.sha256)
-          if [ "${#checksums[@]}" -eq 0 ]; then
-            echo "::error::no per-platform checksum files were uploaded" >&2
+          checksums=(release-assets/freya-"$VERSION"-*.sha256)
+          if [ "${#checksums[@]}" -ne 3 ]; then
+            echo "::error::expected three per-platform checksum files, found ${#checksums[@]}" >&2
             exit 1
           fi
           cat "${checksums[@]}" | LC_ALL=C sort -k2,2 > release-assets/SHA256SUMS
@@ -351,6 +548,20 @@ jobs:
           duplicates="$(printf '%s\n' "$names" | sort | uniq -d)"
           if [ -n "$duplicates" ]; then
             echo "::error::duplicate checksum entries: $duplicates" >&2
+            exit 1
+          fi
+          expected=()
+          for path in release-assets/freya-"$VERSION"-*.tar.gz release-assets/freya-"$VERSION"-*.zip release-assets/freya-"$VERSION"-*.json; do
+            if [ -f "$path" ]; then
+              expected+=("$(basename "$path")")
+            fi
+          done
+          if [ "${#expected[@]}" -ne 6 ]; then
+            echo "::error::expected six archive/metadata checksum entries, found ${#expected[@]}" >&2
+            exit 1
+          fi
+          if [ "$names" != "$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)" ]; then
+            echo "::error::merged SHA256SUMS entries differ from the uploaded archives and metadata" >&2
             exit 1
           fi
           (cd release-assets && sha256sum --check --strict SHA256SUMS)
@@ -374,16 +585,32 @@ jobs:
       - name: Verify platform GPG signatures
         if: needs.prepare.outputs.unsigned != 'true'
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          linux_checksums=(release-assets/freya-"$VERSION"-*linux*.sha256)
+          if [ "${#linux_checksums[@]}" -ne 1 ]; then
+            echo "::error::signed release requires exactly one Linux checksum file (found ${#linux_checksums[@]})" >&2
+            exit 1
+          fi
+          if [ ! -f "${linux_checksums[0]}.asc" ]; then
+            echo "::error::signed release is missing ${linux_checksums[0]##*/}.asc" >&2
+            exit 1
+          fi
           signatures=(release-assets/*.sha256.asc)
           if [ "${#signatures[@]}" -eq 0 ]; then
             echo "::error::signed release has no Linux GPG checksum signature" >&2
             exit 1
           fi
           for signature in "${signatures[@]}"; do
-            gpg --batch --verify "$signature" "${signature%.asc}"
+            checksum="${signature%.asc}"
+            if [ ! -f "$checksum" ]; then
+              echo "::error::GPG signature ${signature##*/} has no matching checksum file" >&2
+              exit 1
+            fi
+            gpg --batch --verify "$signature" "$checksum"
           done
       - name: Sign merged SHA256SUMS (GPG)
         if: needs.prepare.outputs.unsigned != 'true'
@@ -412,19 +639,28 @@ jobs:
         run: |
           set -euo pipefail
           files=(release-assets/SHA256SUMS)
-          if [ -f release-assets/SHA256SUMS.asc ]; then
+          if [ "$UNSIGNED" = "true" ]; then
+            if [ -f release-assets/SHA256SUMS.asc ]; then
+              echo "::error::unsigned release must not include SHA256SUMS.asc" >&2
+              exit 1
+            fi
+          else
+            if [ ! -f release-assets/SHA256SUMS.asc ]; then
+              echo "::error::signed release is missing SHA256SUMS.asc" >&2
+              exit 1
+            fi
             files+=(release-assets/SHA256SUMS.asc)
           fi
-          gh release upload "$TAG" "${files[@]}"
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY"
           if [ "$UNSIGNED" = "true" ]; then
             echo "Published explicitly unsigned release assets; freya-release/v1 metadata records signed=false." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Published signed release assets; platform signatures and checksums were verified." >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ "$VERSION" == *-* ]]; then
-            gh release edit "$TAG" --draft=false --prerelease
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
           else
-            gh release edit "$TAG" --draft=false --latest
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           fi
       - name: Remove temporary Linux GPG home
         if: always()

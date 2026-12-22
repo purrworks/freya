@@ -91,6 +91,27 @@ freya.app.command("bad_request", function()
     end)
     return { started = true }
 end)
+
+local tracked_task = nil
+freya.context.register_service("approval.tracked", function(input)
+    if input.op == "spawn" then
+        tracked_task = freya.async.spawn(function()
+            run_request(input.tag, input)
+        end)
+        return { ok = true, started = input.tag }
+    elseif input.op == "cancel" then
+        if tracked_task == nil then
+            return { ok = true, cancelled = false, status = "nil" }
+        end
+        return { ok = true, cancelled = tracked_task:cancel() }
+    elseif input.op == "status" then
+        if tracked_task == nil then
+            return { ok = true, status = "nil" }
+        end
+        return { ok = true, status = tracked_task:status() }
+    end
+    return { ok = false }
+end)
 "#;
 
 fn expect_ok<T, E: std::fmt::Display>(result: Result<T, E>, label: &str) -> T {
@@ -121,6 +142,7 @@ fn plain_runtime() -> Runtime {
 fn start_app(runtime: &Runtime, id: &str) -> AppInstanceId {
     let app = LuaPackage::new(id, "1.0.0")
         .provide("approval.start")
+        .provide("approval.tracked")
         .with_source(PackageSource::inline(APP_SOURCE, format!("@{id}/init.lua")));
     common::expect_ok(block_on(runtime.start_app(app, Vec::new())))
 }
@@ -513,4 +535,150 @@ fn stopping_an_app_with_a_pending_lua_approval_closes_the_realm_and_clears_the_r
         "pending snapshot after stop",
     );
     assert_eq!(error.code(), RuntimeErrorCode::InstanceNotFound);
+}
+
+#[test]
+fn cancelling_a_tracked_task_awaiting_approval_revokes_the_request_and_frees_capacity() {
+    let generator = expect_ok(
+        ScriptedGenerator::with_text("scripted/model", "answer"),
+        "scripted generator",
+    );
+    let runtime = expect_ok(
+        Runtime::with_interaction_capacity(Provider::new(Arc::new(generator)), 1),
+        "Runtime::with_interaction_capacity",
+    );
+    let instance = start_app(&runtime, "lua.approval.task-cancel");
+
+    let started = expect_ok(
+        block_on(runtime.call_service(
+            &instance,
+            "approval.tracked",
+            HostValue::map([
+                ("op".to_owned(), HostValue::String("spawn".to_owned())),
+                ("tag".to_owned(), HostValue::String("A".to_owned())),
+                (
+                    "title".to_owned(),
+                    HostValue::String("Cancel me".to_owned()),
+                ),
+                ("body".to_owned(), HostValue::String("cancel".to_owned())),
+            ]),
+        )),
+        "spawn tracked approval task",
+    );
+    assert_eq!(started.get("ok"), Some(&HostValue::Bool(true)));
+    assert_eq!(
+        started.get("started"),
+        Some(&HostValue::String("A".to_owned()))
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let token = loop {
+        let snapshot = expect_ok(
+            runtime.pending_interaction_snapshot(&instance),
+            "pending snapshot before task cancel",
+        );
+        if let Some(pending) = snapshot.interactions().first() {
+            break pending.token();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the approval request never became pending"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let cancelled = expect_ok(
+        block_on(runtime.call_service(
+            &instance,
+            "approval.tracked",
+            HostValue::map([
+                ("op".to_owned(), HostValue::String("cancel".to_owned())),
+                ("tag".to_owned(), HostValue::String("A".to_owned())),
+            ]),
+        )),
+        "cancel tracked approval task",
+    );
+    assert_eq!(cancelled.get("ok"), Some(&HostValue::Bool(true)));
+    assert_eq!(cancelled.get("cancelled"), Some(&HostValue::Bool(true)));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if expect_ok(
+            runtime.pending_interaction_snapshot(&instance),
+            "pending snapshot after task cancel",
+        )
+        .is_empty()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancelling the task left the pending interaction alive"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let rejected = expect_err(
+        runtime.resolve_interaction(
+            &instance,
+            InteractionResponse::new(token, ApprovalDecision::Approve, HostValue::Null),
+        ),
+        "token after task cancel",
+    );
+    assert_eq!(rejected.code(), RuntimeErrorCode::InteractionRejected);
+
+    let status = expect_ok(
+        block_on(runtime.call_service(
+            &instance,
+            "approval.tracked",
+            HostValue::map([
+                ("op".to_owned(), HostValue::String("status".to_owned())),
+                ("tag".to_owned(), HostValue::String("A".to_owned())),
+            ]),
+        )),
+        "tracked task status",
+    );
+    assert_eq!(status.get("ok"), Some(&HostValue::Bool(true)));
+    assert_eq!(
+        status.get("status"),
+        Some(&HostValue::String("cancelled".to_owned())),
+        "{status:?}"
+    );
+    // Capacity one is freed once the cancelled task's pending interaction is
+    // dropped, so a fresh approval request can become pending.
+    let second = expect_ok(
+        block_on(runtime.call_service(
+            &instance,
+            "approval.tracked",
+            HostValue::map([
+                ("op".to_owned(), HostValue::String("spawn".to_owned())),
+                ("tag".to_owned(), HostValue::String("B".to_owned())),
+                ("title".to_owned(), HostValue::String("Second".to_owned())),
+                ("body".to_owned(), HostValue::String("second".to_owned())),
+            ]),
+        )),
+        "spawn second approval task",
+    );
+    assert_eq!(second.get("ok"), Some(&HostValue::Bool(true)));
+    assert_eq!(
+        second.get("started"),
+        Some(&HostValue::String("B".to_owned()))
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !expect_ok(
+            runtime.pending_interaction_snapshot(&instance),
+            "pending snapshot for second request",
+        )
+        .is_empty()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "approval capacity was not freed after task cancellation"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    expect_ok(block_on(runtime.stop_app(&instance)), "stop app");
 }

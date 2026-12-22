@@ -330,6 +330,11 @@ pub(crate) async fn collect_prompt_sections(
         if !runtime.is_active() {
             continue;
         }
+        if instance.realm_is_blocked(&plugin_id) {
+            return Err(extension_rejected(format!(
+                "prompt collection would deadlock against blocked realm {plugin_id}"
+            )));
+        }
         let context = callback_context(&runtime, request.cancellation.as_ref());
         let result = await_realm_call(
             runtime.call_callback(registration.callback, request.context.clone(), context),
@@ -434,6 +439,12 @@ pub(crate) async fn invoke_backend_hook(
         }
         if !runtime.is_active() {
             continue;
+        }
+        if instance.realm_is_blocked(&plugin_id) {
+            return Err(extension_rejected(format!(
+                "the backend hook `{}` would deadlock against blocked realm {plugin_id}",
+                request.name
+            )));
         }
         let arguments = HostValue::map([
             ("name".to_owned(), HostValue::String(request.name.clone())),

@@ -19,7 +19,7 @@ use rune::{
 
 use super::{
     map_snapshot, map_view, map_view_with_state, scoped_node_key, PresentationState,
-    PresentationStateHost, UiActionSink, UiAppearance,
+    PresentationStateHost, UiActionSink, UiAppearance, MAX_CONTROLLED_TEXT_INPUT_BYTES,
 };
 
 #[derive(Default)]
@@ -113,6 +113,7 @@ fn sample_tree() -> UiTree {
                         key: key("send"),
                         label: "Send".to_owned(),
                         action: token(1),
+                        draft_input: None,
                         style: UiStyle {
                             variant: Some(UiVariant::Primary),
                             ..UiStyle::default()
@@ -278,6 +279,7 @@ fn styled_tree() -> UiTree {
                 key: key("primary"),
                 label: "Primary".to_owned(),
                 action: token(10),
+                draft_input: None,
                 style: UiStyle {
                     variant: Some(UiVariant::Primary),
                     tone: Some(UiTone::Accent),
@@ -288,6 +290,7 @@ fn styled_tree() -> UiTree {
                 key: key("secondary"),
                 label: "Secondary".to_owned(),
                 action: token(11),
+                draft_input: None,
                 style: UiStyle {
                     variant: Some(UiVariant::Secondary),
                     tone: Some(UiTone::Warning),
@@ -298,6 +301,7 @@ fn styled_tree() -> UiTree {
                 key: key("ghost"),
                 label: "Ghost".to_owned(),
                 action: token(12),
+                draft_input: None,
                 style: UiStyle {
                     variant: Some(UiVariant::Ghost),
                     tone: Some(UiTone::Success),
@@ -308,6 +312,7 @@ fn styled_tree() -> UiTree {
                 key: key("default_button"),
                 label: "Default".to_owned(),
                 action: token(13),
+                draft_input: None,
                 style: UiStyle::default(),
             },
             UiNode::TextInput {
@@ -381,6 +386,7 @@ fn action_tree() -> UiTree {
                 key: key("save"),
                 label: "Save".to_owned(),
                 action: token(101),
+                draft_input: None,
                 style: UiStyle::default(),
             },
             UiNode::TextInput {
@@ -756,7 +762,14 @@ fn mapping_preserves_every_ui_node_variant_with_roles_keys_and_labels() {
 
 #[test]
 fn accessibility_tree_exposes_control_states_values_and_popup_semantics() {
-    let runtime = render_runtime(ViewState::new(sample_view()));
+    let state = controlled_state(sample_view(), 1);
+    let mut runtime = Runtime::new(
+        state,
+        render_controlled,
+        (900.0, 1400.0),
+        Env::new(false, 1.0),
+    );
+    let _changed = runtime.frame(0.0);
     let tree = runtime.accessibility_tree();
 
     let button = a11y_node_with_role_and_label(&tree.nodes, A11yRole::Button, "Send");
@@ -773,13 +786,19 @@ fn accessibility_tree_exposes_control_states_values_and_popup_semantics() {
     assert_eq!(selected.value(), Some("Scripted model"));
     assert_eq!(selected.has_popup(), Some(A11yHasPopup::Listbox));
     let unset = a11y_node_with_role_and_label(&tree.nodes, A11yRole::ComboBox, "Unset");
-    assert_eq!(unset.value(), None);
+    assert!(
+        unset.value().is_none_or(str::is_empty),
+        "an unset select announces no selected option label"
+    );
     assert_eq!(unset.has_popup(), Some(A11yHasPopup::Listbox));
 
     let named = a11y_node_by_label(&tree.nodes, "Name");
     assert_eq!(named.value(), Some("Ada"));
     let prompt = a11y_node_by_label(&tree.nodes, "Prompt");
-    assert_eq!(prompt.value(), None);
+    assert!(
+        prompt.value().is_none_or(str::is_empty),
+        "an empty controlled input announces no value"
+    );
 
     let group = a11y_node_by_label(&tree.nodes, "Chat");
     assert_eq!(group.role(), A11yRole::Group);
@@ -928,6 +947,7 @@ fn dark_appearance_selects_dark_rune_theme_tokens() {
                 key: key("button"),
                 label: "Go".to_owned(),
                 action: token(1),
+                draft_input: None,
                 style: UiStyle {
                     variant: Some(UiVariant::Primary),
                     ..UiStyle::default()
@@ -1074,6 +1094,7 @@ fn snapshot_mapping_preserves_view_slots_and_scopes_colliding_keys() {
                     key: key("send"),
                     label: label.to_owned(),
                     action: token(action),
+                    draft_input: None,
                     style: UiStyle::default(),
                 }],
             }),
@@ -1319,6 +1340,7 @@ fn controlled_action_tree_values(
                 key: key("button"),
                 label: "Send".to_owned(),
                 action: token(button_token),
+                draft_input: None,
                 style: UiStyle::default(),
             },
             UiNode::TextInput {
@@ -1399,6 +1421,51 @@ fn controlled_text_input_edits_draft_and_submits_current_text_once_per_revision(
         "a second submit for the same snapshot revision must not double-dispatch"
     );
     assert_eq!(runtime.presented_focus_key(), Some(prompt_key.as_str()));
+}
+
+#[test]
+fn controlled_text_input_rejects_an_oversized_draft_without_dispatching() {
+    let view = controlled_view(controlled_action_tree(201, 202, 203, 204));
+    let (mut runtime, actions) = controlled_runtime(controlled_state(view, 1));
+    let prompt_key = controlled_key("controlled.main", "prompt");
+    if let Err(error) = runtime.try_click(&prompt_key) {
+        panic!("focusing the controlled text input failed: {error:?}");
+    }
+    let _changed = runtime.frame(0.0);
+
+    let oversized = "x".repeat(MAX_CONTROLLED_TEXT_INPUT_BYTES + 1);
+    runtime.update(|state, _| {
+        if let Some(edit) = state.presentation.text_edit_mut(&prompt_key) {
+            edit.replace_text(&oversized);
+        }
+    });
+    let _changed = runtime.frame(0.0);
+    runtime.key(KeyEvent::from(Key::Enter));
+    let _changed = runtime.frame(0.0);
+    assert!(
+        actions.take().is_empty(),
+        "an oversized controlled draft must be rejected without calling the sink"
+    );
+    assert_eq!(
+        focused_input(&runtime, &prompt_key).text().len(),
+        MAX_CONTROLLED_TEXT_INPUT_BYTES + 1,
+        "the rejected draft must stay in the local editor"
+    );
+
+    runtime.update(|state, _| {
+        if let Some(edit) = state.presentation.text_edit_mut(&prompt_key) {
+            edit.replace_text("ok");
+        }
+    });
+    let _changed = runtime.frame(0.0);
+    runtime.key(KeyEvent::from(Key::Enter));
+    let _changed = runtime.frame(0.0);
+    assert_request(
+        &actions,
+        token(202),
+        HostValue::map([("value".to_owned(), HostValue::String("ok".to_owned()))]),
+        "a bounded draft still submits after an oversized rejection",
+    );
 }
 
 #[test]
@@ -1535,6 +1602,7 @@ fn controlled_text_input_reconciles_external_values_removal_and_key_changes() {
                 key: key("button"),
                 label: "Send".to_owned(),
                 action: token(306),
+                draft_input: None,
                 style: UiStyle::default(),
             }],
         })),
@@ -1673,6 +1741,235 @@ fn controlled_text_input_applies_deferred_external_value_after_composition_cance
 }
 
 #[test]
+fn controlled_button_with_declared_draft_input_submits_current_draft_and_keeps_it_until_accepted() {
+    let tree = UiTree::new(UiNode::Column {
+        key: key("root"),
+        label: None,
+        style: UiStyle::default(),
+        children: vec![
+            UiNode::TextInput {
+                key: key("prompt"),
+                label: "Prompt".to_owned(),
+                value: Some("Ada".to_owned()),
+                placeholder: None,
+                action: token(401),
+                style: UiStyle::default(),
+            },
+            UiNode::Button {
+                key: key("send"),
+                label: "Send".to_owned(),
+                action: token(402),
+                draft_input: Some(key("prompt")),
+                style: UiStyle::default(),
+            },
+        ],
+    });
+    let view = controlled_view(tree.clone());
+    let (mut runtime, actions) = controlled_runtime(controlled_state(view, 1));
+    let prompt_key = controlled_key("controlled.main", "prompt");
+    let button_key = controlled_key("controlled.main", "send");
+    click(&mut runtime, &prompt_key);
+    let _changed = runtime.frame(0.0);
+    runtime.key(KeyEvent {
+        key: Key::Text("!".to_owned()),
+        mods: Mods::default(),
+    });
+    let _changed = runtime.frame(0.0);
+    assert_eq!(focused_input(&runtime, &prompt_key).text(), "Ada!");
+
+    click(&mut runtime, &button_key);
+    assert_request(
+        &actions,
+        token(402),
+        HostValue::map([("value".to_owned(), HostValue::String("Ada!".to_owned()))]),
+        "button declared draft input",
+    );
+    assert_eq!(
+        runtime.state.presentation.pending_action(&button_key),
+        Some(token(402))
+    );
+
+    // Settlement reconciles a still-matching submitted draft with the latest
+    // committed semantic value.
+    let accepted = controlled_view(tree);
+    let snapshot = UiSnapshot::new(AppInstanceId::for_test(1), 2, vec![accepted.clone()]);
+    runtime.update(|state, _| {
+        state.view = accepted;
+        state.presentation.reconcile(Some(&snapshot));
+        state.presentation.settle_submitted_draft(token(402));
+    });
+    let _changed = runtime.frame(0.0);
+    assert_eq!(
+        focused_input(&runtime, &prompt_key).text(),
+        "Ada",
+        "an accepted snapshot clears a submitted draft that still matched the submitted text"
+    );
+}
+
+#[test]
+fn presented_submitted_draft_survives_unrelated_refreshes_and_rejections() {
+    fn prompt_view(value: &str, token_value: u64) -> UiViewSnapshot {
+        controlled_view(UiTree::new(UiNode::TextInput {
+            key: key("prompt"),
+            label: "Prompt".to_owned(),
+            value: Some(value.to_owned()),
+            placeholder: None,
+            action: token(token_value),
+            style: UiStyle::default(),
+        }))
+    }
+    let instance = AppInstanceId::for_test(1);
+    let first = UiSnapshot::new(instance.clone(), 1, vec![prompt_view("", 501)]);
+    let mut state = PresentationState::default();
+    state.reconcile(Some(&first));
+    let prompt_key = controlled_key("controlled.main", "prompt");
+    if let Some(edit) = state.text_edit_mut(&prompt_key) {
+        edit.replace_text("hello");
+    }
+    state.mark_submitted_draft(token(601), prompt_key.clone(), "hello".to_owned());
+
+    // An unrelated refresh does not clear the draft before the action settles.
+    let unrelated = UiSnapshot::new(instance.clone(), 2, vec![prompt_view("", 502)]);
+    state.reconcile(Some(&unrelated));
+    assert_eq!(
+        state.text_input(&prompt_key).map(|i| i.text()),
+        Some("hello")
+    );
+
+    // A rejection that preserves the draft in the snapshot keeps the local draft.
+    let rejected = UiSnapshot::new(instance.clone(), 3, vec![prompt_view("hello", 503)]);
+    state.reconcile(Some(&rejected));
+    state.settle_submitted_draft(token(601));
+    assert_eq!(
+        state.text_input(&prompt_key).map(|i| i.text()),
+        Some("hello")
+    );
+
+    // A later accepted submit that clears the semantic value clears the draft.
+    if let Some(edit) = state.text_edit_mut(&prompt_key) {
+        edit.replace_text("hello");
+    }
+    state.mark_submitted_draft(token(602), prompt_key.clone(), "hello".to_owned());
+    let cleared = UiSnapshot::new(instance, 4, vec![prompt_view("", 504)]);
+    state.reconcile(Some(&cleared));
+    state.settle_submitted_draft(token(602));
+    assert_eq!(state.text_input(&prompt_key).map(|i| i.text()), Some(""));
+}
+
+#[test]
+fn controlled_select_popup_opens_lists_options_and_selects_by_pointer_and_keyboard() {
+    let view = controlled_view(controlled_action_tree(201, 202, 203, 204));
+    let (mut runtime, actions) = controlled_runtime(controlled_state(view, 1));
+    let model_key = controlled_key("controlled.main", "model");
+    let listbox_key = format!("{model_key}:listbox");
+    let option_a = format!("{model_key}:option:a");
+    let option_b = format!("{model_key}:option:b");
+
+    let tree = runtime.accessibility_tree();
+    let combo = a11y_node_with_role_and_label(&tree.nodes, A11yRole::ComboBox, "Model");
+    assert_eq!(combo.value(), Some("A"));
+    assert_eq!(combo.has_popup(), Some(A11yHasPopup::Listbox));
+    assert_eq!(combo.is_expanded(), Some(false));
+    assert!(actions.take().is_empty());
+
+    // Pointer open lists options without dispatching the declared action.
+    click(&mut runtime, &model_key);
+    let _changed = runtime.frame(0.0);
+    assert!(actions.take().is_empty());
+    assert!(runtime.state.presentation.select_open(&model_key));
+    assert_eq!(
+        runtime.state.presentation.select_highlighted(&model_key),
+        Some(0)
+    );
+    let elements = runtime.elements();
+    assert_eq!(element_by_key(&elements, &model_key).expanded, Some(true));
+    assert_eq!(element_by_key(&elements, &listbox_key).role, "listbox");
+    assert_eq!(element_by_key(&elements, &option_a).role, "option");
+    assert_eq!(element_by_key(&elements, &option_b).role, "option");
+    assert_eq!(
+        runtime.presented_focus_key(),
+        Some(option_a.as_str()),
+        "modal initial focus lands on the highlighted selected option"
+    );
+    let tree = runtime.accessibility_tree();
+    let combo = a11y_node_with_role_and_label(&tree.nodes, A11yRole::ComboBox, "Model");
+    assert_eq!(combo.is_expanded(), Some(true));
+    a11y_node_with_role_and_label(&tree.nodes, A11yRole::ListBox, "Model options");
+    let option_node_a = a11y_node_with_role_and_label(&tree.nodes, A11yRole::ListBoxOption, "A");
+    let option_node_b = a11y_node_with_role_and_label(&tree.nodes, A11yRole::ListBoxOption, "B");
+    assert_eq!(option_node_a.is_selected(), Some(true));
+    assert_eq!(option_node_b.is_selected(), Some(false));
+
+    // Pointer option click dispatches that option's value and closes the popup.
+    click(&mut runtime, &option_b);
+    let _changed = runtime.frame(0.0);
+    assert_request(
+        &actions,
+        token(203),
+        HostValue::map([("selected".to_owned(), HostValue::String("b".to_owned()))]),
+        "pointer option selection",
+    );
+    assert!(!runtime.state.presentation.select_open(&model_key));
+    let elements = runtime.elements();
+    assert_eq!(element_by_key(&elements, &model_key).expanded, Some(false));
+    assert!(
+        elements
+            .iter()
+            .all(|element| element.key.as_deref() != Some(listbox_key.as_str()) || element.exiting),
+        "closing the select removes its listbox"
+    );
+
+    // The next controlled snapshot carries the new committed selection and
+    // fresh action token.
+    let updated = controlled_view(controlled_action_tree_values(211, 212, 213, 214, "b", true));
+    apply_controlled_view(&mut runtime, updated, 2);
+    let _changed = runtime.frame(0.0);
+    let tree = runtime.accessibility_tree();
+    let combo = a11y_node_with_role_and_label(&tree.nodes, A11yRole::ComboBox, "Model");
+    assert_eq!(combo.value(), Some("B"));
+
+    // Escape closes without dispatching and returns focus to the trigger.
+    click(&mut runtime, &model_key);
+    let _changed = runtime.frame(0.0);
+    assert!(runtime.state.presentation.select_open(&model_key));
+    runtime.key(KeyEvent::from(Key::Escape));
+    let _changed = runtime.frame(0.0);
+    assert!(actions.take().is_empty());
+    assert!(!runtime.state.presentation.select_open(&model_key));
+    assert_eq!(runtime.presented_focus_key(), Some(model_key.as_str()));
+
+    // Keyboard open (Space), arrow to another option, Enter selects it with
+    // the refreshed token.
+    runtime.key(KeyEvent {
+        key: Key::Text(" ".to_owned()),
+        mods: Mods::default(),
+    });
+    let _changed = runtime.frame(0.0);
+    assert!(runtime.state.presentation.select_open(&model_key));
+    assert_eq!(
+        runtime.state.presentation.select_highlighted(&model_key),
+        Some(1)
+    );
+    assert_eq!(runtime.presented_focus_key(), Some(option_b.as_str()));
+    runtime.key(KeyEvent::from(Key::Down));
+    let _changed = runtime.frame(0.0);
+    assert_eq!(
+        runtime.state.presentation.select_highlighted(&model_key),
+        Some(0)
+    );
+    assert_eq!(runtime.presented_focus_key(), Some(option_a.as_str()));
+    runtime.key(KeyEvent::from(Key::Enter));
+    let _changed = runtime.frame(0.0);
+    assert_request(
+        &actions,
+        token(213),
+        HostValue::map([("selected".to_owned(), HostValue::String("a".to_owned()))]),
+        "keyboard option selection",
+    );
+    assert!(!runtime.state.presentation.select_open(&model_key));
+}
+
+#[test]
 fn controlled_controls_reconcile_snapshot_state_and_guard_duplicate_or_stale_actions() {
     let view = controlled_view(controlled_action_tree(201, 202, 203, 204));
     let (mut runtime, actions) = controlled_runtime(controlled_state(view, 1));
@@ -1694,6 +1991,8 @@ fn controlled_controls_reconcile_snapshot_state_and_guard_duplicate_or_stale_act
     );
 
     click(&mut runtime, &model_key);
+    let _changed = runtime.frame(0.0);
+    click(&mut runtime, &format!("{model_key}:option:a"));
     assert_request(
         &actions,
         token(203),
@@ -1749,6 +2048,8 @@ fn controlled_controls_reconcile_snapshot_state_and_guard_duplicate_or_stale_act
         "updated checkbox token",
     );
     click(&mut runtime, &model_key);
+    let _changed = runtime.frame(0.0);
+    click(&mut runtime, &format!("{model_key}:option:b"));
     assert_request(
         &actions,
         token(213),
@@ -2203,7 +2504,7 @@ fn image_column(child: UiNode) -> UiTree {
 #[test]
 fn image_assets_become_rune_pixels_with_their_owned_size_and_rgba_data() {
     let (_, asset) = image_asset(3, 2, 5);
-    let pixels = super::asset_pixels(&asset);
+    let pixels = rune::Pixels::from_shared(asset.width(), asset.height(), asset.shared_rgba());
     assert_eq!(pixels.size(), (3, 2));
     let (width, height, rgba) = match pixels.to_rgba() {
         Some(rgba) => rgba,
@@ -2241,6 +2542,74 @@ fn image_nodes_map_owned_assets_to_rune_image_elements_with_scoped_keys() {
     assert_eq!(logo.label.as_deref(), Some("Logo"));
     assert_eq!(logo.rect[2], 3.0);
     assert_eq!(logo.rect[3], 2.0);
+}
+
+#[test]
+fn controlled_image_mapping_caches_shared_pixels_and_drops_revoked_assets() {
+    let (asset_id, asset) = image_asset(4, 2, 9);
+    let tree = UiTree::new(UiNode::Column {
+        key: key("root"),
+        label: None,
+        style: UiStyle::default(),
+        children: vec![UiNode::Image {
+            key: key("logo"),
+            label: Some("Logo".to_owned()),
+            asset: asset_id,
+            style: UiStyle::default(),
+        }],
+    })
+    .with_test_asset(asset.clone());
+    let view = UiViewSnapshot::new(
+        UiContributionId::new("controlled.main"),
+        UiSlot::Main,
+        None,
+        tree,
+    );
+    let mut state = controlled_state(view, 1);
+    let first = state.presentation.cached_pixels_debug(&asset);
+    let second = state.presentation.cached_pixels_debug(&asset);
+    assert_eq!(
+        first, second,
+        "repeated mapping reuses one pixel handle identity"
+    );
+    assert_eq!(state.presentation.cached_image_ids(), vec![asset_id]);
+
+    let _mapped = map_view_with_state(&state.view, &state.actions, UiAppearance::Light, &state);
+    assert_eq!(
+        state.presentation.cached_pixels_debug(&asset),
+        first,
+        "mapping the same snapshot reuses the cached Rune Pixels handle"
+    );
+
+    let snapshot = UiSnapshot::new(AppInstanceId::for_test(1), 2, vec![state.view.clone()]);
+    state.presentation.reconcile(Some(&snapshot));
+    assert_eq!(
+        state.presentation.cached_pixels_debug(&asset),
+        first,
+        "a snapshot refresh with the same live asset keeps the cached handle"
+    );
+
+    let without_asset = UiViewSnapshot::new(
+        UiContributionId::new("controlled.main"),
+        UiSlot::Main,
+        None,
+        UiTree::new(UiNode::Text {
+            key: key("status"),
+            text: "asset revoked".to_owned(),
+            style: UiStyle::default(),
+        }),
+    );
+    let revoked = UiSnapshot::new(AppInstanceId::for_test(1), 3, vec![without_asset]);
+    state.presentation.reconcile(Some(&revoked));
+    assert!(
+        state.presentation.cached_image_ids().is_empty(),
+        "a revoked or removed asset drops its cached Rune Pixels handle"
+    );
+    assert_ne!(
+        state.presentation.cached_pixels_debug(&asset),
+        first,
+        "a later mapping after revocation cannot reuse the stale handle"
+    );
 }
 
 #[test]

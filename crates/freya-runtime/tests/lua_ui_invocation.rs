@@ -13,7 +13,7 @@ use freya_lua_host::LuaHost;
 use freya_runtime::{
     CallContext, Cancellation, HostDispatcher, HostLlmRequest, HostLlmResponse, HostValue,
     LuaHostError, LuaHostErrorCode, LuaPackage, LuaPackageRuntime, LuaPluginFactory,
-    LuaViewRegistration, PackageSource,
+    LuaViewRegistration, PackageSource, ValueLimits,
 };
 
 use common::{block_on, expect_ok};
@@ -141,6 +141,53 @@ fn a_mounted_lua_package_renders_views_and_invokes_actions() {
     )));
     assert_eq!(action_error.code(), LuaHostErrorCode::UiActionNotFound);
     assert_eq!(action_error.code().as_str(), "UI_ACTION_NOT_FOUND");
+}
+
+#[test]
+fn ui_action_arguments_outside_realm_value_limits_are_rejected_before_lua_runs() {
+    let kernel = Kernel::new();
+    let scope = expect_ok(kernel.scope().create_child(ScopeVisibility::Inherit));
+    let factory = Arc::new(LuaPluginFactory::new(Arc::new(host()), package(UI_SOURCE)));
+    let _mounted = expect_ok(block_on(
+        kernel.mount_in(scope.id(), Arc::clone(&factory) as Arc<dyn PluginFactory>),
+    ));
+    let runtime = mount_runtime(&factory);
+
+    let limits = ValueLimits::default();
+    let mut deep = HostValue::Null;
+    for _ in 0..=limits.max_depth {
+        deep = HostValue::Array(vec![deep]);
+    }
+    let error = expect_err(block_on(runtime.invoke_ui_action(
+        "chat.main",
+        "send",
+        deep,
+        &CallContext::new(),
+    )));
+    assert_eq!(error.code(), LuaHostErrorCode::ValueLimitExceeded);
+
+    let oversized = HostValue::map([(
+        "text".to_owned(),
+        HostValue::String("x".repeat(limits.max_string_bytes + 1)),
+    )]);
+    let error = expect_err(block_on(runtime.invoke_ui_action(
+        "chat.main",
+        "send",
+        oversized,
+        &CallContext::new(),
+    )));
+    assert_eq!(error.code(), LuaHostErrorCode::ValueLimitExceeded);
+
+    let result = expect_ok(block_on(runtime.invoke_ui_action(
+        "chat.main",
+        "send",
+        HostValue::map([("text".to_owned(), HostValue::String("hi".to_owned()))]),
+        &CallContext::new(),
+    )));
+    assert_eq!(
+        result.get("sent"),
+        Some(&HostValue::String("hi".to_owned()))
+    );
 }
 
 #[test]

@@ -79,7 +79,7 @@ pub use bridge::{
 pub use presentation::{
     map_snapshot, map_snapshot_with_state, map_view, map_view_with_state, scoped_node_key,
     MappedSnapshot, MappedView, PresentationState, PresentationStateHost, TextInputState,
-    UiActionSink, UiAppearance,
+    UiActionSink, UiAppearance, MAX_CONTROLLED_TEXT_INPUT_BYTES,
 };
 pub use run::{
     RunEventView, RunEventViewKind, RunPresentation, MAX_RUN_COMMAND_NAME_BYTES,

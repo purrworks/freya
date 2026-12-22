@@ -18,8 +18,8 @@ use std::time::Duration;
 use freya_capabilities::{ScriptedGate, ScriptedGenerator};
 use freya_runtime::{
     AppInstanceId, CapabilityDeclaration, CapabilityGrant, CapabilityRequest, EventLogKind,
-    EventLogLimits, EventLogService, HostValue, LuaPackage, PackageSource, RunHandle, RunId,
-    RunState, RunSteerRequest, Runtime, RuntimeErrorCode, RuntimeHandle, ValueLimits,
+    EventLogLimits, EventLogService, HostValue, JobSpec, LuaPackage, PackageSource, RunHandle,
+    RunId, RunState, RunSteerRequest, Runtime, RuntimeErrorCode, RuntimeHandle, ValueLimits,
 };
 use purr_kit::inference::Provider;
 
@@ -574,4 +574,114 @@ fn durable_run_status_facts_survive_file_reopen() {
         status_states(&entries),
         vec![RunState::Running, RunState::Completed]
     );
+}
+
+#[test]
+fn default_runtime_survives_more_than_256_runs_and_jobs_without_stream_quota_exhaustion() {
+    let runtime = Runtime::without_provider();
+    let instance = start_app_with(
+        &runtime,
+        "lua.persist.long-lived",
+        r#"
+freya.app.command("ready", function()
+    return { ready = true }
+end)
+"#,
+        Vec::new(),
+    );
+    let mut first_run = None;
+    let mut middle_run = None;
+    let mut last_run = None;
+    for index in 0..260 {
+        let outcome = expect_ok(
+            block_on(runtime.run(&instance, "ready", HostValue::Null)),
+            "sequential run on default runtime",
+        );
+        let run_id = outcome.run().clone();
+        match index {
+            0 => first_run = Some(run_id),
+            256 => middle_run = Some(run_id),
+            259 => last_run = Some(run_id),
+            _ => {}
+        }
+    }
+    for run_id in [first_run, middle_run, last_run] {
+        let run_id = match run_id {
+            Some(run_id) => run_id,
+            None => panic!("a probe run id was not captured"),
+        };
+        let stream = expect_ok(RuntimeHandle::run_event_stream(&run_id), "run stream");
+        let entries = read_all(&runtime, &instance, &stream);
+        assert_eq!(
+            status_states(&entries),
+            vec![RunState::Running, RunState::Completed],
+            "run {run_id} durable status ordering must stay readable after many streams"
+        );
+    }
+
+    let mut first_job = None;
+    let mut middle_job = None;
+    let mut last_job = None;
+    for index in 0..260 {
+        let spec = expect_ok(JobSpec::new("long-lived", HostValue::Null), "job spec");
+        let handle = expect_ok(
+            runtime.submit_job(
+                &instance,
+                "lua.persist.long-lived",
+                spec,
+                |_context, _input| {
+                    Box::pin(async { Ok(HostValue::Bool(true)) }) as freya_runtime::JobWorkFuture
+                },
+            ),
+            "sequential job submission on default runtime",
+        );
+        let job_id = handle.job_id();
+        let record = expect_ok(
+            block_on(runtime.wait_job(&job_id)),
+            "sequential job completion on default runtime",
+        );
+        assert_eq!(record.state(), freya_runtime::JobState::Succeeded);
+        match index {
+            0 => first_job = Some(job_id),
+            256 => middle_job = Some(job_id),
+            259 => last_job = Some(job_id),
+            _ => {}
+        }
+    }
+    for job_id in [first_job, middle_job, last_job] {
+        let job_id = match job_id {
+            Some(job_id) => job_id,
+            None => panic!("a probe job id was not captured"),
+        };
+        let stream = expect_ok(
+            freya_runtime::EventStreamId::new(job_id.to_string()),
+            "job stream",
+        );
+        let entries = read_all(&runtime, &instance, &stream);
+        let transitions: Vec<(String, String)> = entries
+            .iter()
+            .filter_map(|entry| match entry.kind() {
+                EventLogKind::WorkflowTransition(transition) => {
+                    Some((transition.from().to_owned(), transition.to().to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            transitions,
+            vec![
+                ("none".to_owned(), "queued".to_owned()),
+                ("queued".to_owned(), "running".to_owned()),
+                ("running".to_owned(), "succeeded".to_owned()),
+            ],
+            "job {job_id} durable transition ordering must stay readable after many streams"
+        );
+    }
+    let streams = runtime.list_event_streams(&instance);
+    assert!(
+        streams.len() > 256,
+        "the default runtime must retain more than 256 per-run/per-job streams: {}",
+        streams.len()
+    );
+    expect_ok(block_on(runtime.stop_app(&instance)), "stop long-lived app");
 }

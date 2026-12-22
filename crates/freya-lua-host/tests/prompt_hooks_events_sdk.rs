@@ -9,6 +9,7 @@ use freya_lua_host::{
     CallContext, HostContinuation, HostDispatcher, HostEventEmission, HostLlmRequest,
     HostLlmResponse, HostValue, LuaBackendHookMode, LuaEventMode, LuaEventScope, LuaHost,
     LuaHostError, LuaHostErrorCode, LuaRegistrations, PackageSource, RealmHandle,
+    MAX_REGISTRATIONS_PER_LOAD,
 };
 
 use common::{block_on, expect_err, expect_ok, test_dispatcher};
@@ -483,6 +484,15 @@ fn sdk_modules_are_immutable() {
         r#"freya.hooks = nil"#,
         r#"freya.events.subscribe = nil"#,
         r#"freya.events.emit = nil"#,
+        r#"freya.context = nil"#,
+        r#"freya.context.register_service = nil"#,
+        r#"freya.tools = nil"#,
+        r#"freya.tools.register = nil"#,
+        r#"freya.tools.invoke = nil"#,
+        r#"freya.llm = nil"#,
+        r#"freya.llm.generate = nil"#,
+        r#"freya.app = nil"#,
+        r#"freya.app.command = nil"#,
     ] {
         let error = expect_err(block_on(realm.eval(
             source,
@@ -494,6 +504,52 @@ fn sdk_modules_are_immutable() {
             LuaHostErrorCode::ValueInvalid,
             "source: {source}"
         );
+        assert!(
+            error.message().contains("read-only"),
+            "source `{source}` must report read-only: {error}"
+        );
     }
+    realm.shutdown();
+}
+
+#[test]
+fn staged_registrations_are_bounded_per_load() {
+    let host = LuaHost::new(test_dispatcher());
+    let realm = expect_ok(host.start_realm());
+
+    let boundary = format!(
+        r#"
+        for i = 1, {MAX_REGISTRATIONS_PER_LOAD} do
+            freya.prompt.register({{ id = "staged." .. tostring(i) }}, function() return "x" end)
+        end
+        "#
+    );
+    let registrations = expect_ok(load_entry(&realm, &boundary));
+    assert_eq!(
+        registrations.registration_count(),
+        MAX_REGISTRATIONS_PER_LOAD
+    );
+
+    let over = format!(
+        r#"
+        for i = 1, {} do
+            freya.prompt.register({{ id = "over." .. tostring(i) }}, function() return "x" end)
+        end
+        "#,
+        MAX_REGISTRATIONS_PER_LOAD + 1
+    );
+    let error = expect_err(load_entry(&realm, &over));
+    assert_eq!(error.code(), LuaHostErrorCode::RegistrationInvalid);
+    assert!(
+        error.message().contains("at most"),
+        "the registration budget diagnostic must name the bound: {error}"
+    );
+
+    // The rejected load rolled back its staged batch and callbacks.
+    let clean = expect_ok(load_entry(
+        &realm,
+        r#"freya.prompt.register({ id = "clean" }, function() return "ok" end)"#,
+    ));
+    assert_eq!(clean.registration_count(), 1);
     realm.shutdown();
 }

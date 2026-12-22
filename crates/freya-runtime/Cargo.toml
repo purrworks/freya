@@ -15,9 +15,9 @@ test-support = []
 
 [dependencies]
 async-trait = "0.1"
-freya-capabilities = { path = "../freya-capabilities" }
-freya-kernel = { path = "../freya-kernel" }
-freya-lua-host = { path = "../freya-lua-host" }
+freya-capabilities = { version = "0.1.0", path = "../freya-capabilities" }
+freya-kernel = { version = "0.1.0", path = "../freya-kernel" }
+freya-lua-host = { version = "0.1.0", path = "../freya-lua-host" }
 purr-kit = { version = "0.1.0", default-features = false }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

@@ -55,6 +55,7 @@ pub(crate) fn install(
             .map_err(internal)?,
         )
         .map_err(internal)?;
+    let context = crate::async_sdk::immutable_table(lua, context, "freya.context")?;
     freya.set("context", context).map_err(internal)?;
 
     let events = crate::events_sdk::install(lua, &state)?;
@@ -87,6 +88,7 @@ pub(crate) fn install(
             .map_err(internal)?,
         )
         .map_err(internal)?;
+    let tools = crate::async_sdk::immutable_table(lua, tools, "freya.tools")?;
     freya.set("tools", tools).map_err(internal)?;
 
     let llm = lua.create_table().map_err(internal)?;
@@ -97,6 +99,7 @@ pub(crate) fn install(
             .map_err(internal)?,
     )
     .map_err(internal)?;
+    let llm = crate::async_sdk::immutable_table(lua, llm, "freya.llm")?;
     freya.set("llm", llm).map_err(internal)?;
 
     let app = lua.create_table().map_err(internal)?;
@@ -109,6 +112,7 @@ pub(crate) fn install(
         .map_err(internal)?,
     )
     .map_err(internal)?;
+    let app = crate::async_sdk::immutable_table(lua, app, "freya.app")?;
     freya.set("app", app).map_err(internal)?;
 
     let ui = lua.create_table().map_err(internal)?;
@@ -515,6 +519,15 @@ pub(crate) fn with_batch(
             "Lua registrations are only accepted while the package entry is loading",
         ))
     })?;
+    if batch.registration_count() >= crate::registration::MAX_REGISTRATIONS_PER_LOAD {
+        return Err(mlua::Error::external(LuaHostError::new(
+            LuaHostErrorCode::RegistrationInvalid,
+            format!(
+                "a package load may stage at most {} registrations",
+                crate::registration::MAX_REGISTRATIONS_PER_LOAD
+            ),
+        )));
+    }
     update(batch)
 }
 

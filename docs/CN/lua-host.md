@@ -219,17 +219,17 @@ Rust capability 适配器（freya-capabilities） ----> purr-kit
 
 ## 核心对象模型
 
-| 对象            | 含义                                                                          |
-| --------------- | ----------------------------------------------------------------------------- |
-| **Package**     | 可安装分发的包，可包含 Lua、语义 UI View、技能和元数据                        |
-| **Plugin**      | 不可独立启动的包，提供服务、工具、事件或策略                                  |
-| **App**         | 可启动的包，提供应用命令、实例和 UI                                           |
-| **Realm**       | 一个 Lua state 及其模块缓存、调度器、continuation 和资源预算的拥有者          |
-| **AppInstance** | App 的一个运行实例，可包含会话、工作流或其他状态                              |
-| **Run**         | 一次可取消执行，具有 ID、deadline 和有序事件                                  |
-| **CallContext** | Rust 附加的调用者身份（App、Plugin、Instance、Run）与取消；授权保存在 Runtime |
-| **EffectGroup** | 一个已加载包拥有的全部注册和后台资源                                          |
-| **Generation**  | 服务或插件的一个 incarnation，在旧 Run 排空期间继续保留                       |
+| 对象            | 含义                                                                                                      |
+| --------------- | --------------------------------------------------------------------------------------------------------- |
+| **Package**     | 可安装分发的包，可包含 Lua、语义 UI View、技能和元数据                                                    |
+| **Plugin**      | 不可独立启动的包，提供服务、工具、事件或策略                                                              |
+| **App**         | 可启动的包，提供应用命令、实例和 UI                                                                       |
+| **Realm**       | 一个 Lua state 及其模块缓存、调度器、continuation 和资源预算的拥有者                                      |
+| **AppInstance** | App 的一个运行实例，可包含会话、工作流或其他状态                                                          |
+| **Run**         | 一次可取消执行，具有 ID、deadline 和有序事件                                                              |
+| **CallContext** | Rust 附加的执行激活身份、不透明激活 Generation Token、可选委托调用者 Principal 与取消；授权保存在 Runtime |
+| **EffectGroup** | 一个已加载包拥有的全部注册和后台资源                                                                      |
+| **Generation**  | 服务或插件的一个 incarnation，在旧 Run 排空期间继续保留                                                   |
 
 概念上的拥有关系：
 
@@ -301,8 +301,9 @@ table 值或回调结果；已加载的包不能请求、推断或升级所在 R
 包 Manifest 格式是 `freya-runtime::manifest` 定义的封闭 `manifest/v1` `app.toml` 子集。
 `PackageManifest::parse_str` 与 `PackageManifest::parse_file` 实现严格解析与校验，
 `PackageManifest::validate` 重新校验通过 Rust Builder 构造的 Manifest。Manifest 文件上限为
-`PackageManifest::MAX_MANIFEST_BYTES`（64 KiB），且必须是合法 UTF-8。解析器自包含，不引入序列化或
-TOML 依赖。
+`PackageManifest::MAX_MANIFEST_BYTES`（64 KiB），且必须是合法 UTF-8。数组与内联表值的嵌套深度
+上限为 16 层；更深输入以 `MANIFEST_INVALID` 和行列诊断失败，而不是无限递归。解析器自包含，不
+引入序列化或 TOML 依赖。
 
 ```toml
 schema = "manifest/v1"
@@ -378,7 +379,8 @@ settings = [
 `config`）、小写裸 Key、支持 `\"`、`\\`、`\n`、`\r` 与 `\t` 转义的双引号基本字符串、十进制
 整数、布尔值、数组（可跨行并允许尾随逗号）以及单行内联表。字面量或多行字符串、浮点数、日期、
 十六进制、带点或带引号的 Key、嵌套表、表数组头、内联表尾随逗号、重复 Key、重复表头与内联 Key、
-未知字段与未知表以及错误值类型都会以 `MANIFEST_INVALID` Fail Closed。不支持的 Schema、Host API、
+未知字段与未知表以及错误值类型都会以 `MANIFEST_INVALID` Fail Closed。数组与内联表值嵌套超过
+16 层也会在越界值位置以 `MANIFEST_INVALID` 失败。不支持的 Schema、Host API、
 Engine 或 UI 协议版本以 `MANIFEST_UNSUPPORTED` 拒绝；路径逃逸使用 `MANIFEST_PATH_ESCAPE`。
 诊断信息在存在源码位置时携带 Manifest 字段、从 1 开始的行与列，`parse_file` 还携带文件路径。
 Schema DTO 是纯拥有所有权的 Rust 数据，不依赖序列化、Lua State 或展示类型。
@@ -399,10 +401,12 @@ Harness 会解析并校验 Manifest、约束入口路径、拒绝符号链接与
 编译 Lua 5.4 而不执行。
 
 运行时 Package 发现位于 `freya-runtime::package`，以同样布局规则 Fail Closed。
-`discover_packages` 以确定性顺序扫描配置的 Package 根目录，以稳定 `PACKAGE_ROOT_INVALID`、
-`PACKAGE_LAYOUT_INVALID`、`PACKAGE_DUPLICATE` 与 Manifest `MANIFEST_*` 错误码拒绝缺失、非目录或
-符号链接根、Stray 根文件与符号链接、布局违规、跨根重复包 ID 以及畸形或不可读的 Manifest 与 Lua
-源码，且不执行任何包代码。每个发现描述符拥有校验后的 `PackageManifest`、规范 Package 根、受限
+`discover_packages` 以确定性顺序扫描配置的 Package 根目录，忽略 Package 根中的隐藏条目，并以
+稳定 `PACKAGE_ROOT_INVALID`、`PACKAGE_LAYOUT_INVALID`、`PACKAGE_DUPLICATE` 与 Manifest `MANIFEST_*`
+错误码拒绝缺失、非目录或符号链接根、Stray 根文件与符号链接、布局违规、Package 树内
+隐藏条目、跨根重复包 ID、畸形或不可读的 Manifest 与 Lua 源码，以及超出共享 `PackageInstallLimits`
+上限（256 个文件、64 个目录、单文件 1 MiB、总计 4 MiB、嵌套目录 16 层、相对路径 512 字节）的
+Package 树，且不执行任何包代码。每个发现描述符拥有校验后的 `PackageManifest`、规范 Package 根、受限
 `ResolvedEntryPath` 与绑定 Manifest 的 `LuaPackage`：绑定身份、版本、提供/必需/可选服务名、元数据、
 UI 声明与配置 Schema，入口成为 `PackageSource::File` 且包内 `require` 模块根为规范 Package 根，
 信任模式保持 `RealmTrustMode::AppManaged`。Manifest Capability 声明仍只是请求，不授予任何权限。
@@ -410,10 +414,11 @@ UI 声明与配置 Schema，入口成为 `PackageSource::File` 且包内 `requir
 其传递私有 `plugin` 包，并以确定的 Provider 先于依赖方顺序排列；可选需求绝不拉入包，缺失或歧义
 Provider、App 间依赖、Skill Provider 与依赖环以 `PACKAGE_BUNDLE_INVALID` 或
 `PACKAGE_NOT_LAUNCHABLE` Fail Closed，Skill 包在包 Skill Runtime 存在前仅是可发现元数据。
-宿主拥有的安装能力位于同一模块：`PackageStore` 在不执行包代码的前提下校验有界本地 Package 目录
-（仅根 `app.toml`、受限 `.lua` 入口与 `.lua` 源文件；拒绝 Symlink、隐藏条目、路径逃逸、原生模块、
-Bytecode 与 Rockspec；`PackageInstallLimits` 限制文件、目录、字节、路径与深度），在规范 Package
-根内隐藏 Staging 目录暂存、重新校验后以同一文件系统 Rename 提交，通过 `PackageReplacePolicy`
+宿主拥有的安装能力位于同一模块：`PackageStore` 在不执行包代码的前提下使用与发现相同的共享有界树
+遍历器与隐藏条目策略校验本地 Package 目录（仅根 `app.toml`、受限 `.lua` 入口与 `.lua` 源文件；
+拒绝 Symlink、隐藏条目、路径逃逸、原生模块、Bytecode 与 Rockspec；`PackageInstallLimits` 限制
+文件、目录、字节、路径与深度），在规范 Package 根内隐藏 Staging 目录暂存、重新校验后以同一文件系统 Rename 提交，通过
+`PackageReplacePolicy`
 版本排序与原子 Backup/回滚处理替换，按规范根目录串行化变更与 Catalog 读取，并仅卸载经重新校验
 的直接子 Package 目录，返回结构化 `PACKAGE_INSTALL_*` 错误。`LuaRocksAdapter` 把该 Store 与显式、
 可替换的 `LuaRocksRunner` 宿主接缝组合：Runtime 不内置 Runner、网络客户端、Registry、随仓
@@ -522,7 +527,9 @@ PENDING -> LOADING -> ACTIVE -> UNLOADING -> DISPOSED
 
 从注册表消费者的角度看，激活是原子的。包 setup 成功前，它的服务和工具不可公开发现。
 View 与 Action 注册随激活暂存并由同一次 Commit 发布；不存在由前端单独确认贡献是否存在的
-步骤。
+步骤。每次 Load 的暂存注册有闭合预算：`MAX_REGISTRATIONS_PER_LOAD`（256）限制单次 Load 的服务、
+命令、工具、View、Action、事件、Prompt 与 Hook 注册总数，超过以 `REGISTRATION_INVALID` Fail
+Closed 拒绝并完整回滚该次 Load。
 
 在当前已实现的切片中，`RealmHandle::load` 执行入口并返回原始 `LuaRegistrations`；
 `freya.ui.view` 与 `freya.ui.action` 向该批次追加带 Realm 本地回调 ID 的暂存 View/Action 描述，
@@ -620,7 +627,9 @@ Lua 指令 Hook 不是墙钟 Deadline。它只在 VM 指令之间运行，Lua �
   其默认实现以 `HOST_UNAVAILABLE` 失败；支持 sleep 的宿主自行调度定时器或 Future，并恰好一次
   地以 `HostContinuation::complete`、`fail` 或 `cancel` 结算 continuation。结算幂等：只有第一次
   调用生效，后续调用都返回 `false`。其他线程的结算发布一个 Wake 事件，并在 Realm 有界队列上至多
-  排入一个 Wake 命令；Realm Owner 线程上的结算记录 Wake 事件供 Owner 循环消费。可中止定时器的
+  排入一个 Wake 命令；若该队列已满，则记录原子 Wake-pending 标志，Owner 循环一旦腾出槽位就交付
+  `AsyncWake`，且 `ReleaseCallback` 积压之后也会排空待处理 Task Wake，因此完成事件不会卡在满的
+  有界队列后面。Realm Owner 线程上的结算记录 Wake 事件供 Owner 循环消费。可中止定时器的
   宿主可通过 `HostContinuation::is_settled()` 观察到 Task 或 Realm 关闭触发的取消。Owner 只恢复与
   `(task_id, wait_id)` 匹配的 Task Wait，并忽略过期、已取消或关闭后的事件。Realm 关闭或终止时
   等待中的 continuation 以 `REALM_CLOSED` 结算，因此迟到的宿主完成永远不会触碰已销毁的 Lua State。
@@ -629,7 +638,8 @@ Lua 指令 Hook 不是墙钟 Deadline。它只在 VM 指令之间运行，Lua �
   与 join 注册被移除，并以 `CANCELLED` 恢复，让 Lua 错误路径与 to-close 变量得以展开。Join 者会
   观察到目标的 `CANCELLED` 错误。每个 Task 捕获调用者的 `CallContext` 身份字段（app、instance、
   run、plugin）并拥有新的取消 Token；它由 `task:cancel` 或 Realm 终止取消，不会因为创建它的调用
-  Token 被取消而取消。
+  Token 被取消而取消。取消还会取消该 Task Context 的 Token，使在途宿主审批、Job Wait 或事件发送
+  观察到取消、撤销待处理交互等宿主资源，并以 `CANCELLED` 结算等待中的 continuation。
 - 流是 Realm 拥有、以有界 `HostValue` 数据构成的有界 FIFO。缓冲区满时 `push` 挂起 Task，空时
   `next` 挂起 Task，两个方向都实施背压；向等待消费者交付元素时保持 FIFO 顺序。关闭会以流结束
   唤醒等待消费者、以 `STREAM_CLOSED` 唤醒等待生产者，保留已缓冲元素可读并释放打开流槽位。
@@ -667,6 +677,8 @@ CallContext
   caller_plugin_id?
   instance_id?
   run_id?
+  activation_generation?
+  delegated_principal?
   tool_call_id?
   effective_capabilities
   cancellation
@@ -675,13 +687,21 @@ CallContext
 
 该上下文由 Rust 附加，Lua 不能铸造或改写。
 
-当前已实现的 `CallContext` 携带 App、Instance、Run 与 Plugin 身份以及取消；
-`effective_capabilities`、`tool_call_id` 与 `deadline` 是目标传播点，不是 `freya-lua-host` 的
-`CallContext` 字段。有效授权只保存在 Runtime 拥有的 Host Capability Broker 状态中，以
-`CapabilitySubject` 为键；Runtime 根据上下文身份加上存活激活的 Generation 与 Kernel Scope 解析该
-Subject。Lua Host 永远看不到 `CapabilityRequest`、`CapabilityGrant`、`EffectiveGrants`、
-`CapabilitySubject` 或 Broker，`CallContext` 也绝不携带授权集或特权 Capability 对象。缺少调用者
-身份会以 `CAPABILITY_DENIED` Fail Closed。
+当前已实现的 `CallContext` 携带执行激活的 App、Instance、Run 与 Plugin 身份、不透明
+`activation_generation` Token、取消 Token，以及（对委托服务回调）由 Rust 拥有的
+`delegated_principal`（`CallPrincipal`：原始调用者的 App、Instance、Plugin、激活 Generation 与
+Kernel Scope）；`effective_capabilities`、`tool_call_id` 与 `deadline` 是目标传播点，不是
+`freya-lua-host` 的 `CallContext` 字段。有效授权只保存在 Runtime 拥有的 Host Capability Broker
+状态中，以 `CapabilitySubject` 为键；Runtime 根据上下文身份、存在时的原始调用者 Principal，
+以及存活激活的 Generation 与 Kernel Scope 解析该 Subject。Lua Host 永远看不到
+`CapabilityRequest`、`CapabilityGrant`、`EffectiveGrants`、`CapabilitySubject` 或 Broker，
+`CallContext` 也绝不携带授权集或特权 Capability 对象。
+
+Runtime 解析会校验激活 Generation Token 与当前已发布 Kernel Generation 一致，且精确包 Runtime
+Generation 仍活跃。暂存重载入口加载携带新 Generation Token 而已发布服务 Generation 仍是旧值；
+发布后在途旧 Generation 回调保留旧 Token；两者都会在任何 Broker 检查或宿主操作之前以
+`CAPABILITY_DENIED` Fail Closed，Interaction/Job 解析则以各自结构化拒绝 Code 拒绝。缺少调用者
+身份或 Generation Token 不匹配以 `CAPABILITY_DENIED` Fail Closed。
 
 考虑低权限 App 调用高权限 Host 插件：
 
@@ -698,6 +718,19 @@ Research App
 被调用方更大的授权不会隐式并入调用。确实要提供提升权限的服务，必须暴露单独声明、可
 审计的 privileged operation；代表调用者执行操作时检查原始调用者 Runtime 解析的 Subject，
 而不是被调用方自己的授权。普通 Lua 方法不能成为隐式提权路径。
+
+已实现的 Dispatch 强制执行该规则：`RuntimeDispatcher::call_service` 解析调用激活及其
+Capability Subject（或已委托的原始调用者 Principal），要求执行包声明服务依赖，解析 Provider
+激活及其 Generation，并以 Provider Plugin 身份与 Provider 激活 Generation Token（用于生命周期、
+UI 所有权、Interaction 与 Job 绑定）、调用方 Run 身份、取消 Token，以及原始调用者的
+`CallPrincipal` 委托 Principal 构建被调用方 `CallContext`。嵌套服务调用传播同一原始 Principal。
+在委托回调中提交的 Job 为生命周期与取消绑定到执行激活，而一次性工作回调携带委托 Principal，
+因此调用另一服务的 Job 仍以原始调用者执行 Capability 检查。每次 Capability 检查与复查都会对存活
+状态重新校验委托 Principal（包括 Generation 存活），并要求原始调用者自己的已批准授权；即使
+Provider 仍拥有更大授权，已撤销、已卸载或已重载的调用者也会被拒绝。仅宿主可用的
+`RuntimeHandle::call_service` 入口以 App 包激活身份执行，并把该 App 激活 Subject 作为委托
+Principal 传入。Provider 卸载或重载仍通过 Kernel Scope 与激活 Generation Fence 撤销服务租约与
+执行激活回调。
 
 manifest 请求不等于授权。有效权限来自 Host 策略、Profile 或 App 配置，以及必要时的用户
 批准。Host Capability Broker 通过 `declare` 记录声明，只通过宿主 `approve` 授予已声明请求，并以
@@ -724,8 +757,9 @@ manifest 请求不等于授权。有效权限来自 Host 策略、Profile 或 Ap
   放宽。
 - `CapabilitySubject`：授权绑定的 Runtime 解析身份（App 包、App Instance、Plugin、激活 Generation
   与 Kernel Scope），以及从 Rust 附加身份和存活激活解析它的
-  `CapabilitySubject::from_call_context`。授权只保存在 Runtime 拥有的状态中；`CallContext` 只标识
-  调用者。
+  `CapabilitySubject::from_call_context`。Runtime 还要求上下文激活 Generation Token 匹配已发布
+  Generation，并把委托 `CallPrincipal` 解析为原始调用者的存活 Subject。授权只保存在 Runtime
+  拥有的状态中；`CallContext` 只标识调用者。
 - `HostCapabilityBroker`：内存内 Broker 契约，提供 `declare`、宿主 `approve`、`effective_grants`、
   `check`、`revoke_subject`、`revoke_plugin`、`revoke_instance` 与 `revoke_scope`。声明不产生授权；
   批准只原子接受已声明请求；检查以 `CAPABILITY_UNDECLARED`、`CAPABILITY_DENIED` 或
@@ -926,6 +960,14 @@ payload schema version
 - map key 限制与重复检测。
 - 深度、大小和集合长度限制。
 - 结构化错误值与诊断 traceback 的分离。
+
+`ValueLimits` 约束一次 `HostValue` 转换或校验：`max_depth`、每容器 `max_items`、每字符串或 Key
+的 `max_string_bytes`，以及整个值的 `max_total_values`（每个访问到的值与 Map Key，默认 65,536）
+与 `max_total_string_bytes`（全部复制的字符串与 Key，默认 4 MiB）。共享的无环 Lua 表、字符串与
+Key 被允许并转换为相互独立的拥有拷贝，但每次重复出现都计入整个值预算，因此小型共享 DAG 或重复
+出现的大共享字符串会以 `VALUE_LIMIT_EXCEEDED` 失败，而不会指数展开或无界复制；表循环仍以
+`VALUE_INVALID` 拒绝。`HostValue::validate` 以迭代方式检查相同边界；转换值时 mlua 报告的 Lua
+分配失败会映射为 `MEMORY_LIMIT`。
 
 大二进制对象和高吞吐流使用有作用域的 handle，避免反复复制 Lua table。handle 有所有者、
 可撤销且有上限，不是裸指针。
@@ -1195,8 +1237,8 @@ Lua 的情况下移除待处理请求并以 `INTERACTION_CANCELLED` 唤醒等待
 在受跟踪的 `freya.async` Task 内调用；在 Task 外使用会以 `ASYNC_STATE` 失败且不留下待处理请求。
 `request` 必须是表，只接受以下字段：
 
-- `title`：必填 UTF-8 字符串，长度 1 到 256 字节。缺失、非字符串或空标题以 `VALUE_INVALID` 失败，
-  超长标题以 `INTERACTION_REJECTED` 失败（与 `interaction/v1` 提示上限一致）。
+- `title`：必填 UTF-8 字符串，长度 1 到 256 字节。缺失或非字符串以 `VALUE_INVALID` 失败，空或超长
+  标题以 `INTERACTION_REJECTED` 失败（与 `interaction/v1` 提示上限一致）。
 - `body`：可选 UTF-8 字符串，最多 4096 字节；非字符串以 `VALUE_INVALID` 失败，超长以
   `INTERACTION_REJECTED` 失败。
 - `payload`：可选有界值，按 Realm 值限额转换；省略时为 `null`。
@@ -1442,13 +1484,15 @@ blocking pool 上运行同步后端，并在返回前重新检查取消、撤销
   Runtime 将结构化失败映射为 `EXTENSION_REJECTED`、`CALLBACK_FAILED`、`VALUE_INVALID`、`CANCELLED`
   或 `REALM_CLOSED`。
 - `freya.services.call(name, arguments?)` 以有界服务名（1 至 128 字节）与有界参数值（序列化至多
-  64 KiB）调用 `HostDispatcher::call_service`。Runtime 解析存活调用方激活，要求调用方包 Manifest
-  声明对该服务的依赖（`inject` 或 `optional_inject`），在同一 App Instance Scope 内解析存活的租约
-  Provider 激活，拒绝调用进入调用方自身 Realm，以 Provider Plugin 身份、调用方 Run 身份与取消
-  Token 派生被调用方 `CallContext`，并返回有界服务结果。依赖、身份或 Provider 失败在 Provider
-  回调运行前以 `SERVICE_REJECTED` 失败；回调失败保留原始 Code 于消息中并以 `SERVICE_FAILED` 失败；
-  取消保持 `CANCELLED`。Provider 卸载、重载、Instance 停止与 Generation 变化通过 Kernel Scope 与
-  激活 Lease 撤销服务解析。
+  64 KiB）调用 `HostDispatcher::call_service`。Runtime 解析存活执行激活（含匹配的激活 Generation
+  Token）、原始 Capability Principal 与调用方包依赖声明（`inject` 或 `optional_inject`），在同一
+  App Instance Scope 内解析存活的租约 Provider 激活，拒绝调用进入调用方自身 Realm 或已阻塞 Realm，
+  并以 Provider Plugin 身份与 Provider 激活 Generation Token、调用方 Run 身份、调用方取消 Token
+  与原始调用者的 `CallPrincipal` 委托 Principal 派生被调用方 `CallContext`，返回有界服务结果。
+  嵌套服务调用保留原始委托 Principal。依赖、身份、Generation 或 Provider 失败在 Provider 回调运行前
+  以 `SERVICE_REJECTED` 失败；回调失败保留原始 Code 于消息中并以 `SERVICE_FAILED` 失败；取消保持
+  `CANCELLED`。Provider 卸载、重载、Instance 停止与 Generation 变化通过 Kernel Scope 与激活 Lease
+  撤销服务解析；调用者 Generation 变化或撤销也会拒绝对原始调用者 Subject 的委托 Capability 检查。
 
 由于这些调用在 Realm Owner 线程上同步执行，`RuntimeDispatcher` 在跨 Realm 服务调用等待期间记录
 调用 Plugin Realm 为阻塞；如果 Prompt 收集或 Hook 调用会向同一阻塞 Realm 入队回调，则以
@@ -1531,6 +1575,14 @@ Projection 以及带 Package Store 签名/校验的远程 Registry/网络获取 
 参考 App
 按下文消费此服务；非聊天 `bundles/automation` App 则使用下文的通用 Job/UI 原语。
 
+Loop 执行的所有宿主操作以 default-loop 激活作为执行激活，而宿主 Capability 检查评估调用
+`freya.default_loop` 的原始调用者 Principal。Provider 自己的授权绝不扩大该调用者。调用 Loop
+服务的包必须为自己的 Loop 工作声明并获得相应宿主批准：`freya.tools.invoke` 执行的受保护工具
+调用要求调用激活拥有宿主批准的 `CapabilityRequest::ToolCall`（例如 Chat App 激活，而不是
+`freya.default-loop` Provider）。Prompt 收集、Hook 调用、审批请求、Steer 输入与模型生成通过同一
+委托 Context 保留调用者/Run 身份。内建 `bundles/chat` Manifest 声明 `model = true` 与
+`tool_call = true` 请求，宿主为 Chat 激活批准匹配授权。
+
 ### 内置 Subagent 编排插件包
 
 仓库提供 `bundles/subagent/`，包 id 为 `freya.subagent`（`kind = "plugin"`，版本 `0.1.0`，入口
@@ -1592,11 +1644,14 @@ Subagent Spec 是封闭表：`input` 为必需的 1 至 16384 字节非空白任
 `[SUBAGENT_LOOP_FAILED]`、`[SUBAGENT_LOOP_REJECTED]`、`[SUBAGENT_CANCELLED]`、
 `[SUBAGENT_EXECUTION_FAILED]` 或 `[SUBAGENT_INVALID_RESULT]`，通用 Job 原语将其记录为有界
 `CALLBACK_FAILED` Job 失败；失败 Job 不影响其他 Subagent，也不会继续报告结果。工具调用经
-default-loop 的 Guarded `freya.tools.invoke` 在 `freya.default-loop` Plugin 激活下执行，因此宿主必须
-按上文向 `freya.default-loop` 授予 `CapabilityRequest::ToolCall`；未授权或失败的工具调用留在模型可见
-Transcript 中并被隔离。Job 容量、并发上限与终态保留由通用 `job/v1` 边界决定（`JOB_FULL`、
-`JOB_REJECTED`、`HOST_UNAVAILABLE` 等保留结构化宿主错误码），每个 Job 自动在持久 `job:<n>` 事件流
-记录有序 `workflow_transition` 事实。
+default-loop 的 Guarded `freya.tools.invoke` 执行，原始调用者 Principal 通过 Subagent 服务调用与
+通用 Job 工作 Context 传播：执行激活是 default-loop Provider，但 Capability 检查评估原始调用者
+Subject，因此宿主必须向调用 `freya.subagent` 的调用激活（例如 App 包）授予
+`CapabilityRequest::ToolCall`，而不是向 `freya.default-loop` 授予；仅由 default-loop 或 Subagent
+Provider 持有的授权绝不扩大该调用者。未授权或失败的工具调用留在模型可见 Transcript 中并被隔离。
+Job 容量、并发上限与终态保留由通用 `job/v1` 边界决定（`JOB_FULL`、`JOB_REJECTED`、
+`HOST_UNAVAILABLE` 等保留结构化宿主错误码），每个 Job 自动在持久 `job:<n>` 事件流记录有序
+`workflow_transition` 事实。
 
 插件仅在每次 Plugin 激活的内存中保存跟踪记录。status、result、list 与 cancel 从权威
 `freya.jobs.status` 记录对账，因此已取消或迟到 Job 不会报告错误结果；unload、reload Generation
@@ -1619,9 +1674,11 @@ Loop/工具/Prompt Context 执行、校验拒绝不丢状态、fan_out 并发出
 包内模块 `host/lib/chat.lua` 与 `host/lib/transcript.lua`，元数据标题 `Freya Chat`）。其封闭
 Manifest 声明 `ui = "ui/v1"`、`ui_slots = ["main"]`、`inject = ["freya.default_loop"]`、
 `instances = "single"`、`background = false`，声明命令 `chat`、`clear` 与 `history`，以及
-`model = true` Capability 请求（仅请求，绝不授权）。Bundle 组装会解析 `freya.default_loop`
-Provider，并把内建 `bundles/default-loop` 插件作为该 App 的私有 Plugin 挂载。Chat 仅包含 App
-数据与策略：Runtime 与默认 Loop 不包含任何 Chat 或 Persona 语义。
+`model = true` 与 `tool_call = true` Capability 请求（仅请求，绝不授权）。Bundle 组装会解析
+`freya.default_loop` Provider，并把内建 `bundles/default-loop` 插件作为该 App 的私有 Plugin 挂载。
+Chat 仅包含 App 数据与策略：Runtime 与默认 Loop 不包含任何 Chat 或 Persona 语义。对受保护工具
+调用，宿主为 Chat App 激活批准 `CapabilityGrant::ToolCall`，因为委托服务 Context 评估原始 Chat
+调用者 Subject，而不是 default-loop Provider 的授权。
 
 App 注册一个 `ui/v1` View：位于 `main` Slot、标题 `Chat` 的 `chat.main`。该有界 View 包含带
 无障碍标签的 `scroll` Transcript（`Conversation transcript`），每条记录是有标签的 `panel` 与
@@ -1759,8 +1816,9 @@ Snapshot、Refresh、Clear、UI 线程不调用 Runtime/Lua 与停止/重启清�
 - `message` 必须是合法 UTF-8 Lua 字符串且不超过 `ValueLimits::max_string_bytes`；其他 Lua 类型或
   非法 UTF-8 以 `VALUE_INVALID` 失败，超长消息以 `VALUE_LIMIT_EXCEEDED` 失败。
 - `fields` 可省略或为 nil（空 Map），或为可转换为 `HostValue::Map` 的字符串键 Lua 表。顺序数组、
-  混合或稀疏表、循环引用、function、userdata、thread、非有限数字以及超过 Realm 深度、条目数与
-  字符串限制的值都会在调用宿主前以 `VALUE_INVALID` 或 `VALUE_LIMIT_EXCEEDED` 失败。
+  混合或稀疏表、循环引用、function、userdata、thread、非有限数字以及超过 Realm 深度、条目数、
+  字符串或整个值总预算限制的值都会在调用宿主前以 `VALUE_INVALID` 或 `VALUE_LIMIT_EXCEEDED`
+  失败。
 - 成功后 SDK 调用 `HostDispatcher::log(&HostLogRecord, &CallContext)` 并返回 nil。Record 携带
   封闭级别、有界消息与字段 Map；Context 是 Rust 拥有的当前调用上下文（app、instance、run、plugin
   身份）；Lua 只提供级别、消息与字段，不能伪造或覆盖调用者身份，字段 Key 也不会替换 Context
@@ -1825,9 +1883,9 @@ Snapshot、Refresh、Clear、UI 线程不调用 Runtime/Lua 与停止/重启清�
   有限 Float 编码为有限 JSON 数字，合法 UTF-8 字符串编码为 JSON 字符串，顺序表（`1..n`）编码为
   JSON 数组，字符串键表编码为 JSON 对象；对象 Key 按确定的 `BTreeMap`/UTF-8 排序输出。
 - Function、userdata、thread、循环表、混合或稀疏表、非有限数字（`NaN`、`±infinity`）、非法 UTF-8
-  字符串以及超过 `ValueLimits` 深度、条目数或字符串限制的值都会以 `VALUE_INVALID` 或
-  `VALUE_LIMIT_EXCEEDED` 失败。空 Lua 表遵循 `HostValue` 规则编码为 `{}`，因为 Lua 不区分空数组
-  与空对象。
+  字符串以及超过 `ValueLimits` 深度、条目数、字符串或整个值总预算限制的值都会以
+  `VALUE_INVALID` 或 `VALUE_LIMIT_EXCEEDED` 失败。空 Lua 表遵循 `HostValue` 规则编码为 `{}`，
+  因为 Lua 不区分空数组与空对象。
 - 序列化后的 JSON 文本本身是 Lua 字符串；JSON 语法与转义会使它长于源字符串。
   `ValueLimits::max_string_bytes` 约束每个源字符串与 Key，Realm 内存限制约束 Lua 字符串，而把
   编码结果经 Rust 边界返回时仍适用普通 `HostValue` 字符串限制。
@@ -1843,9 +1901,9 @@ Snapshot、Refresh、Clear、UI 线程不调用 Runtime/Lua 与停止/重启清�
   非法 JSON、尾随内容、非法 UTF-8 或转义、孤立代理项、前导零、未转义控制字符、`NaN`/`Infinity`
   Token，以及重复对象 Key（包括 `"a"` 与 `"\u0061"` 这类解码后相同的 Key）都以
   `VALUE_INVALID` 失败。
-- `ValueLimits::max_depth`、`max_items` 与 `max_string_bytes` 约束解码后的容器及字符串/Key；超过
-  限制以 `VALUE_LIMIT_EXCEEDED` 失败。解码器是迭代式的，因此深输入会按深度限制失败，不会耗尽 Rust
-  栈。
+- `ValueLimits::max_depth`、`max_items`、`max_string_bytes`、`max_total_values` 与
+  `max_total_string_bytes` 约束解码后的容器及字符串/Key；超过限制以 `VALUE_LIMIT_EXCEEDED`
+  失败。解码器是迭代式的，因此深输入会按深度限制失败，不会耗尽 Rust 栈。
 - v1 中 `options` 是封闭的：必须省略、为 nil 或空表。任何选项 Key 都会以 `VALUE_INVALID` 作为
   未知选项失败。
 - JSON `null` 没有独立的 Lua 表示：`HostValue::to_lua` 将其安装为 `nil`，因此对象中的 null 条目
@@ -1886,7 +1944,9 @@ Runtime 通过 `UiTree::from_host_value` Fail Closed 地校验返回树，在每
 `freya.ui.invalidate(view_id)` 校验调用方 Instance 与 Plugin 所有权、标记 View 为 Dirty 并唤醒
 异步合并渲染任务，不阻塞 Realm Owner 线程；未知 View 或属于其他 Plugin 的 View 会以结构化
 `UI_VIEW_NOT_FOUND` 错误失败。失败渲染保留最后一棵已提交树、记录诊断且不推进 Snapshot Revision。
-已撤销、已卸载、已停止与旧 Revision 的 Token 在运行 Lua 前被拒绝。Rune 桌面适配器把这些
+已撤销、已卸载、已停止与旧 Revision 的 Token 在运行 Lua 前被拒绝。重载释放被替换激活
+Generation 时，UI Coordinator 会提交暂存目标，并立即从 Runtime Binding 表撤销该 Generation 的
+Action Binding，因此旧 Generation Token 在替换渲染发布前就已被拒绝。Rune 桌面适配器把这些
 Snapshot 投递到受信任外壳并映射为 Rune 元素。
 
 本地 UI 图像是宿主解析的数据，绝不是 Lua 传入的路径、URL 或裸字节。宿主通过
@@ -1903,7 +1963,10 @@ Instance、Kernel Scope、Plugin 与激活 Generation 注册有界预解码 RGBA
 拒绝以 `UI_ASSET_REJECTED` 失败（消息中保留 `CAPABILITY_UNDECLARED`、`CAPABILITY_DENIED` 或
 `CAPABILITY_REVOKED`），取消以 `CANCELLED` 失败。Lua 永远得不到像素、路径、URL 或 Runtime
 句柄，只能得到解析后的不透明句柄字符串。宿主资源注册与已签发句柄会在所属 Plugin 激活卸载、
-重载，Instance 停止或中止，宿主显式注销以及宿主撤销 Capability 时被撤销。
+重载，Instance 停止或中止，宿主显式注销以及宿主撤销 Capability 时被撤销。资源注册与激活生命周期
+校验是原子的：Coordinator 持有资源生命周期锁，在插入前重新校验精确 Plugin 激活 Generation 仍存活，
+因此并发的重载、卸载、停止或 Capability 撤销要么拒绝注册且不插入任何条目，要么等待并撤销已插入的
+Generation 资源，永不留下无法撤销的过期条目或泄漏每 Instance 存活资源容量。
 
 目标 `freya.ui` SDK 是：
 
@@ -1923,21 +1986,34 @@ View 与 Action 注册随激活暂存，只有与包发布同一次 Commit 后�
 
 `ui/v1` 节点 Schema 封闭：布局节点（`column`、`row`、`panel`、`scroll`、`spacer`、`divider`）、
 内容节点（`text`、`image`）和交互节点（`button`、`text_input`、`select`、`checkbox`），携带
-语义样式 Token、稳定 Key、无障碍标签和命名 Action。附加的本地 `image` 扩展在 `ui/v1` 下向后兼容：
+语义样式 Token、稳定 Key、无障碍标签和命名 Action。`button` 可声明可选的 `draft_input` 指向同树
+`text_input`，Rune 适配器把该输入当前本地草稿作为按钮 Action Payload（`{"value": ...}`）提交，
+Runtime 校验该引用。附加的本地 `image` 扩展在 `ui/v1` 下向后兼容：
 它要求 `key` 与不透明 `asset` 句柄字符串，并接受可选 `label` 与封闭样式 Token `fit`
 （`fit`、`fill`、`stretch`）。未知节点类型、字段、样式键、重复 Key 和未声明 Action 都会
 Fail Closed 地拒绝。节点不携带 HTML、CSS、URL、文件路径、脚本、裸像素字节或宿主对象。校验会
 通过 Runtime 资源 Store 解析 `image` 的 `asset` 句柄，只接受签发给渲染包精确存活 Instance、
 Scope、Plugin 与激活 Generation 的句柄；URL、路径、base64/Data URI 字符串、裸字节、未签发、
 伪造、外部、过期与已撤销句柄都会 Fail Closed 拒绝并保留最后一棵有效 Snapshot。限额覆盖深度、
-节点数、子节点数、字符串长度、选项数、单树 Action 数与单树去重后的资源数；v1 不支持远程资源，
-也不支持任意 Canvas。拥有所有权且有界的 `UiAsset` 像素数据以不透明 `UiAssetId` 为键随已提交
-Snapshot 树传递，因此前端无需调用 Runtime 或 Lua 即可渲染，之后移除资源或渲染失败也不会改变
-已投递的 Snapshot。
+节点数、子节点数、单字符串与整树文本字节（`max_text_bytes` 每字符串 64 KiB，
+`max_total_text_bytes` 对每个保留的 Key、Label、文本、Value、Placeholder、Action 名称、选项与
+资源句柄求和，上限 4 MiB）、选项数、单树 Action 数与单树去重后的资源数；v1 不支持远程资源，
+也不支持任意 Canvas。超过 `max_total_text_bytes` 的树会在继续向拥有树克隆字符串之前以
+`UI_TREE_INVALID` 拒绝。`RuntimeHandle::dispatch_ui_action` 在触碰 Realm 前以迭代方式对 Action
+Payload 校验 Runtime `ValueLimits` 的深度、条目、字符串、整个值总预算与有限性边界，非法 Payload
+以 `UI_ACTION_REJECTED` 拒绝且不运行 Lua 回调；直接调用 `LuaPackageRuntime::invoke_ui_action`
+与 `RealmHandle::invoke_ui_action` 同样在 Lua 运行前以 `VALUE_LIMIT_EXCEEDED` 或
+`VALUE_INVALID` 拒绝非法参数 Payload。拥有所有权且有界的 `UiAsset` 像素数据以不透明 `UiAssetId`
+为键随已提交 Snapshot 树传递，因此前端无需调用 Runtime 或 Lua 即可渲染，之后移除资源或渲染失败
+也不会改变已投递的 Snapshot。
 
 受信任 Rune 外壳拥有窗口、菜单、对话框和全局界面框架。Rune 桌面适配器把校验后的 `UiNode` 树
-映射到宿主拥有的 Slot 内的 Rune 元素，绝不执行 Lua。滚动偏移、焦点、选择、IME 组合和临时输入
-文本属于展示状态。
+映射到宿主拥有的 Slot 内的 Rune 元素，绝不执行 Lua。滚动偏移、焦点、选择、IME 组合、Select
+弹出层展开/高亮和临时输入文本属于展示状态；受控 Select 提供本地无障碍 Listbox/Option 弹出层、
+指针与键盘选择并提交所选选项值，审批对话框是带背景惰性与防重复提交守卫的模态 Rune 焦点陷阱。
+受控 Rune `text_input` 提交会本地拒绝超过 `MAX_CONTROLLED_TEXT_INPUT_BYTES`
+（65,536 UTF-8 字节，与默认 `UiLimits::max_text_bytes` 一致）的草稿，不认领 Action Token、不调用
+Sink，也不触碰 Runtime 或 Lua；草稿保留在本地编辑器中以便缩短后重新提交。
 
 通用平台操作都与 App 无关，并由 Runtime 契约暴露：
 
@@ -1974,8 +2050,16 @@ App 自定义形状位于有界 `HostValue` 载荷中，Schema 归 App 或 Plugi
 Delta、输出分片、工具进度与临时 `RunEvent` 更新永远不是持久日志条目。`EventLogService` 以
 Fail Closed 方式校验封闭 kind、标签与有界载荷，原子分配每流序号与全局事件身份，以
 `EVENT_LOG_FULL` 强制执行每流、每 Instance 与总量配额，在可替换 `EventLogStore` 上提供有界
-游标读取与流元数据，并在重新打开时恢复经过校验的状态。`EventLogJsonCodec` 是封闭单行 JSON
-记录编解码器；`MemoryEventLogStore` 易失，`FileEventLogStore` 以每行一条记录持久化单个仅追加
+游标读取与流元数据，并在重新打开时恢复经过校验的状态。默认 `EventLogLimits` 允许每流
+4,096 条、每 Instance 65,536 条流、每次有界读取 256 条与总共 65,536 条存储条目；每 Instance
+流配额与存储条目配额对齐，使每个 Run 拥有 `run:<run_id>` 流、每个 Job 拥有 `job:<n>` 流的长生命周期
+Instance 不会在数百个生命周期任务后耗尽默认配额；宿主可通过 `EventLogLimits` 与
+`EventLogService::in_memory_with_limits`/`open_file` 配置更紧的边界。`EventLogJsonCodec`
+是封闭单行 JSON
+记录编解码器；其重复 Key 扫描器按 Codec `ValueLimits::max_depth`（并以 `serde_json` 递归上限
+封顶）约束 JSON 容器嵌套，因此在 4 MiB 行上限内过深的记录会在扫描器或解析器耗尽 Rust 栈之前以
+`EVENT_LOG_INVALID` 拒绝。`MemoryEventLogStore` 易失，`FileEventLogStore` 以每行一条记录持久化
+单个仅追加
 `<root>/eventlog.v1.jsonl` 文件，追加后同步并以 Fail Closed 方式恢复，拒绝损坏或撕裂记录、
 不支持的版本、临时 kind 以及序号或身份缺口，且不截断已存储事实。Runtime 拥有一个服务；
 `RuntimeHandle::append_event` 校验存活 App Instance，`read_events`、`latest_event_sequence`、
@@ -2065,25 +2149,34 @@ Drain 是否干净。任何 Lua SDK
 
 1. 在触碰 Runtime 状态前校验替换包：身份与位置、Manifest Kind、App Managed 信任模式、依赖契约
    （重复提供者、缺失必需提供者、自依赖、必需服务环，以及停止提供其他已挂载包仍依赖的服务），
-   对磁盘包根还使用与发现相同的 Manifest、路径、符号链接、树结构与 Lua 语法规则。失败返回稳定
+   对磁盘包根还使用与发现相同的 Manifest、路径、符号链接、隐藏条目、有界树结构与 Lua 语法规则。失败返回稳定
    的 `RELOAD_REJECTED`、`RELOAD_PENDING`、`INVALID_ARGUMENT`、`PACKAGE_NOT_LAUNCHABLE`、
    `MANIFEST_*`、`PACKAGE_LAYOUT_INVALID`、`PACKAGE_ROOT_INVALID` 或 `LUA_FAILED` 错误，并让当前
    Generation 继续服务。
 2. 在旧 Generation 继续服务时于新 App Managed Realm 中准备新 Generation。模块缓存从空开始，因此
-   变化的 Manifest、入口与包内模块会被重新读取。加载或发布失败会回滚暂存 UI Claim，并让旧
-   Generation 继续为命令、View、Action Token、资源、Job 与交互服务，绝不留下注册了一半的新实现。
-3. 绑定到被替换 Generation 的活跃 App Run 在加载开始前取消，提交后绑定到被替换 Generation 的迟到
-   Run 也会取消；等待者看到 `RUN_CANCELLED`，绑定 Run 的待决 Interaction 被撤销。旧 Job、待决
-   Interaction、Capability、本地 UI 资源与待决渲染以结构化取消撤销或按 Generation Fence
-   （`JOB_CANCELLED`、`INTERACTION_CANCELLED`、`CAPABILITY_REVOKED`，过期渲染被丢弃）。
+   变化的 Manifest、入口与包内模块会被重新读取。暂存入口加载携带新激活 Generation Token，而已
+   发布 Generation 仍是旧值，因此加载期间发起的带权限宿主调用会在任何 Broker 检查或后端操作之前
+   Fail Closed（Capability 调用返回 `CAPABILITY_DENIED`，Interaction/Job 返回结构化拒绝）：失败重载
+   被拒绝的新包无法借用旧 Generation 的授权。加载或发布失败会回滚暂存 UI Claim，并让旧 Generation
+   带着现有已批准授权继续为命令、View、Action Token、资源、Job 与交互服务，绝不留下注册了一半的
+   新实现。
+3. 绑定到被替换 Generation 的活跃 App Run 在提交边界取消，即替换发布后、旧激活 Drain 前；等待者
+   看到 `RUN_CANCELLED`，绑定 Run 的待决 Interaction 被撤销。失败或被取消的重载绝不触发该边界，
+   旧 Generation 的活跃 Run 与排队 Steer 输入保持不变。旧 Job、待决 Interaction、Capability、Action
+   Binding、本地 UI 资源与待决渲染以结构化取消撤销或按 Generation Fence（`JOB_CANCELLED`、
+   `INTERACTION_CANCELLED`、`CAPABILITY_REVOKED`，过期渲染被丢弃）。失败暂存重载回滚只撤销自己的
+   激活 Generation，保留仍在服务 Generation 的 Job 与 Interaction。发布后才恢复执行的旧 Generation
+   在途回调携带过期 Generation Token，即使新 Generation 已有新授权，也会在 Capability、Interaction、
+   Job 或服务解析前被拒绝。
 4. 发布时 Kernel 原子退出旧注册并提交新服务、Event、Prompt 片段、Hook 与 Tool Source；Registry
    刷新后只列出新工具定义。旧 Generation 的激活 Token 被撤销后不能再应答命令、服务、Event、UI
    回调或资源查找。
 5. UI Coordinator 在旧已提交 Claim、Target、树与 Action Token 继续服务时暂存替换 Claim。旧
    Generation 释放时，存活的暂存替换在一个 Claim 锁内提交：仍存在的贡献 ID 在新渲染发布前保留
-   最后一次已提交树，被移除的 ID 消失，对等 Action Token 刷新到新 Revision，旧 Generation 的资源
-   与 Token 被撤销。待决旧渲染按调度器 Generation Fence 丢弃；非法新树保留最后一次已提交树并记录
-   诊断。
+   最后一次已提交树，被移除的 ID 消失，对等 Action Token 刷新到新 Revision，旧 Generation 的资源与
+   Action Binding 在替换渲染完成前就从 Resource Store 与 Action Binding 表立即撤销。本地 UI 资源注册
+   在 Coordinator 资源生命周期锁下与释放和 Instance 关闭串行，并在插入前重新校验激活 Generation。
+   待决旧渲染按调度器 Generation Fence 丢弃；非法新树保留最后一次已提交树并记录诊断。
 6. App 重载时私有 Plugin 保持隔离，私有 Plugin 重载时 App 与兄弟 Plugin 保持不变，除非依赖契约被
    拒绝。重载后的 `stop_app` 会卸载已提交 Generation 并关闭其 Scope。App Instance ID、Scope、App
    设置、持久 EventLog 与存储跨重载保留；任意 Lua 内存不会保留，需要跨重载保留的状态必须显式
@@ -2145,7 +2238,13 @@ Host 暴露当前生命周期、等待中的依赖、活跃 generation、任务�
 ### Capability
 
 - 缺少 capability 在操作时失败。
-- 高权限被调用方不会隐式扩大调用者授权；特权操作检查原始调用者的 Subject。
+- 高权限被调用方不会隐式扩大调用者授权；特权操作检查原始调用者的 Subject。服务调用通过嵌套
+  服务调用与 Job 工作 Context 传播原始调用者的 `CallPrincipal`，对存活状态重新校验，绝不加入
+  被调用方自己的授权。
+- `CallContext` 激活 Generation Token 必须匹配已发布 Generation；暂存重载入口加载与过期旧
+  Generation 回调在 Capability、Interaction、Job 或服务解析前被拒绝。
+- 旧 Generation 的 UI Action Binding 在激活释放时于替换渲染发布前从 Binding 表撤销；本地 UI
+  资源注册在 Coordinator 资源生命周期锁下原子地重新校验激活存活。
 - 没有 Host 批准时，manifest 请求不产生权限；批准只接受已声明请求，未声明、拒绝和已撤销检查分别
   返回 `CAPABILITY_UNDECLARED`、`CAPABILITY_DENIED` 或 `CAPABILITY_REVOKED`。
 - Unload、Reload 与 Stop 撤销对被撤销的 Subject、Instance 或 Scope 是终止性的。
@@ -2172,9 +2271,10 @@ Host 暴露当前生命周期、等待中的依赖、活跃 generation、任务�
 
 当前已实现的垂直切片覆盖阶段 1–9 的部分内容，包括阶段 8 中的 `capability/v1` 请求/授权模型、
 Host Capability Broker、Guarded Tool Dispatcher 的 `ToolCall` 强制执行、Runtime 存储、网络与进程
-Broker/生命周期接线与 Lua `freya.storage`、`freya.network`、`freya.process` SDK，以及
-`freya-capabilities` 中自包含的 App 私有存储、网络、进程与 Sandbox 适配器；模型调用 Broker 强制
-执行、Sandbox 隔离所需的 Runtime Host Capability Broker/停止生命周期接线与对应 Lua SDK、委托权限、
+Broker/生命周期接线与 Lua `freya.storage`、`freya.network`、`freya.process` SDK，
+`freya-capabilities` 中自包含的 App 私有存储、网络、进程与 Sandbox 适配器，以及按激活
+Generation Fence 的 `CallContext` 解析与服务调用者 Principal 传播；模型调用 Broker 强制
+执行、Sandbox 隔离所需的 Runtime Host Capability Broker/停止生命周期接线与对应 Lua SDK、
 真实网络 Transport Driver 与真实 OS 进程及 Sandbox 专属 Enforcer 后端仍未完成，阶段 10 尚未开始。
 
 1. **Realm**：单 Lua 5.4 state、owner 队列、模块加载器和资源预算。
@@ -2198,11 +2298,12 @@ Broker/生命周期接线与 Lua `freya.storage`、`freya.network`、`freya.proc
    `projects/freya-rune` 的 Rune 桌面适配器。
 8. **Capability 完整化**：CallContext 传播、存储隔离和委托权限。（已实现 `capability/v1` 请求/
    授权模型、Host Capability Broker、Guarded Tool Dispatcher 的 `ToolCall` 强制执行、Runtime 存储、
-   网络与进程 Broker/生命周期接线与不可变 Lua `freya.storage`、`freya.network`、`freya.process`
-   SDK，并且 `freya-capabilities` 中自包含的 App 私有存储、网络、进程与 Sandbox 适配器已存在；
-   模型调用 Broker 强制执行、Sandbox 隔离所需的 Runtime Host Capability Broker 与 App Instance
-   停止接线和对应 Lua SDK、委托权限、真实网络 Transport Driver 与真实 OS 进程及 Sandbox 专属
-   Enforcer 后端仍未完成。）
+   网络与进程 Broker/生命周期接线、不可变 Lua `freya.storage`、`freya.network`、`freya.process`
+   SDK、按激活 Generation Fence 的 `CallContext` 解析以及跨嵌套服务调用与 Job 工作 Context 的
+   服务调用者 Principal 传播，并且 `freya-capabilities` 中自包含的 App 私有存储、网络、进程与
+   Sandbox 适配器已存在；模型调用 Broker 强制执行、Sandbox 隔离所需的 Runtime Host Capability
+   Broker 与 App Instance 停止接线和对应 Lua SDK、真实网络 Transport Driver 与真实 OS 进程及
+   Sandbox 专属 Enforcer 后端仍未完成。）
 9. **第二个参考 App**：证明 Runtime 不依赖聊天的非聊天 App。
    （已作为内建 `bundles/automation` 非聊天参考 App 在未修改 Host 与共享语义 UI 上实现；Research
    尚未实现。）

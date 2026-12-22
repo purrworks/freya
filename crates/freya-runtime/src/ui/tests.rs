@@ -66,6 +66,7 @@ fn sample_tree() -> UiTree {
                         key: UiKey::new("send"),
                         label: "Send".to_owned(),
                         action: test_token(1),
+                        draft_input: None,
                         style: UiStyle {
                             variant: Some(UiVariant::Primary),
                             ..UiStyle::default()
@@ -244,6 +245,7 @@ fn default_ui_limits_bound_every_dimension_and_validate() {
     assert_eq!(limits.max_nodes, 4096);
     assert_eq!(limits.max_children, 256);
     assert_eq!(limits.max_text_bytes, 65_536);
+    assert_eq!(limits.max_total_text_bytes, 4 * 1024 * 1024);
     assert_eq!(limits.max_options, 256);
     assert_eq!(limits.max_actions, 256);
 
@@ -273,6 +275,10 @@ fn zero_ui_limits_are_rejected_with_invalid_argument() {
         },
         UiLimits {
             max_text_bytes: 0,
+            ..UiLimits::default()
+        },
+        UiLimits {
+            max_total_text_bytes: 0,
             ..UiLimits::default()
         },
         UiLimits {

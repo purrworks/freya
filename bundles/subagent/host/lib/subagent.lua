@@ -488,7 +488,7 @@ local function handle_fan_out(arguments)
         if receipt == nil then
             for _, submitted in ipairs(receipts) do
                 pcall(function()
-                    return freya.jobs.cancel(submitted.job_id)
+                    return freya.jobs.cancel(submitted.receipt.job_id)
                 end)
             end
             return failure(

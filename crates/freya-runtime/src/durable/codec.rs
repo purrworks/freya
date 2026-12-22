@@ -39,6 +39,28 @@ use super::protocol::EventLogVersion;
 /// produced by [`EventLogJsonCodec`].
 const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
 
+/// Extra JSON container levels around one bounded payload: the root record
+/// object plus a payload field container and room for the record envelope.
+const RECORD_ENVELOPE_DEPTH: usize = 4;
+
+/// Upper bound on JSON container nesting accepted by the duplicate-key
+/// scanner, matching `serde_json`'s own default recursion limit so a deep line
+/// is rejected as [`RuntimeErrorCode::EventLogInvalid`] before either scanner
+/// or parser can exhaust the Rust stack.
+const MAX_SCAN_NESTING_DEPTH: usize = 128;
+
+/// Returns the container nesting limit for the duplicate-key scanner.
+///
+/// The scanner must accept every record whose payload can satisfy the codec's
+/// [`ValueLimits::max_depth`], plus the root record and payload envelope, while
+/// remaining bounded independently of the input line length.
+fn scan_nesting_limit(limits: &ValueLimits) -> usize {
+    limits
+        .max_depth
+        .saturating_add(RECORD_ENVELOPE_DEPTH)
+        .min(MAX_SCAN_NESTING_DEPTH)
+}
+
 /// Codec seam between one durable event log entry and its encoded record.
 ///
 /// A codec owns only serialization and deserialization of `eventlog/v1` data.
@@ -150,7 +172,17 @@ impl EventLogCodec for EventLogJsonCodec {
                 Self::MAX_RECORD_BYTES
             )));
         }
-        if let Some(duplicate) = find_duplicate_object_key(encoded) {
+        let scan_limit = scan_nesting_limit(&self.value_limits);
+        let duplicate = match find_duplicate_object_key(encoded, scan_limit) {
+            Ok(duplicate) => duplicate,
+            Err(JsonScanError::TooDeep) => {
+                return Err(invalid(format!(
+                    "event log record JSON nesting exceeds {scan_limit} levels"
+                )))
+            }
+            Err(JsonScanError::Malformed) => None,
+        };
+        if let Some(duplicate) = duplicate {
             return Err(invalid(format!(
                 "event log record has duplicate field `{duplicate}`"
             )));
@@ -415,14 +447,20 @@ fn field_label(path: &str, field: &str) -> String {
     }
 }
 
-fn find_duplicate_object_key(source: &str) -> Option<String> {
+enum JsonScanError {
+    Malformed,
+    TooDeep,
+}
+
+fn find_duplicate_object_key(
+    source: &str,
+    max_nesting: usize,
+) -> Result<Option<String>, JsonScanError> {
     let bytes = source.as_bytes();
     let mut index = 0usize;
     let mut duplicate = None;
-    match scan_json_value(bytes, source, &mut index, &mut duplicate) {
-        Ok(()) => duplicate,
-        Err(()) => None,
-    }
+    scan_json_value(bytes, source, &mut index, &mut duplicate, 0, max_nesting)?;
+    Ok(duplicate)
 }
 
 fn scan_json_value(
@@ -430,10 +468,15 @@ fn scan_json_value(
     source: &str,
     index: &mut usize,
     duplicate: &mut Option<String>,
-) -> Result<(), ()> {
+    depth: usize,
+    max_nesting: usize,
+) -> Result<(), JsonScanError> {
     skip_json_whitespace(bytes, index);
-    match bytes.get(*index).copied().ok_or(())? {
+    match bytes.get(*index).copied().ok_or(JsonScanError::Malformed)? {
         b'{' => {
+            if depth >= max_nesting {
+                return Err(JsonScanError::TooDeep);
+            }
             *index += 1;
             skip_json_whitespace(bytes, index);
             if bytes.get(*index) == Some(&b'}') {
@@ -449,10 +492,10 @@ fn scan_json_value(
                 }
                 skip_json_whitespace(bytes, index);
                 if bytes.get(*index) != Some(&b':') {
-                    return Err(());
+                    return Err(JsonScanError::Malformed);
                 }
                 *index += 1;
-                scan_json_value(bytes, source, index, duplicate)?;
+                scan_json_value(bytes, source, index, duplicate, depth + 1, max_nesting)?;
                 skip_json_whitespace(bytes, index);
                 match bytes.get(*index) {
                     Some(b',') => *index += 1,
@@ -460,11 +503,14 @@ fn scan_json_value(
                         *index += 1;
                         return Ok(());
                     }
-                    _ => return Err(()),
+                    _ => return Err(JsonScanError::Malformed),
                 }
             }
         }
         b'[' => {
+            if depth >= max_nesting {
+                return Err(JsonScanError::TooDeep);
+            }
             *index += 1;
             skip_json_whitespace(bytes, index);
             if bytes.get(*index) == Some(&b']') {
@@ -472,7 +518,7 @@ fn scan_json_value(
                 return Ok(());
             }
             loop {
-                scan_json_value(bytes, source, index, duplicate)?;
+                scan_json_value(bytes, source, index, duplicate, depth + 1, max_nesting)?;
                 skip_json_whitespace(bytes, index);
                 match bytes.get(*index) {
                     Some(b',') => *index += 1,
@@ -480,7 +526,7 @@ fn scan_json_value(
                         *index += 1;
                         return Ok(());
                     }
-                    _ => return Err(()),
+                    _ => return Err(JsonScanError::Malformed),
                 }
             }
         }
@@ -497,16 +543,20 @@ fn scan_json_value(
                 *index += 1;
             }
             if *index == start {
-                return Err(());
+                return Err(JsonScanError::Malformed);
             }
             Ok(())
         }
     }
 }
 
-fn scan_json_string(bytes: &[u8], source: &str, index: &mut usize) -> Result<String, ()> {
+fn scan_json_string(
+    bytes: &[u8],
+    source: &str,
+    index: &mut usize,
+) -> Result<String, JsonScanError> {
     if bytes.get(*index) != Some(&b'"') {
-        return Err(());
+        return Err(JsonScanError::Malformed);
     }
     let start = *index;
     *index += 1;
@@ -514,15 +564,15 @@ fn scan_json_string(bytes: &[u8], source: &str, index: &mut usize) -> Result<Str
         *index += 1;
         if byte == b'\\' {
             if *index >= bytes.len() {
-                return Err(());
+                return Err(JsonScanError::Malformed);
             }
             *index += 1;
         } else if byte == b'"' {
-            let token = source.get(start..*index).ok_or(())?;
-            return serde_json::from_str::<String>(token).map_err(|_| ());
+            let token = source.get(start..*index).ok_or(JsonScanError::Malformed)?;
+            return serde_json::from_str::<String>(token).map_err(|_| JsonScanError::Malformed);
         }
     }
-    Err(())
+    Err(JsonScanError::Malformed)
 }
 
 fn skip_json_whitespace(bytes: &[u8], index: &mut usize) {

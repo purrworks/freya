@@ -54,7 +54,11 @@ deterministic prompt-section assembly through `freya.prompt.collect`; backend ho
 `freya.run.take_input`; and awaitable approval through `freya.approval.request` in the async `start`
 operation. App bundles mount it as a private plugin by declaring an `inject` dependency on
 `freya.default_loop`. The package contains all agent-loop, prompt and approval policy; the runtime
-provides only generic capabilities.
+provides only generic capabilities. Host capability checks inside the loop evaluate the original
+caller principal that invoked `freya.default_loop`; the provider's own grants never widen that
+caller. A package calling the loop must declare and be host-approved for the capabilities its loop
+work uses, including `CapabilityRequest::ToolCall` on the calling activation for guarded
+`freya.tools.invoke` calls.
 
 ## Built-in subagent orchestration plugin
 
@@ -124,10 +128,13 @@ markers `[SUBAGENT_LOOP_FAILED]`, `[SUBAGENT_LOOP_REJECTED]`, `[SUBAGENT_CANCELL
 as a bounded `CALLBACK_FAILED` failure whose message preserves the marker and loop code; status and
 result normalize the marker into `error = { code = "SUBAGENT_*", message }` and expose the raw
 bounded host `job_error`. Failures isolate to one job. Tool calls execute through the default loop's
-guarded `freya.tools.invoke` under the `freya.default-loop` plugin context, so callers grant
-`CapabilityRequest::ToolCall` to `freya.default-loop`; ungranted or failing tool calls remain
-model-facing transcript errors and the loop still completes. Every job records its ordered
-`workflow_transition` facts automatically on the durable `job:<n>` event stream.
+guarded `freya.tools.invoke` with the requesting caller principal propagated through the subagent
+service call and the generic job work context: the executing activation is the default-loop
+provider, but capability checks evaluate the original caller's subject, so the host grants
+`CapabilityRequest::ToolCall` to the caller activation that invoked `freya.subagent` (for example
+the app package), not to `freya.default-loop`; a provider grant never widens the caller. Ungranted
+or failing tool calls remain model-facing transcript errors and the loop still completes. Every job
+records its ordered `workflow_transition` facts automatically on the durable `job:<n>` event stream.
 
 Records are in-memory per plugin activation and always reconcile from authoritative host job records
 on status, result, list and cancel, so a cancelled or late job never reports a false result. Unload,
@@ -157,10 +164,12 @@ replaceable Lua plugin rather than a runtime capability.
 entry `host/init.lua`, modules `host/lib/chat.lua` and `host/lib/transcript.lua`). Its closed
 manifest declares `ui = "ui/v1"`, `ui_slots = ["main"]`, `inject = ["freya.default_loop"]`,
 `instances = "single"`, `background = false`, metadata title `Freya Chat`, commands `chat`, `clear`
-and `history`, and a `model = true` capability request (a declaration request only; it grants
-nothing). App bundle assembly resolves the `freya.default_loop` provider and mounts
+and `history`, and `model = true` plus `tool_call = true` capability requests (declaration requests
+only; they grant nothing). App bundle assembly resolves the `freya.default_loop` provider and mounts
 `bundles/default-loop` as the app's private plugin. Chat is app data and policy only: the runtime
-and the default loop contain no chat or persona semantics.
+and the default loop contain no chat or persona semantics. For guarded tool calls the host approves
+`CapabilityGrant::ToolCall` for the Chat app activation, because the delegated service context
+evaluates the original Chat caller subject rather than the default-loop provider's grants.
 
 The app registers one `ui/v1` view, `chat.main` in the `main` slot titled `Chat`. It renders a
 bounded, labeled `scroll` transcript (`Conversation transcript`) with one labeled `panel` and `text`

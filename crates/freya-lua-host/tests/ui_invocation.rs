@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use freya_lua_host::{
     CallContext, Cancellation, HostDispatcher, HostLlmRequest, HostLlmResponse, HostValue, LuaHost,
     LuaHostError, LuaHostErrorCode, LuaRegistrations, PackageSource, RealmHandle, RealmLimits,
+    ValueLimits,
 };
 
 use common::{block_on, expect_err, expect_ok, test_dispatcher};
@@ -162,6 +163,57 @@ fn view_and_action_callbacks_return_host_values_through_typed_invocation() {
         Some(&HostValue::String("payload".to_owned()))
     );
     assert_eq!(result.get("accepted"), Some(&HostValue::Bool(true)));
+    realm.shutdown();
+}
+
+#[test]
+fn ui_action_payloads_outside_realm_value_limits_are_rejected_before_lua_runs() {
+    let limits = RealmLimits {
+        value_limits: ValueLimits::new(2, 2, 8),
+        ..RealmLimits::default()
+    };
+    let host = expect_ok(LuaHost::with_limits(test_dispatcher(), limits));
+    let realm = expect_ok(host.start_realm());
+    let registrations = expect_ok(load_entry(&realm, UI_ENTRY));
+    let callback = registrations.actions[0].callback;
+
+    let deep = HostValue::Array(vec![HostValue::Array(vec![HostValue::Array(vec![
+        HostValue::Null,
+    ])])]);
+    let oversized = HostValue::String("123456789".to_owned());
+    let too_many = HostValue::Array(vec![HostValue::Null, HostValue::Null, HostValue::Null]);
+    let too_many_keys = HostValue::map([
+        ("a".to_owned(), HostValue::Null),
+        ("b".to_owned(), HostValue::Null),
+        ("c".to_owned(), HostValue::Null),
+    ]);
+    for (payload, code) in [
+        (deep, LuaHostErrorCode::ValueLimitExceeded),
+        (oversized, LuaHostErrorCode::ValueLimitExceeded),
+        (too_many, LuaHostErrorCode::ValueLimitExceeded),
+        (too_many_keys, LuaHostErrorCode::ValueLimitExceeded),
+        (
+            HostValue::map([("text".to_owned(), HostValue::Float(f64::NAN))]),
+            LuaHostErrorCode::ValueInvalid,
+        ),
+    ] {
+        let error = expect_err(block_on(realm.invoke_ui_action(
+            callback,
+            payload,
+            CallContext::new(),
+        )));
+        assert_eq!(error.code(), code);
+    }
+
+    let result = expect_ok(block_on(realm.invoke_ui_action(
+        callback,
+        HostValue::map([("text".to_owned(), HostValue::String("hello".to_owned()))]),
+        CallContext::new(),
+    )));
+    assert_eq!(
+        result.get("sent"),
+        Some(&HostValue::String("hello".to_owned()))
+    );
     realm.shutdown();
 }
 

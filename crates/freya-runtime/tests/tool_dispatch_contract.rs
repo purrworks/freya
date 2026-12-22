@@ -380,6 +380,9 @@ fn foreign_identity_and_cancellation_reject_before_lua_runs() {
     let second = start(&runtime);
     grant_tool_call(&runtime, &first, "lua.guard.app");
     grant_tool_call(&runtime, &second, "lua.guard.app");
+    let generation = expect_ok(runtime.capability_subject(&first, "lua.guard.app"))
+        .generation()
+        .to_string();
 
     let context_for_second = CallContext::new()
         .with_app("lua.guard.app")
@@ -448,6 +451,7 @@ fn foreign_identity_and_cancellation_reject_before_lua_runs() {
         .with_app("lua.guard.app")
         .with_instance(first.as_str())
         .with_plugin("lua.guard.app")
+        .with_activation_generation(generation.clone())
         .with_cancellation(cancellation);
     expect_code(
         block_on(runtime.invoke_tool_with_context(
@@ -464,7 +468,8 @@ fn foreign_identity_and_cancellation_reject_before_lua_runs() {
     let valid_context = CallContext::new()
         .with_app("lua.guard.app")
         .with_instance(first.as_str())
-        .with_plugin("lua.guard.app");
+        .with_plugin("lua.guard.app")
+        .with_activation_generation(generation);
     let value = expect_ok(block_on(runtime.invoke_tool_with_context(
         &first,
         &valid_context,

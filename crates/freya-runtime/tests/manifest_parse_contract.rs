@@ -1590,6 +1590,40 @@ fn parsing_and_resolution_never_execute_package_code() {
 }
 
 #[test]
+fn deeply_nested_manifest_values_fail_closed_without_stack_overflow() {
+    for (label, value) in [
+        (
+            "nested array",
+            format!("{}1{}", "[".repeat(17), "]".repeat(17)),
+        ),
+        (
+            "nested inline table",
+            format!("{}1{}", "{ key = ".repeat(17), "}".repeat(17)),
+        ),
+    ] {
+        let source = format!("{MINIMAL_MANIFEST}value = {value}\n");
+        let error = assert_invalid_contains(&source, label, &["nesting", "line 8", "column"]);
+        assert!(
+            error.message().contains("manifest line 8"),
+            "{label}: diagnostic must carry the source position: {}",
+            error.message()
+        );
+    }
+
+    let huge = format!("{MINIMAL_MANIFEST}value = {}\n", "[".repeat(30_000));
+    assert!(
+        huge.len() <= PackageManifest::MAX_MANIFEST_BYTES,
+        "the deep test manifest must fit the 64 KiB text bound"
+    );
+    let error = assert_invalid_contains(&huge, "very deep array", &["nesting", "line 8"]);
+    assert!(
+        error.message().contains("manifest line 8"),
+        "the deep diagnostic must carry the source position: {}",
+        error.message()
+    );
+}
+
+#[test]
 fn resolved_entry_path_exposes_only_confined_path() {
     let directory = TestDirectory::new("resolved-type");
     let root = directory.path();

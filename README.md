@@ -45,15 +45,18 @@ project lives in `projects/freya-rune` and its executable is still `freya`.
 The workspace pins Rust 1.99.1 in `rust-toolchain.toml` and `Cargo.toml` because the Rune desktop
 dependency requires it. Run `make setup` once per clone to install JavaScript tooling and the pinned
 cargo-deny. Use `make fmt` to format Rust with `rustfmt` and Markdown with Prettier. Use
-`make fmt-check` to check without modifying files. Run `make doc` for rustdoc and `make ci` for the
-complete current gate: formatting, locked Cargo check, tests, Clippy, feature checks, rustdoc and
-cargo-deny with warnings denied.
+`make fmt-check` to check without modifying files. Run `make test-package` for the standard-library
+desktop packaging and release-workflow tests. Run `make doc` for rustdoc and `make ci` for the
+complete current gate: formatting, locked Cargo check, tests, desktop packaging tests, Clippy,
+feature contracts with diff checks, rustdoc and cargo-deny with warnings denied.
 
 ## Continuous integration
 
 `CI Required` runs on GitHub for every pull request and is required on `main`. It covers the local
-gate, feature and lock contracts, cargo-deny, Rune desktop build and headless tests, Windows/macOS
-tests and binary builds, and the pinned Rust 1.99.1 toolchain.
+gate, feature and lock contracts, cargo-deny, desktop packaging and release-workflow tests, Rune
+desktop build and headless tests, Windows/macOS tests and binary builds, and the pinned Rust 1.99.1
+toolchain. The `test` job installs the same Rune Linux runtime libraries as the desktop job, and
+every workflow checkout disables persisted credentials.
 
 ## Desktop packaging and release
 
@@ -98,12 +101,16 @@ python3 scripts/test_package_desktop.py
 
 Packaging validates the repository package roots `bundles/`, `plugins/` and `skills/` without
 executing package code: package manifests must declare `schema = "manifest/v1"` and a confined Lua
-entry, symlinks and special files are rejected, hidden and generated local files (`.DS_Store`,
-`.env`, `__pycache__`, `node_modules`, and similar) are excluded, and visible secret-like files such
-as `*.key`, `*.pem`, `*.p12` or `*.pfx` fail closed. Archive creation normalizes timestamps,
-ownership and permissions so repeated runs are byte-for-byte deterministic, and every produced
-archive is re-opened and validated for the required layout, sorted checksums and absence of
-traversal names, links, duplicates or missing binaries.
+entry, symlinks and special files are rejected, hidden, local and generated files (`.DS_Store`,
+`.env`, `__pycache__`, `node_modules`, `dist/`, `dist-isolation/`, `target/`, `*.pyc`, `*.pyo`,
+`*.local`, `*.tsbuildinfo`, `*.rs.bk`, and similar) are excluded at every nesting level, and visible
+secret-like files such as `*.key`, `*.pem`, `*.p12` or `*.pfx` fail closed. Archive creation
+normalizes timestamps, ownership and permissions so repeated unsigned (pre-signing) runs produce
+byte-for-byte deterministic archives, metadata and checksums; platform signing and notarization add
+timestamps and signature material, so signed artifacts vary between runs. Every produced archive is
+re-opened and validated fail-closed for the required layout, sorted checksums, member readability,
+and absence of traversal names, links, special device/FIFO members, duplicates or missing binaries;
+corrupt or truncated archives fail with structured `ARCHIVE_INVALID` errors.
 
 At startup the `freya` executable resolves explicit `DesktopConfig` package roots or
 `FREYA_PACKAGE_ROOTS` first, then existing `bundles/`, `plugins/` and `skills/` roots under the
@@ -112,19 +119,30 @@ none: next to the executable for the Linux and Windows archive layouts, or under
 `Contents/Resources` directory when the executable is inside `Contents/MacOS` of a macOS `Freya.app`
 bundle. When no candidate has roots, the embedded demo remains the fallback.
 
-Signing credentials come from environment variables only, never from repository files or command
-lines, and command-failure diagnostics redact configured secret values:
+Signing credentials come from environment variables rather than repository files, and
+command-failure diagnostics redact configured secret values. Child `cargo`, `rustc` and helper
+processes run with a filtered environment that excludes all `FREYA_*` signing credentials and
+unrelated secrets while keeping `PATH`, `HOME`, locale and Cargo/Rust toolchain essentials. Exact
+command-line exposure depends on the tool: the GPG passphrase is passed on stdin rather than argv;
+`codesign` receives the identity and optional keychain path; `xcrun notarytool` prefers the keychain
+profile (no password argument), while the apple-id/team-id/password fallback passes `--password` to
+notarytool where it is visible to local processes on the signing host; `signtool` prefers the
+certificate-store thumbprint flow, while the PFX fallback passes `/f` and `/p` where the password is
+visible to local processes on the signing host; and the release workflow's temporary keychain
+provisioning passes keychain/certificate passwords to `security` as arguments on the ephemeral
+runner. Temporary signing material is removed afterward.
 
 - **macOS:** `FREYA_MACOS_SIGN_IDENTITY` is required with `codesign`; `FREYA_MACOS_KEYCHAIN`
   optionally selects a keychain. Optional notarization requires either
-  `FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE` or all of `FREYA_MACOS_NOTARY_APPLE_ID`,
-  `FREYA_MACOS_NOTARY_TEAM_ID` and `FREYA_MACOS_NOTARY_PASSWORD`; the script submits a temporary
-  archive with `xcrun notarytool`, staples the bundle with `xcrun stapler staple` and verifies it
-  with `xcrun stapler validate`. Ad-hoc identity `-` is rejected.
+  `FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE` (preferred; avoids a password argument) or all of
+  `FREYA_MACOS_NOTARY_APPLE_ID`, `FREYA_MACOS_NOTARY_TEAM_ID` and `FREYA_MACOS_NOTARY_PASSWORD`; the
+  script submits a temporary archive with `xcrun notarytool`, staples the bundle with
+  `xcrun stapler staple` and verifies it with `xcrun stapler validate`. Ad-hoc identity `-` is
+  rejected.
 - **Windows:** exactly one of `FREYA_WINDOWS_SIGN_PFX` (with `FREYA_WINDOWS_SIGN_PFX_PASSWORD`) or
-  `FREYA_WINDOWS_SIGN_THUMBPRINT` is required with `signtool`; optional
-  `FREYA_WINDOWS_SIGN_TIMESTAMP_URL` adds RFC 3161 timestamping. Signing is verified with
-  `signtool verify /pa /all`.
+  `FREYA_WINDOWS_SIGN_THUMBPRINT` (preferred certificate-store flow, passed as `/sha1`) is required
+  with `signtool`; optional `FREYA_WINDOWS_SIGN_TIMESTAMP_URL` adds RFC 3161 timestamping. Signing
+  is verified with `signtool verify /pa /all`.
 - **Linux:** `FREYA_GPG_KEY_ID` names an imported GPG secret key and optional `FREYA_GPG_PASSPHRASE`
   is passed on stdin rather than in arguments; GPG detach-signs the checksum file with `--armor` and
   verifies the detached signature.
@@ -133,13 +151,27 @@ Tools are located on `PATH` or overridden with `FREYA_CODESIGN_TOOL`, `FREYA_XCR
 `FREYA_SIGNTOOL_TOOL`, `FREYA_GPG_TOOL`, `FREYA_CARGO_TOOL` and `FREYA_RUSTC_TOOL`.
 
 `.github/workflows/release.yml` runs on `v*` tag pushes and manual `workflow_dispatch` inputs
-`version` and `allow_unsigned` (default `false`). It creates a draft release, packages Linux, macOS
-and Windows in parallel with the pinned checkout/toolchain actions and Rust 1.99.1, wires platform
-signing secrets, verifies every platform artifact, then downloads the draft assets in a finalize job
-to verify and merge the sorted `SHA256SUMS`, optionally GPG-sign the merged checksum, and publish
-the release. With `allow_unsigned` left at `false`, missing signing secrets or tools fail closed;
-setting it to `true` runs the packaging script with `--unsigned` and records `signed: false` in
-every platform metadata file. Repository secrets and variables used by the workflow:
+`version` and `allow_unsigned` (default `false`). Manual dispatch is restricted by a job guard to
+the protected default branch `refs/heads/main`; tag pushes verify that the tagged commit is checked
+out at `HEAD` and is an ancestor of protected `origin/main` before a draft release is created. The
+workflow keeps top-level `contents: read`, grants `contents: write` only on the release-writing
+jobs, sets `persist-credentials: false` on every checkout, scopes signing secrets to their platform
+matrix entry, and passes `--repo "$GITHUB_REPOSITORY"` to every `gh release` invocation. Its
+non-cancelling concurrency group is keyed to the resolved release tag (`release-v<version>`), so a
+manual dispatch and tag push for the same release serialize instead of racing. It creates a draft
+release, packages Linux, macOS and Windows in parallel with the pinned checkout/toolchain actions
+and Rust 1.99.1, verifies each platform's expected archive, metadata, checksum and signed-state
+contract before upload, then downloads the draft assets in a finalize job to verify that all three
+platform archives (one Linux `.tar.gz` and two `.zip`), three `freya-release/v1` metadata files,
+three per-platform checksum files and the merged sorted `SHA256SUMS` (six entries checked with
+`sha256sum --check --strict`) are present and consistent. In signed mode (the default) finalize
+validates verified signing flags in every platform metadata file, requires and verifies the Linux
+per-platform `.sha256.asc` GPG checksum signature (and verifies any uploaded `.sha256.asc`), and
+creates a merged `SHA256SUMS.asc` GPG signature; an explicitly unsigned release
+(`allow_unsigned: true`) requires `signed: false` metadata, rejects unexpected signatures, and skips
+GPG entirely. Missing signing secrets or tools fail closed on the signed path; the dispatch
+`allow_unsigned: true` input explicitly passes `--unsigned` and records `signed: false` in every
+platform metadata file. Repository secrets and variables used by the workflow:
 
 - macOS: `FREYA_MACOS_SIGN_IDENTITY`; optional certificate import via
   `FREYA_MACOS_SIGN_CERT_BASE64`, `FREYA_MACOS_SIGN_CERT_PASSWORD` and

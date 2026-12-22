@@ -49,7 +49,12 @@ use super::store::EventLogStore;
 const DEFAULT_MAX_ENTRIES_PER_STREAM: usize = 4096;
 
 /// Default maximum number of event streams stored per app instance.
-const DEFAULT_MAX_STREAMS_PER_INSTANCE: usize = 256;
+///
+/// The runtime owns one durable stream per run (`run:<run_id>`) and per job
+/// (`job:<n>`), so the default matches the global stored-entry quota instead of
+/// exhausting after a few hundred lifecycle tasks. Hosts that need tighter
+/// bounds configure explicit [`EventLogLimits`].
+const DEFAULT_MAX_STREAMS_PER_INSTANCE: usize = 65_536;
 
 /// Default maximum number of entries returned by one bounded read.
 const DEFAULT_MAX_READ_ENTRIES: usize = 256;

@@ -1540,3 +1540,99 @@ fn a_reload_candidate_cannot_satisfy_another_plugin_before_it_publishes() {
     ));
     assert_eq!(consumer_created.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn a_failed_reload_keeps_the_last_good_factory_for_later_dependency_restarts() {
+    let kernel = Kernel::new();
+    let (consumer_v1, consumer_v1_created) = factory(
+        descriptor("test.restore-consumer", "1.0.0")
+            .provide(PROVIDER_B)
+            .require(PROVIDER_A)
+            .on_provider_replace(ProviderReplacePolicy::Restart),
+        |context| {
+            let _handle = context.register(PROVIDER_B, Arc::new(10))?;
+            Ok(())
+        },
+    );
+    expect_ok(poll_ready(
+        &mut Box::pin(kernel.mount(provider("test.restore-provider", PROVIDER_A, 1))),
+        Waker::noop(),
+        "the provider mount",
+    ));
+    let mounted = expect_ok(poll_ready(
+        &mut Box::pin(kernel.mount(consumer_v1)),
+        Waker::noop(),
+        "the consumer mount",
+    ));
+    assert_eq!(mounted.version().as_str(), "1.0.0");
+    assert_eq!(expect_ok(kernel.resolve(PROVIDER_B)).value(), &10);
+    assert_eq!(consumer_v1_created.load(Ordering::SeqCst), 1);
+
+    let (failing_v2, failing_created) = factory(
+        descriptor("test.restore-consumer", "2.0.0")
+            .provide(PROVIDER_B)
+            .require(PROVIDER_A)
+            .on_provider_replace(ProviderReplacePolicy::Restart),
+        |context| {
+            Err(KernelError::ServiceNotFound {
+                service: "test.restore.failure".into(),
+                scope: context.scope_id(),
+            })
+        },
+    );
+    let error = expect_err(poll_ready(
+        &mut Box::pin(kernel.reload(failing_v2)),
+        Waker::noop(),
+        "the failing reload",
+    ));
+    expect_code(&error, KernelErrorCode::PluginLoadFailed);
+    assert_eq!(failing_created.load(Ordering::SeqCst), 1);
+    let current = kernel
+        .plugin_handle(plugin_id("test.restore-consumer"))
+        .unwrap_or_else(|| panic!("the old consumer activation must remain active"));
+    assert_eq!(current.version().as_str(), "1.0.0");
+    assert_eq!(current.generation(), mounted.generation());
+    assert_eq!(expect_ok(kernel.resolve(PROVIDER_B)).value(), &10);
+
+    // Removing the provider pends the consumer and drains its old activation.
+    expect_ok(poll_ready(
+        &mut Box::pin(kernel.unload(plugin_id("test.restore-provider"))),
+        Waker::noop(),
+        "the provider unload",
+    ));
+    assert_eq!(
+        kernel.plugin_state(plugin_id("test.restore-consumer")),
+        Some(PluginState::Pending)
+    );
+    // Re-mounting a compatible provider restarts the consumer with the last
+    // known good factory and descriptor, never the failed replacement.
+    let provider_v2 = provider("test.restore-provider", PROVIDER_A, 7);
+    expect_ok(poll_ready(
+        &mut Box::pin(kernel.mount(provider_v2)),
+        Waker::noop(),
+        "the replacement provider mount",
+    ));
+    let report = poll_ready(
+        &mut Box::pin(kernel.settle_pending()),
+        Waker::noop(),
+        "the dependency settle",
+    );
+    assert!(
+        report.failed().is_empty(),
+        "settle failures: {:?}",
+        report.failed()
+    );
+    let restarted = kernel
+        .plugin_handle(plugin_id("test.restore-consumer"))
+        .unwrap_or_else(|| panic!("the consumer must restart after the provider returns"));
+    assert_eq!(restarted.state(), PluginState::Active);
+    assert_eq!(restarted.version().as_str(), "1.0.0");
+    assert!(restarted.generation() > mounted.generation());
+    assert_eq!(expect_ok(kernel.resolve(PROVIDER_B)).value(), &10);
+    assert_eq!(consumer_v1_created.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        failing_created.load(Ordering::SeqCst),
+        1,
+        "the failed replacement factory must not be reused for a restart"
+    );
+}

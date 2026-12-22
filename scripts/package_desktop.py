@@ -2,7 +2,7 @@
 """Package, sign and verify the freya desktop executable for release.
 
 The script builds (or accepts a prebuilt) ``freya`` binary and stages a
-deterministic platform archive:
+platform archive with normalized timestamps, ownership and permissions:
 
 * macOS: ``Freya.app`` (``Contents/Info.plist``, ``Contents/MacOS/freya`` and
   package roots under ``Contents/Resources``) in a ``.zip`` archive.
@@ -10,11 +10,21 @@ deterministic platform archive:
   ``README.md`` in a ``.tar.gz`` archive.
 * Windows: ``freya.exe`` with the same package roots in a ``.zip`` archive.
 
+Unsigned (pre-signing) archives, metadata and checksums are byte-for-byte
+deterministic across runs. Platform signing and notarization add timestamps and
+signature material, so signed artifacts vary between runs.
+
 Packaging writes the archive, a ``freya-release/v1`` metadata JSON document and
 a sorted ``SHA256SUMS`` file. Signing is an explicit policy choice: pass
 ``--unsigned`` to record ``signed: false`` in metadata, or ``--sign`` /
 ``--require-signing`` to use platform-native signing. Signing credentials come
-only from environment variables, signing and verification failures are
+from environment variables rather than repository files. Child processes run
+with a filtered environment that excludes ``FREYA_*`` signing credentials and
+unrelated environment secrets. Some platform tools still require credential
+arguments on their command line: ``signtool`` PFX signing passes ``/p`` and
+``xcrun notarytool`` apple-id/password notarization passes ``--password`` to
+the tool process; prefer the thumbprint and keychain-profile flows. The GPG
+passphrase is passed on stdin. Signing and verification failures are
 fail-closed, and no artifact is published to the output directory unless every
 signing and verification step succeeds. Only the Python standard library is
 used.
@@ -36,6 +46,7 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -56,8 +67,87 @@ FORBIDDEN_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"
 FORBIDDEN_SECRET_NAMES = frozenset(
     {"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa", "credentials", "secrets"}
 )
-LOCAL_GENERATED_NAMES = frozenset({"__pycache__", "node_modules"})
-LOCAL_GENERATED_SUFFIXES = (".pyc", ".pyo")
+LOCAL_GENERATED_DIR_NAMES = frozenset(
+    {"__pycache__", "node_modules", "dist", "dist-isolation", "target"}
+)
+LOCAL_GENERATED_SUFFIXES = (".pyc", ".pyo", ".local", ".tsbuildinfo", ".rs.bk")
+ARCHIVE_FORMAT_ERRORS = (
+    tarfile.TarError,
+    zipfile.BadZipFile,
+    gzip.BadGzipFile,
+    zlib.error,
+    EOFError,
+)
+# Child cargo/rustc/signing tools receive only these process and toolchain
+# variables. Every `FREYA_*` signing secret and unrelated environment secret is
+# excluded; callers may still pass explicit overrides for an intentional tool.
+COMMAND_ENV_ALLOWLIST = frozenset(
+    {
+        # POSIX and Windows process basics.
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TZ",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "SystemRoot",
+        "SYSTEMROOT",
+        "windir",
+        "ComSpec",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "SystemDrive",
+        "OS",
+        # Cargo and Rust toolchain configuration.
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_DIST_SERVER",
+        "RUSTUP_UPDATE_ROOT",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET",
+        "CARGO_BUILD_JOBS",
+        "CARGO_INCREMENTAL",
+        "CARGO_TERM_COLOR",
+        "RUSTC",
+        "RUSTDOC",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "NUM_JOBS",
+        "CC",
+        "CXX",
+        "AR",
+        "CFLAGS",
+        "CXXFLAGS",
+        "LDFLAGS",
+        "PKG_CONFIG",
+        "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
+        "LIBCLANG_PATH",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "MACOSX_DEPLOYMENT_TARGET",
+        # Imported GPG key home for Linux release signing.
+        "GNUPGHOME",
+    }
+)
 SECRET_ENV_NAMES = (
     "FREYA_GPG_PASSPHRASE",
     "FREYA_MACOS_KEYCHAIN_PASSWORD",
@@ -87,6 +177,18 @@ class CommandResult:
     stderr: str
 
 
+def filtered_command_environment(base: Mapping[str, str]) -> Dict[str, str]:
+    """Return the minimal allowlisted environment for child build/signing tools."""
+    environment: Dict[str, str] = {}
+    for name in sorted(COMMAND_ENV_ALLOWLIST):
+        if name.startswith("FREYA_"):
+            continue
+        value = base.get(name)
+        if value is not None:
+            environment[name] = value
+    return environment
+
+
 class CommandRunner:
     """Thin subprocess seam that can be replaced by tests."""
 
@@ -101,9 +203,10 @@ class CommandRunner:
         env: Optional[Mapping[str, str]] = None,
         input_text: Optional[str] = None,
     ) -> CommandResult:
-        command_env = None
+        # Do not inherit the full ambient environment: cargo, rustc and helper
+        # tools receive only allowlisted essentials plus explicit overrides.
+        command_env = filtered_command_environment(os.environ)
         if env is not None:
-            command_env = dict(os.environ)
             command_env.update(env)
         try:
             completed = subprocess.run(
@@ -509,11 +612,10 @@ def copy_package_tree(
             "package `{}` could not be read: {}".format(package_label, error),
         ) from error
     for name in names:
-        if name.startswith(".") or name in LOCAL_GENERATED_NAMES:
-            # Hidden and generated local files (editor state, .env, .DS_Store,
-            # __pycache__, node_modules) never enter a release.
-            continue
-        if name.lower().endswith(LOCAL_GENERATED_SUFFIXES):
+        if name.startswith(".") or name.lower().endswith(LOCAL_GENERATED_SUFFIXES):
+            # Hidden, generated and local-only files (editor state, .env,
+            # .DS_Store, *.pyc, *.local, *.tsbuildinfo, *.rs.bk) never enter a
+            # release.
             continue
         if is_secret_like_name(name):
             raise PackagingError(
@@ -539,6 +641,11 @@ def copy_package_tree(
                 "package `{}` contains symlink `{}`".format(package_label, source),
             )
         if stat.S_ISDIR(metadata.st_mode):
+            if name in LOCAL_GENERATED_DIR_NAMES:
+                # Repository-generated/local directories such as target/,
+                # dist/, dist-isolation/, node_modules/ and __pycache__ never
+                # enter a release, including at any nested depth.
+                continue
             copy_package_tree(source, destination, package_label)
             continue
         if not stat.S_ISREG(metadata.st_mode):
@@ -900,31 +1007,51 @@ def validate_archive_entry_name(raw_name: str) -> str:
 
 
 def read_archive_member_text(archive_path: Path, member_name: str) -> str:
-    if archive_path.name.endswith(".zip"):
-        with zipfile.ZipFile(archive_path, "r") as archive:
-            try:
-                data = archive.read(member_name)
-            except KeyError as error:
-                raise PackagingError(
-                    "ARCHIVE_LAYOUT_INVALID",
-                    "archive is missing required member `{}`".format(member_name),
-                ) from error
-            return data.decode("utf-8")
-    with tarfile.open(archive_path, "r:gz") as archive:
-        try:
-            member = archive.getmember(member_name)
-        except KeyError as error:
-            raise PackagingError(
-                "ARCHIVE_LAYOUT_INVALID",
-                "archive is missing required member `{}`".format(member_name),
-            ) from error
-        extracted = archive.extractfile(member)
-        if extracted is None:
-            raise PackagingError(
-                "ARCHIVE_LAYOUT_INVALID",
-                "archive member `{}` is not a regular file".format(member_name),
-            )
-        return extracted.read().decode("utf-8")
+    try:
+        if archive_path.name.endswith(".zip"):
+            with zipfile.ZipFile(archive_path, "r") as archive:
+                try:
+                    data = archive.read(member_name)
+                except KeyError as error:
+                    raise PackagingError(
+                        "ARCHIVE_LAYOUT_INVALID",
+                        "archive is missing required member `{}`".format(member_name),
+                    ) from error
+        else:
+            with tarfile.open(archive_path, "r:gz") as archive:
+                try:
+                    member = archive.getmember(member_name)
+                except KeyError as error:
+                    raise PackagingError(
+                        "ARCHIVE_LAYOUT_INVALID",
+                        "archive is missing required member `{}`".format(member_name),
+                    ) from error
+                if member.issym() or member.islnk() or not member.isfile():
+                    raise PackagingError(
+                        "ARCHIVE_LAYOUT_INVALID",
+                        "archive member `{}` is not a regular file".format(member_name),
+                    )
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    raise PackagingError(
+                        "ARCHIVE_LAYOUT_INVALID",
+                        "archive member `{}` is not a regular file".format(member_name),
+                    )
+                data = extracted.read()
+    except PackagingError:
+        raise
+    except ARCHIVE_FORMAT_ERRORS as error:
+        raise PackagingError(
+            "ARCHIVE_INVALID",
+            "archive `{}` is corrupt or truncated: {}".format(archive_path.name, error),
+        ) from error
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise PackagingError(
+            "ARCHIVE_LAYOUT_INVALID",
+            "archive member `{}` is not valid UTF-8: {}".format(member_name, error),
+        ) from error
 
 
 def required_layout(platform: str) -> Dict[str, str]:
@@ -971,68 +1098,96 @@ def validate_archive(
     expected_entries: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, str]:
     actual: Dict[str, str] = {}
-    if archive_path.name.endswith(".tar.gz"):
-        with tarfile.open(archive_path, "r:gz") as archive:
-            for member in archive.getmembers():
-                if member.issym() or member.islnk():
-                    raise PackagingError(
-                        "ARCHIVE_UNSAFE_ENTRY",
-                        "archive entry `{}` is a link; release archives must contain "
-                        "only regular files and directories".format(member.name),
-                    )
-                normalized = validate_archive_entry_name(member.name)
-                if member.isdir():
-                    kind = "dir"
-                elif member.isfile():
-                    kind = "executable" if (member.mode & 0o111) else "file"
-                else:
-                    raise PackagingError(
-                        "ARCHIVE_UNSAFE_ENTRY",
-                        "archive entry `{}` has an unsupported file type".format(
-                            member.name
-                        ),
-                    )
-                if normalized in actual:
-                    raise PackagingError(
-                        "ARCHIVE_INVALID",
-                        "archive contains duplicate entry `{}`".format(normalized),
-                    )
-                actual[normalized] = kind
-    elif archive_path.name.endswith(".zip"):
-        with zipfile.ZipFile(archive_path, "r") as archive:
-            for info in archive.infolist():
-                raw_name = info.filename
-                normalized = validate_archive_entry_name(raw_name)
-                mode = info.external_attr >> 16
-                if stat.S_ISLNK(mode):
-                    raise PackagingError(
-                        "ARCHIVE_UNSAFE_ENTRY",
-                        "archive entry `{}` is a symlink; release archives must contain "
-                        "only regular files and directories".format(raw_name),
-                    )
-                file_type = stat.S_IFMT(mode)
-                if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
-                    raise PackagingError(
-                        "ARCHIVE_UNSAFE_ENTRY",
-                        "archive entry `{}` has an unsupported file type".format(
-                            raw_name
-                        ),
-                    )
-                if raw_name.endswith("/") or file_type == stat.S_IFDIR:
-                    kind = "dir"
-                else:
-                    kind = "executable" if (mode & 0o111) else "file"
-                if normalized in actual:
-                    raise PackagingError(
-                        "ARCHIVE_INVALID",
-                        "archive contains duplicate entry `{}`".format(normalized),
-                    )
-                actual[normalized] = kind
-    else:
+    try:
+        if archive_path.name.endswith(".tar.gz"):
+            with tarfile.open(archive_path, "r:gz") as archive:
+                for member in archive.getmembers():
+                    if member.issym() or member.islnk():
+                        raise PackagingError(
+                            "ARCHIVE_UNSAFE_ENTRY",
+                            "archive entry `{}` is a link; release archives must contain "
+                            "only regular files and directories".format(member.name),
+                        )
+                    if member.isdev():
+                        raise PackagingError(
+                            "ARCHIVE_UNSAFE_ENTRY",
+                            "archive entry `{}` is a special device or FIFO; release "
+                            "archives must contain only regular files and "
+                            "directories".format(member.name),
+                        )
+                    normalized = validate_archive_entry_name(member.name)
+                    if member.isdir():
+                        kind = "dir"
+                    elif member.isfile():
+                        kind = "executable" if (member.mode & 0o111) else "file"
+                    else:
+                        raise PackagingError(
+                            "ARCHIVE_UNSAFE_ENTRY",
+                            "archive entry `{}` has an unsupported file type".format(
+                                member.name
+                            ),
+                        )
+                    if normalized in actual:
+                        raise PackagingError(
+                            "ARCHIVE_INVALID",
+                            "archive contains duplicate entry `{}`".format(normalized),
+                        )
+                    actual[normalized] = kind
+                    if kind != "dir":
+                        extracted = archive.extractfile(member)
+                        if extracted is None:
+                            raise PackagingError(
+                                "ARCHIVE_INVALID",
+                                "archive entry `{}` is not readable".format(member.name),
+                            )
+                        while extracted.read(1024 * 1024):
+                            pass
+        elif archive_path.name.endswith(".zip"):
+            with zipfile.ZipFile(archive_path, "r") as archive:
+                for info in archive.infolist():
+                    raw_name = info.filename
+                    normalized = validate_archive_entry_name(raw_name)
+                    mode = info.external_attr >> 16
+                    if stat.S_ISLNK(mode):
+                        raise PackagingError(
+                            "ARCHIVE_UNSAFE_ENTRY",
+                            "archive entry `{}` is a symlink; release archives must contain "
+                            "only regular files and directories".format(raw_name),
+                        )
+                    file_type = stat.S_IFMT(mode)
+                    if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                        raise PackagingError(
+                            "ARCHIVE_UNSAFE_ENTRY",
+                            "archive entry `{}` has an unsupported file type".format(
+                                raw_name
+                            ),
+                        )
+                    if raw_name.endswith("/") or file_type == stat.S_IFDIR:
+                        kind = "dir"
+                    else:
+                        kind = "executable" if (mode & 0o111) else "file"
+                    if normalized in actual:
+                        raise PackagingError(
+                            "ARCHIVE_INVALID",
+                            "archive contains duplicate entry `{}`".format(normalized),
+                        )
+                    actual[normalized] = kind
+                    if kind != "dir":
+                        with archive.open(info, "r") as member_file:
+                            while member_file.read(1024 * 1024):
+                                pass
+        else:
+            raise PackagingError(
+                "ARCHIVE_INVALID",
+                "unsupported archive extension for `{}`".format(archive_path.name),
+            )
+    except PackagingError:
+        raise
+    except ARCHIVE_FORMAT_ERRORS as error:
         raise PackagingError(
             "ARCHIVE_INVALID",
-            "unsupported archive extension for `{}`".format(archive_path.name),
-        )
+            "archive `{}` is corrupt or truncated: {}".format(archive_path.name, error),
+        ) from error
 
     required = required_layout(platform)
     for name, kind in required.items():
@@ -1178,6 +1333,10 @@ def macos_notarization_args(env: Mapping[str, str]) -> Optional[List[str]]:
     present = {key: env.get(key, "").strip() for key in keys}
     if not any(present.values()):
         return None
+    # Prefer the keychain profile: it avoids passing a password argument on
+    # notarytool's command line. The documented apple-id/team-id/password
+    # fallback must pass `--password` to notarytool because notarytool has no
+    # non-interactive stdin/environment-password option.
     profile = present["FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE"]
     apple_id = present["FREYA_MACOS_NOTARY_APPLE_ID"]
     team_id = present["FREYA_MACOS_NOTARY_TEAM_ID"]
@@ -1316,6 +1475,8 @@ def sign_windows_bundle(
     target = layout.stage_root / DESKTOP_WINDOWS_EXECUTABLE_NAME
     sign_args = [signtool, "sign", "/fd", "sha256"]
     if pfx:
+        # The certificate-store thumbprint flow is preferred; the documented
+        # PFX fallback requires signtool to receive the password via `/p`.
         sign_args.extend(["/f", pfx, "/p", password])
     else:
         sign_args.extend(["/sha1", thumbprint])

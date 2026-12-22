@@ -23,10 +23,10 @@ use freya_runtime::{
     discover_packages, AppInstanceId, ApprovalDecision, BackendHookMode, BackendHookRequest,
     CallContext, CapabilityDeclaration, CapabilityGrant, CapabilityRequest, EventLogKind,
     EventLogLimits, EventLogService, HostValue, InteractionHandle, InteractionKind,
-    InteractionPrompt, JobSpec, LuaPackage, PackageId, PackageKind, PackageReplacePolicy,
-    PackageSource, PackageStore, PromptSectionRequest, RealmTrustMode, ReloadOutcome, Runtime,
-    RuntimeError, RuntimeErrorCode, RuntimeHandle, UiActionRequest, UiActionToken, UiNode,
-    UiSnapshot, UiTree,
+    InteractionPrompt, JobFailure, JobSpec, JobState, LuaPackage, PackageId, PackageInstallLimits,
+    PackageKind, PackageReplacePolicy, PackageSource, PackageStore, PromptSectionRequest,
+    RealmTrustMode, ReloadOutcome, Runtime, RuntimeError, RuntimeErrorCode, RuntimeHandle,
+    UiActionRequest, UiActionToken, UiNode, UiSnapshot, UiTree,
 };
 use purr_kit::inference::Provider;
 
@@ -208,11 +208,16 @@ fn dispatch(
     block_on(runtime.dispatch_ui_action(UiActionRequest::new(token, values)))
 }
 
-fn app_context(instance: &AppInstanceId, plugin: &str) -> CallContext {
+fn app_context(runtime: &Runtime, instance: &AppInstanceId, plugin: &str) -> CallContext {
+    let subject = expect_ok(
+        runtime.capability_subject(instance, plugin),
+        "app context subject",
+    );
     CallContext::new()
         .with_app(APP_ID)
         .with_instance(instance.as_str())
         .with_plugin(plugin)
+        .with_activation_generation(subject.generation().to_string())
 }
 
 fn approval_prompt(title: &str) -> InteractionPrompt {
@@ -414,7 +419,7 @@ fn reloading_an_app_cancels_old_runs_and_revokes_old_jobs_interactions_capabilit
         block_on(runtime.start_app(app("1.0.0", APP_V1), Vec::new())),
         "start app",
     );
-    let context = app_context(&instance, APP_ID);
+    let context = app_context(&runtime, &instance, APP_ID);
     let old_subject = expect_ok(
         runtime.capability_subject(&instance, APP_ID),
         "subject before",
@@ -631,7 +636,7 @@ fn reloading_a_private_plugin_switches_its_authority_and_refreshes_peer_tokens()
         view_texts(plugin_view.tree()),
         vec!["panel one", "button:Panel"]
     );
-    let plugin_context = app_context(&instance, "lua.reload.plugin");
+    let plugin_context = app_context(&runtime, &instance, "lua.reload.plugin");
     let old_subject = expect_ok(
         runtime.capability_subject(&instance, "lua.reload.plugin"),
         "plugin subject before reload",
@@ -1019,7 +1024,7 @@ fn a_failed_reload_keeps_the_old_generation_serving_every_surface() {
         block_on(runtime.start_app(app("1.0.0", APP_V1), Vec::new())),
         "start app",
     );
-    let context = app_context(&instance, APP_ID);
+    let context = app_context(&runtime, &instance, APP_ID);
     let before = snapshot(&runtime, &instance);
     let before_revision = before.revision();
     let old_token = first_action(before.views()[0].tree());
@@ -1068,7 +1073,10 @@ fn a_failed_reload_keeps_the_old_generation_serving_every_surface() {
         RuntimeErrorCode::LuaFailed,
         "load callback failure rollback",
     );
-    assert!(failed.message().contains("load exploded") || !failed.message().is_empty());
+    assert!(
+        failed.message().contains("load exploded"),
+        "the failed reload must retain the Lua load failure detail: {failed}"
+    );
 
     let after = snapshot(&runtime, &instance);
     assert_eq!(
@@ -1316,6 +1324,39 @@ fn reload_from_root_revalidates_manifest_files_symlinks_and_modules() {
     write_file(
         package_root.join("lib/value.lua"),
         "return { value = 'two' }",
+    );
+
+    // Hidden entries and trees beyond the shared installation bounds fail
+    // closed on the reload path before any runtime state changes.
+    write_file(package_root.join(".secret"), "return {}\n");
+    let hidden_error = expect_err(block_on(
+        runtime.reload_package_from_root(&instance, &package_root),
+    ));
+    assert_eq!(
+        hidden_error.code(),
+        RuntimeErrorCode::PackageLayoutInvalid,
+        "{hidden_error}"
+    );
+    assert!(hidden_error.message().contains("hidden"), "{hidden_error}");
+    let _ = fs::remove_file(package_root.join(".secret"));
+    let deep_root = package_root.join("host").join("d00");
+    let mut nested = deep_root.clone();
+    expect_ok(fs::create_dir_all(&nested), "create reload depth directory");
+    for index in 1..PackageInstallLimits::DEFAULT_MAX_DEPTH {
+        nested = nested.join(format!("d{index:02}"));
+        expect_ok(
+            fs::create_dir_all(&nested),
+            "create nested reload depth directory",
+        );
+    }
+    expect_code(
+        block_on(runtime.reload_package_from_root(&instance, &package_root)),
+        RuntimeErrorCode::PackageLayoutInvalid,
+        "oversized reload tree depth",
+    );
+    expect_ok(
+        fs::remove_dir_all(&deep_root),
+        "remove reload depth directories",
     );
 
     // An escaping entry path fails with the stable manifest path-escape code.
@@ -2151,4 +2192,280 @@ impl Drop for TempDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+#[test]
+fn a_failed_staged_reload_keeps_old_generation_jobs_and_interactions_serving() {
+    let runtime = Runtime::without_provider();
+    let instance = expect_ok(
+        block_on(runtime.start_app(app("1.0.0", APP_V1), Vec::new())),
+        "start app",
+    );
+    let context = app_context(&runtime, &instance, APP_ID);
+    let interaction = expect_ok(
+        runtime.request_interaction(&context, approval_prompt("survives registration rollback")),
+        "pending interaction before failed reload",
+    );
+    let request_id = interaction.request_id();
+    let gate_event = JobSpec::new("gated", HostValue::Null);
+    let gate_spec = expect_ok(gate_event, "gated job spec");
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let gated_job = expect_ok(
+        runtime.submit_job(&instance, APP_ID, gate_spec, move |_context, _input| {
+            Box::pin(async move {
+                match gate_rx.await {
+                    Ok(result) => result,
+                    Err(_) => match JobFailure::new("GATE_DROPPED", "the gate was dropped") {
+                        Ok(failure) => Err(failure),
+                        Err(error) => panic!("the test failure envelope must be valid: {error}"),
+                    },
+                }
+            })
+        }),
+        "submit gated job before failed reload",
+    );
+    let gated_id = gated_job.job_id();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match runtime.job(&gated_id) {
+            Ok(record) if record.state() == JobState::Running => break,
+            Ok(_) => {}
+            Err(error) => panic!("the gated job lookup failed: {error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the gated job never entered Running"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // The replacement loads its Lua entry (after the activation added its job
+    // and interaction revocation effects) but fails registration because it
+    // provides an undeclared service.
+    let partial = LuaPackage::new(APP_ID, "2.0.0").with_source(PackageSource::inline(
+        r#"freya.context.register_service("reload.service", function()
+    return { version = "two" }
+end)"#,
+        "@lua.reload.app/partial-provide/init.lua",
+    ));
+    let error = expect_err(block_on(runtime.reload_app(&instance, partial)));
+    assert_eq!(error.code(), RuntimeErrorCode::ReloadRejected, "{error}");
+
+    assert_eq!(
+        expect_ok(runtime.job(&gated_id), "gated job after failed reload").state(),
+        JobState::Running,
+        "a failed staged rollback must not cancel the serving generation's running job"
+    );
+    let pending = expect_ok(
+        runtime.pending_interactions(&instance),
+        "pending interaction after failed reload",
+    );
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id(), request_id);
+
+    let _completed = gate_tx.send(Ok(HostValue::String("finished".to_owned())));
+    let record = expect_ok(
+        block_on(runtime.wait_job(&gated_id)),
+        "wait running job after failed reload",
+    );
+    assert_eq!(record.state(), JobState::Succeeded);
+    assert_eq!(
+        record.result(),
+        Some(&HostValue::String("finished".to_owned()))
+    );
+
+    let ready_spec = expect_ok(JobSpec::new("after", HostValue::Null), "ready spec");
+    let ready = expect_ok(
+        runtime.submit_job(&instance, APP_ID, ready_spec, |_context, _input| {
+            Box::pin(async { Ok(HostValue::Bool(true)) })
+        }),
+        "submit new job after failed reload",
+    );
+    let ready_record = expect_ok(
+        block_on(runtime.wait_job(&ready.job_id())),
+        "wait new job after failed reload",
+    );
+    assert_eq!(ready_record.state(), JobState::Succeeded);
+
+    let cancel_spec = expect_ok(JobSpec::new("cancel", HostValue::Null), "cancel spec");
+    let cancellable = expect_ok(
+        runtime.submit_job(&instance, APP_ID, cancel_spec, |_context, _input| {
+            Box::pin(std::future::pending::<Result<HostValue, JobFailure>>())
+        }),
+        "submit cancellable job after failed reload",
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match runtime.job(&cancellable.job_id()) {
+            Ok(record) if record.state() == JobState::Running => break,
+            Ok(_) => {}
+            Err(error) => panic!("the cancellable job lookup failed: {error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cancellable job never entered Running"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(expect_ok(
+        runtime.cancel_job(&cancellable.job_id()),
+        "cancel job after failed reload"
+    ));
+    let cancelled = expect_err(block_on(runtime.wait_job(&cancellable.job_id())));
+    assert_eq!(cancelled.code(), RuntimeErrorCode::JobCancelled);
+    let summaries = expect_ok(
+        runtime.list_jobs(&instance),
+        "list jobs after failed reload",
+    );
+    assert!(summaries
+        .iter()
+        .any(|summary| summary.job_id() == ready.job_id()));
+    assert!(summaries.iter().any(|summary| summary.job_id() == gated_id));
+
+    let token = match pending.first() {
+        Some(view) => view.token(),
+        None => panic!("the surviving interaction is no longer pending"),
+    };
+    let _resolved = expect_ok(
+        runtime.resolve_interaction(
+            &instance,
+            freya_runtime::InteractionResponse::new(
+                token,
+                ApprovalDecision::Approve,
+                HostValue::Null,
+            ),
+        ),
+        "resolve interaction after failed reload",
+    );
+    assert_eq!(
+        expect_ok(
+            block_on(interaction.wait()),
+            "wait attention after failed reload"
+        )
+        .decision(),
+        ApprovalDecision::Approve
+    );
+    let fresh = expect_ok(
+        runtime.request_interaction(&context, approval_prompt("fresh G1 approval")),
+        "open new G1 interaction after failed reload",
+    );
+    let fresh_pending = expect_ok(
+        runtime.pending_interactions(&instance),
+        "pending fresh interaction",
+    );
+    let fresh_token = match fresh_pending.first() {
+        Some(view) => view.token(),
+        None => panic!("the fresh interaction is not pending"),
+    };
+    let _resolved = expect_ok(
+        runtime.resolve_interaction(
+            &instance,
+            freya_runtime::InteractionResponse::new(
+                fresh_token,
+                ApprovalDecision::Deny,
+                HostValue::Null,
+            ),
+        ),
+        "resolve fresh interaction",
+    );
+    assert_eq!(
+        expect_ok(block_on(fresh.wait()), "wait fresh interaction").decision(),
+        ApprovalDecision::Deny
+    );
+
+    let _stop = expect_ok(
+        block_on(runtime.stop_app(&instance)),
+        "stop after failed reload",
+    );
+}
+
+#[test]
+fn a_failed_reload_preserves_old_generation_runs_and_queued_steer_input() {
+    let gate = ScriptedGate::new();
+    let (entered_tx, entered_rx) = channel();
+    let generator = expect_ok(
+        ScriptedGenerator::with_text("scripted/model", "held"),
+        "generator",
+    )
+    .with_gate(gate.clone())
+    .with_entry_signal(entered_tx);
+    let runtime = Runtime::new(Provider::new(Arc::new(generator)));
+    let app_id = "lua.reload.steer.app";
+    let v1 = LuaPackage::new(app_id, "1.0.0").with_source(PackageSource::inline(
+        r#"
+        freya.app.command("long", function()
+            local reply = freya.llm.generate({ prompt = "hold", model = "scripted/model" })
+            local input = freya.run.take_input()
+            return { reply = reply.text, steer = input }
+        end)
+        freya.app.command("probe", function()
+            return { version = "one" }
+        end)
+        freya.ui.view("steer.main", { slot = "main", title = "Steer" }, function()
+            return { type = "text", key = "label", text = "old view" }
+        end)
+        "#,
+        "@lua.reload.steer.app/one/init.lua",
+    ));
+    let instance = expect_ok(
+        block_on(runtime.start_app(v1, Vec::new())),
+        "start steer run app",
+    );
+    let run = expect_ok(
+        runtime.start_run(&instance, "long", HostValue::Null),
+        "start gated run",
+    );
+    let run_id = run.id().clone();
+    match entered_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(()) => {}
+        Err(error) => panic!("the run never reached the model call: {error}"),
+    }
+    let _steered = expect_ok(
+        runtime.steer_run(freya_runtime::RunSteerRequest::new(
+            run_id.clone(),
+            HostValue::String("keep me".to_owned()),
+        )),
+        "steer the gated run",
+    );
+    let broken = LuaPackage::new(app_id, "2.0.0").with_source(PackageSource::inline(
+        "error('load exploded after the active run')\n",
+        "@lua.reload.steer.app/two/init.lua",
+    ));
+    let failed = expect_err(block_on(runtime.reload_app(&instance, broken)));
+    assert_eq!(failed.code(), RuntimeErrorCode::LuaFailed);
+
+    assert!(
+        runtime.is_run_active(&run_id),
+        "a failed reload must leave the old generation's run active"
+    );
+    let after_failed = snapshot(&runtime, &instance);
+    assert_eq!(
+        view_texts(after_failed.views()[0].tree()),
+        vec!["old view"],
+        "a failed reload must keep the old generation's committed view"
+    );
+    gate.open();
+    let outcome = expect_ok(
+        block_on(run.wait()),
+        "the preserved run must complete and observe its queued steer input",
+    );
+    assert_eq!(
+        outcome.value().get("steer"),
+        Some(&HostValue::String("keep me".to_owned())),
+        "a failed reload must not clear the old run's queued steer input"
+    );
+    assert_eq!(
+        outcome.value().get("reply"),
+        Some(&HostValue::String("held".to_owned()))
+    );
+    assert_eq!(
+        expect_ok(
+            block_on(runtime.run(&instance, "probe", HostValue::Null)),
+            "old probe after failed reload",
+        )
+        .value()
+        .get("version"),
+        Some(&HostValue::String("one".to_owned()))
+    );
+    let _stop = expect_ok(block_on(runtime.stop_app(&instance)), "stop steer run app");
 }

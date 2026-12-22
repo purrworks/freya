@@ -19,10 +19,10 @@
 //! | `spacer` | `spacer()` | default group | none |
 //! | `divider` | `rule(1.0, ..)` | `separator` | none |
 //! | `text` | `text(..)` | Rune `text` | text content |
-//! | `image` | `el()` with `Pixels::from_rgba` | `image` | optional image label |
+//! | `image` | `el()` with shared `Pixels::from_shared` | `image` | optional image label |
 //! | `button` | `el()` with visible label | `button` | button label |
 //! | `text_input` | `el()` textbox (stateless) / `rune::text_input` (controlled) | `textbox` | input label |
-//! | `select` | `el()` combobox | `combobox` with listbox popup | select label |
+//! | `select` | combobox plus host-owned popup listbox (controlled) | `combobox` + `listbox`/`option` | select label |
 //! | `checkbox` | `row()` with indicator and label | `checkbox` with checked state | checkbox label |
 //!
 //! Stable [`UiKey`] values are preserved as Rune keys with a deterministic
@@ -55,11 +55,17 @@
 //!
 //! An `image` node carries an opaque runtime [`UiAssetId`]; its bounded
 //! pre-decoded RGBA8 pixels are owned read-only data inside the validated
-//! snapshot tree. The mapper builds a Rune `Pixels` value from that owned data
-//! on the UI thread, sizes the element from the validated asset dimensions and
-//! never calls the runtime or Lua. A missing asset entry at the mapper boundary
-//! maps to a deterministic neutral host placeholder element with the same
-//! scoped key and optional label instead of panicking.
+//! snapshot tree. The mapper builds a Rune `Pixels` value from the shared
+//! pixel buffer (`UiAsset::shared_rgba` and `Pixels::from_shared`) on the UI
+//! thread without copying up to 16 MiB per pass, sizes the element from the
+//! validated asset dimensions and never calls the runtime or Lua. Controlled
+//! mapping caches one `Pixels` handle per live [`UiAssetId`] in
+//! [`PresentationState`], so repeated snapshot refreshes reuse the same pixel
+//! identity; reconciliation drops cached handles for assets removed or revoked
+//! from the snapshot, and clearing the snapshot or stopping the instance drops
+//! every cached handle. A missing asset entry at the mapper boundary maps to a
+//! deterministic neutral host placeholder element with the same scoped key and
+//! optional label instead of panicking.
 //!
 //! # Action seam and controlled input
 //!
@@ -72,11 +78,24 @@
 //!
 //! Action payloads are closed maps of frontend input values:
 //!
-//! - `button`: empty map.
+//! - `button`: empty map, or `{"value": <current local draft>}` when the
+//!   button declares `draft_input` naming a controlled `text_input` node in the
+//!   same tree.
 //! - `text_input`: `{"value": <current local draft>}`.
-//! - `select`: `{"selected": <selected option value or empty string>}`.
+//! - `select`: `{"selected": <chosen option value>}`; the stateless preview
+//!   mapper submits its current selected value on press instead of opening a
+//!   popup.
 //! - `checkbox`: `{"checked": <next boolean>}` because a press requests the
 //!   next state; the runtime owns whether the snapshot accepts it.
+//!
+//! A controlled `text_input` submission and a declared `draft_input` button
+//! submission cap their draft at [`MAX_CONTROLLED_TEXT_INPUT_BYTES`] UTF-8
+//! bytes (the default `UiLimits::max_text_bytes`). A longer draft is rejected
+//! locally without claiming the action token, calling the sink or touching the
+//! runtime or Lua, so typed input can never dispatch an oversized payload. A
+//! button draft is recorded until the bridge settles the action, clearing the
+//! local draft only when an accepted snapshot no longer carries the submitted
+//! text; a rejected action keeps the draft.
 //!
 //! [`map_snapshot`] and [`map_view`] are the stateless presentation mapper from
 //! milestone #19. They attach a semantic textbox with a press handler and need
@@ -93,10 +112,16 @@
 //! so stale handlers cannot dispatch after a snapshot changes and repeated
 //! presses do not double-dispatch.
 //!
-//! `select` resolves its selected option label for display and submits its
-//! selected option value on press; the option popup and list navigation stay in
-//! the trusted shell. `scroll` maps to a Rune scroll viewport whose scroll offset
-//! remains Rune-retained frontend state keyed by the scoped node key.
+//! Controlled `select` keeps its popup open/highlighted state locally in
+//! [`PresentationState`] only. Opening renders an anchored `listbox` role
+//! popup with focusable `option` children inside Rune's modal/focus
+//! semantics: pointer presses and keyboard open (Space or arrows), arrow
+//! navigation, Enter/Space activation, Escape, and outside-click dismissal all
+//! operate on the host-owned options. Choosing an option dispatches the declared
+//! select action with that option value and closes the popup; the visible
+//! selected label always reflects the committed snapshot rather than local
+//! optimistic selection. `scroll` maps to a Rune scroll viewport whose scroll
+//! offset remains Rune-retained frontend state keyed by the scoped node key.
 //!
 //! [`TextEdit`]: rune::TextEdit
 
@@ -110,18 +135,27 @@ use std::rc::Rc;
 
 use freya_runtime::{
     AppInstanceId, HostValue, UiActionRequest, UiActionToken, UiAlign, UiAsset, UiAssetId,
-    UiContributionId, UiImageFit, UiJustify, UiKey, UiNode, UiProtocolVersion, UiSlot, UiSnapshot,
-    UiStyle, UiTree, UiViewSnapshot,
+    UiContributionId, UiImageFit, UiJustify, UiKey, UiNode, UiOption, UiProtocolVersion, UiSlot,
+    UiSnapshot, UiStyle, UiTree, UiViewSnapshot,
 };
 use rune::tok;
 use rune::{
-    col, el, row, rule, spacer, text, text_input as rune_text_input, El, HasPopup, Pixels,
-    ScrollSpec, SurfaceFit, Tx, TxHandler,
+    col, el, row, rule, spacer, text, text_input as rune_text_input, El, FocusGroupMove, HasPopup,
+    Pixels, ScrollSpec, SurfaceFit, Tx, TxHandler,
 };
 use theme::{PresentationTheme, BORDER_WIDTH, CHECKBOX_SIZE};
 
 /// Fixed neutral box used when an image node's asset is absent from its tree.
 const MISSING_IMAGE_SIZE: f32 = 96.0;
+
+/// Maximum UTF-8 byte length of a controlled text input draft submitted by the
+/// Rune adapter.
+///
+/// This matches the default [`freya_runtime::UiLimits::max_text_bytes`] so a
+/// draft that could never round-trip through a validated semantic tree is
+/// rejected in the presentation layer before the action queue or Lua sees it.
+/// A longer draft is left in the local editor and submits nothing.
+pub const MAX_CONTROLLED_TEXT_INPUT_BYTES: usize = 65_536;
 
 /// Appearance used to resolve Rune design tokens for mapped elements.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -376,11 +410,19 @@ struct TextInputFields<'a> {
     style: UiStyle,
 }
 
+struct SelectFields<'a> {
+    label: &'a str,
+    options: &'a [UiOption],
+    selected: &'a Option<String>,
+    style: UiStyle,
+}
+
 trait Interactions<S: UiActionSink + ?Sized + 'static> {
     fn button(
         &self,
         context: &MapContext<'_, S>,
         scoped_key: String,
+        draft_input: Option<String>,
         action: UiActionToken,
         node_el: El,
     ) -> El;
@@ -396,9 +438,8 @@ trait Interactions<S: UiActionSink + ?Sized + 'static> {
         &self,
         context: &MapContext<'_, S>,
         scoped_key: String,
-        selected: &Option<String>,
+        fields: SelectFields<'_>,
         action: UiActionToken,
-        node_el: El,
     ) -> El;
 
     fn checkbox_checked(&self, scoped_key: &str, checked: bool) -> bool;
@@ -411,6 +452,8 @@ trait Interactions<S: UiActionSink + ?Sized + 'static> {
         action: UiActionToken,
         node_el: El,
     ) -> El;
+
+    fn pixels(&self, asset: &UiAsset) -> Pixels;
 }
 
 struct Stateless;
@@ -420,6 +463,7 @@ impl<S: UiActionSink + ?Sized + 'static> Interactions<S> for Stateless {
         &self,
         context: &MapContext<'_, S>,
         _scoped_key: String,
+        _draft_input: Option<String>,
         action: UiActionToken,
         node_el: El,
     ) -> El {
@@ -438,12 +482,21 @@ impl<S: UiActionSink + ?Sized + 'static> Interactions<S> for Stateless {
     fn select(
         &self,
         context: &MapContext<'_, S>,
-        _scoped_key: String,
-        selected: &Option<String>,
+        scoped_key: String,
+        fields: SelectFields<'_>,
         action: UiActionToken,
-        node_el: El,
     ) -> El {
-        node_el.on_press(press_handler(context, action, select_payload(selected)))
+        let selected = fields.selected;
+        let trigger = select_trigger(
+            context,
+            scoped_key,
+            fields,
+            SelectPopupState {
+                has_popup: false,
+                expanded: false,
+            },
+        );
+        trigger.on_press(press_handler(context, action, select_payload(selected)))
     }
 
     fn checkbox_checked(&self, _scoped_key: &str, checked: bool) -> bool {
@@ -464,6 +517,10 @@ impl<S: UiActionSink + ?Sized + 'static> Interactions<S> for Stateless {
             checkbox_payload(displayed_checked),
         ))
     }
+
+    fn pixels(&self, asset: &UiAsset) -> Pixels {
+        Pixels::from_shared(asset.width(), asset.height(), asset.shared_rgba())
+    }
 }
 
 struct Controlled<'a, State: PresentationStateHost> {
@@ -479,22 +536,52 @@ where
         &self,
         context: &MapContext<'_, S>,
         scoped_key: String,
+        draft_input: Option<String>,
         action: UiActionToken,
         node_el: El,
     ) -> El {
         let actions = Rc::clone(context.actions);
         node_el.on_press(TxHandler::new(move |state: &mut State, _tx: &mut Tx| {
+            let submitted = match &draft_input {
+                Some(input_key) => {
+                    let draft = match state.presentation_state().text_input(input_key) {
+                        Some(input) => input.text().to_owned(),
+                        None => return,
+                    };
+                    if draft.len() > MAX_CONTROLLED_TEXT_INPUT_BYTES {
+                        return;
+                    }
+                    Some((input_key.clone(), draft))
+                }
+                None => None,
+            };
             if !state
                 .presentation_state_mut()
                 .claim_action(&scoped_key, action)
             {
                 return;
             }
-            let accepted = actions.submit_accepted(UiActionRequest::new(action, empty_payload()));
+            let payload = match &submitted {
+                Some((_, draft)) => text_input_payload_text(draft),
+                None => empty_payload(),
+            };
+            if let Some((input_key, draft)) = &submitted {
+                state.presentation_state_mut().mark_submitted_draft(
+                    action,
+                    input_key.clone(),
+                    draft.clone(),
+                );
+            }
+            let accepted = actions.submit_accepted(UiActionRequest::new(action, payload));
             if !accepted {
                 state
                     .presentation_state_mut()
                     .release_action(&scoped_key, action);
+                if submitted.is_some() {
+                    state
+                        .presentation_state_mut()
+                        .discard_submitted_draft(action);
+                }
             }
         }))
     }
@@ -528,6 +615,9 @@ where
                     Some(input) => input.text().to_owned(),
                     None => return,
                 };
+                if draft.len() > MAX_CONTROLLED_TEXT_INPUT_BYTES {
+                    return;
+                }
                 if !state
                     .presentation_state_mut()
                     .claim_action(&submit_key, action)
@@ -555,26 +645,134 @@ where
         &self,
         context: &MapContext<'_, S>,
         scoped_key: String,
-        selected: &Option<String>,
+        fields: SelectFields<'_>,
         action: UiActionToken,
-        node_el: El,
     ) -> El {
+        let SelectFields {
+            label,
+            options,
+            selected,
+            style,
+        } = fields;
+        let selected_index = selected
+            .as_deref()
+            .and_then(|selected| options.iter().position(|option| option.value == selected));
+        let initial_highlight = selected_index.unwrap_or(0);
+        let (open, highlighted) = self
+            .state
+            .presentation_state()
+            .select_state(&scoped_key)
+            .unwrap_or((false, initial_highlight));
+        let trigger_key = scoped_key.clone();
         let actions = Rc::clone(context.actions);
-        let payload = select_payload(selected);
-        node_el.on_press(TxHandler::new(move |state: &mut State, _tx: &mut Tx| {
-            if !state
-                .presentation_state_mut()
-                .claim_action(&scoped_key, action)
-            {
-                return;
-            }
-            let accepted = actions.submit_accepted(UiActionRequest::new(action, payload.clone()));
-            if !accepted {
+        let trigger = select_trigger(
+            context,
+            scoped_key.clone(),
+            SelectFields {
+                label,
+                options,
+                selected,
+                style,
+            },
+            SelectPopupState {
+                has_popup: true,
+                expanded: open,
+            },
+        )
+        .on_press(TxHandler::new(move |state: &mut State, _tx: &mut Tx| {
+            let _opened = state.presentation_state_mut().begin_select(
+                &trigger_key,
+                action,
+                initial_highlight,
+            );
+        }));
+        let mut wrapper = col()
+            .key(format!("{scoped_key}:field"))
+            .gap(tok::space::S1)
+            .child(trigger);
+        if !open {
+            return wrapper;
+        }
+        let listbox_key = format!("{scoped_key}:listbox");
+        let dismiss_key = scoped_key.clone();
+        let dismiss_trigger_key = scoped_key.clone();
+        let highlight_key = scoped_key.clone();
+        let anchor_key = scoped_key.clone();
+        let mut listbox = col()
+            .key(listbox_key)
+            .role("listbox")
+            .label(format!("{label} options"))
+            .focus_group()
+            .anchored(anchor_key, rune::Side::Bottom, rune::Align::Start, 4.0)
+            .gap(tok::space::S1)
+            .padding(tok::space::S1)
+            .fill(context.theme.card())
+            .border(BORDER_WIDTH, context.theme.card_border())
+            .radius(tok::radius::SM)
+            .modal_tx(true, move |state: &mut State, tx: &mut Tx| {
+                state.presentation_state_mut().close_select(&dismiss_key);
+                tx.focus(dismiss_trigger_key.clone(), false);
+            })
+            .on_focus_group_move(move |state: &mut State, movement: FocusGroupMove, _tx| {
                 state
                     .presentation_state_mut()
-                    .release_action(&scoped_key, action);
+                    .highlight_select(&highlight_key, movement.index);
+            });
+        for (index, option) in options.iter().enumerate() {
+            let option_key = format!(
+                "{scoped_key}:option:{}",
+                escape_key_component(&option.value)
+            );
+            let is_selected = selected.as_deref() == Some(option.value.as_str());
+            let mut option_el = el()
+                .key(option_key)
+                .role("option")
+                .label(option.label.clone())
+                .focusable(true)
+                .a11y_selected(is_selected)
+                .padding(tok::space::S1)
+                .child(
+                    text(option.label.clone())
+                        .font(tok::type_::BODY)
+                        .color(context.theme.control_text_color()),
+                );
+            if index == highlighted {
+                option_el = option_el.autofocus();
             }
-        }))
+            let select_key = scoped_key.clone();
+            let return_focus_key = scoped_key.clone();
+            let option_value = option.value.clone();
+            let option_actions = Rc::clone(&actions);
+            option_el =
+                option_el.on_press(TxHandler::new(move |state: &mut State, tx: &mut Tx| {
+                    if !state.presentation_state().select_open(&select_key) {
+                        return;
+                    }
+                    if !state
+                        .presentation_state_mut()
+                        .claim_action(&select_key, action)
+                    {
+                        return;
+                    }
+                    let payload = HostValue::map([(
+                        "selected".to_owned(),
+                        HostValue::String(option_value.clone()),
+                    )]);
+                    let accepted =
+                        option_actions.submit_accepted(UiActionRequest::new(action, payload));
+                    if accepted {
+                        state.presentation_state_mut().close_select(&select_key);
+                        tx.focus(return_focus_key.clone(), false);
+                    } else {
+                        state
+                            .presentation_state_mut()
+                            .release_action(&select_key, action);
+                    }
+                }));
+            listbox = listbox.child(option_el);
+        }
+        wrapper = wrapper.child(listbox);
+        wrapper
     }
 
     fn checkbox_checked(&self, scoped_key: &str, checked: bool) -> bool {
@@ -609,6 +807,10 @@ where
                     .release_action(&scoped_key, action);
             }
         }))
+    }
+
+    fn pixels(&self, asset: &UiAsset) -> Pixels {
+        self.state.presentation_state().cached_pixels(asset)
     }
 }
 
@@ -770,7 +972,17 @@ where
         } => {
             let scoped = scoped_key(scope, key);
             match assets.get(asset) {
-                Some(asset) => map_image(&scoped, label.as_deref(), asset, *style, &context.theme),
+                Some(asset) => {
+                    let pixels = interactions.pixels(asset);
+                    map_image(
+                        &scoped,
+                        label.as_deref(),
+                        asset,
+                        &pixels,
+                        *style,
+                        &context.theme,
+                    )
+                }
                 None => map_missing_image(&scoped, label.as_deref(), &context.theme),
             }
         }
@@ -778,6 +990,7 @@ where
             key,
             label,
             action,
+            draft_input,
             style,
         } => {
             let palette = context.theme.button_palette(*style);
@@ -793,7 +1006,14 @@ where
                     .font(tok::type_::LABEL)
                     .color(palette.text),
             );
-            interactions.button(context, scoped_key(scope, key), *action, node_el)
+            let draft_input = draft_input.as_ref().map(|draft| scoped_key(scope, draft));
+            interactions.button(
+                context,
+                scoped_key(scope, key),
+                draft_input,
+                *action,
+                node_el,
+            )
         }
         UiNode::TextInput {
             key,
@@ -820,28 +1040,17 @@ where
             selected,
             action,
             style,
-        } => {
-            let palette = context.theme.field_palette(*style);
-            let mut node_el = el()
-                .key(scoped_key(scope, key))
-                .role("combobox")
-                .label(label.clone())
-                .has_popup(HasPopup::Listbox)
-                .focusable(true);
-            node_el = apply_surface(node_el, &palette, tok::radius::SM);
-            node_el = apply_control_padding(node_el, *style);
-            if let Some(selected) = selected {
-                let selected_label = options
-                    .iter()
-                    .find(|option| option.value == *selected)
-                    .map(|option| option.label.clone())
-                    .unwrap_or_else(|| selected.clone());
-                node_el = node_el
-                    .a11y_value(selected_label.clone())
-                    .child(text(selected_label).color(palette.text));
-            }
-            interactions.select(context, scoped_key(scope, key), selected, *action, node_el)
-        }
+        } => interactions.select(
+            context,
+            scoped_key(scope, key),
+            SelectFields {
+                label,
+                options,
+                selected,
+                style: *style,
+            },
+            *action,
+        ),
         UiNode::Checkbox {
             key,
             label,
@@ -903,16 +1112,16 @@ fn map_image(
     scoped_key: &str,
     label: Option<&str>,
     asset: &UiAsset,
+    pixels: &Pixels,
     style: UiStyle,
     theme: &PresentationTheme,
 ) -> El {
-    let pixels = asset_pixels(asset);
     let fit = surface_fit(style.fit.unwrap_or(UiImageFit::Fit));
     let mut node_el = el()
         .key(scoped_key.to_owned())
         .role("image")
         .size(asset.width() as f32, asset.height() as f32)
-        .pixels_fit(&pixels, fit);
+        .pixels_fit(pixels, fit);
     if let Some(label) = label {
         node_el = node_el.label(label.to_owned());
     }
@@ -922,8 +1131,50 @@ fn map_image(
     apply_padding(node_el, style)
 }
 
-fn asset_pixels(asset: &UiAsset) -> Pixels {
-    Pixels::from_rgba(asset.width(), asset.height(), asset.rgba().to_vec())
+struct SelectPopupState {
+    has_popup: bool,
+    expanded: bool,
+}
+
+fn select_trigger<S>(
+    context: &MapContext<'_, S>,
+    scoped_key: String,
+    fields: SelectFields<'_>,
+    popup: SelectPopupState,
+) -> El
+where
+    S: UiActionSink + ?Sized + 'static,
+{
+    let SelectFields {
+        label,
+        options,
+        selected,
+        style,
+    } = fields;
+    let has_popup = popup.has_popup;
+    let expanded = popup.expanded;
+    let palette = context.theme.field_palette(style);
+    let mut node_el = el()
+        .key(scoped_key)
+        .role("combobox")
+        .label(label.to_owned())
+        .focusable(true);
+    if has_popup {
+        node_el = node_el.has_popup(HasPopup::Listbox).expanded(expanded);
+    }
+    node_el = apply_surface(node_el, &palette, tok::radius::SM);
+    node_el = apply_control_padding(node_el, style);
+    if let Some(selected) = selected {
+        let selected_label = options
+            .iter()
+            .find(|option| option.value == *selected)
+            .map(|option| option.label.clone())
+            .unwrap_or_else(|| selected.clone());
+        node_el = node_el
+            .a11y_value(selected_label.clone())
+            .child(text(selected_label).color(palette.text));
+    }
+    node_el
 }
 
 fn surface_fit(fit: UiImageFit) -> SurfaceFit {

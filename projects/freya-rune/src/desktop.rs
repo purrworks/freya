@@ -618,20 +618,39 @@ fn resolve_desktop_package_roots(config: &DesktopConfig) -> Result<Vec<PathBuf>,
 }
 
 fn resolve_default_package_roots(current: &Path, executable: Option<&Path>) -> Vec<PathBuf> {
-    let current_roots = existing_repository_package_roots(current);
-    if !current_roots.is_empty() {
-        return current_roots;
+    let mut bases = vec![current.to_path_buf()];
+    if let Some(executable) = executable {
+        for base in executable_package_root_bases(executable) {
+            if !bases.contains(&base) {
+                bases.push(base);
+            }
+        }
     }
-    let Some(executable) = executable else {
-        return Vec::new();
-    };
-    for base in executable_package_root_bases(executable) {
+    for base in bases {
         let roots = existing_repository_package_roots(&base);
-        if !roots.is_empty() {
+        if roots.is_empty() {
+            continue;
+        }
+        if default_package_roots_find_launchable_app(&roots) {
             return roots;
         }
     }
     Vec::new()
+}
+
+fn default_package_roots_find_launchable_app(roots: &[PathBuf]) -> bool {
+    match discover_packages(roots) {
+        Ok(packages) => {
+            packages
+                .packages()
+                .iter()
+                .any(|package| package.kind() == PackageKind::App)
+                && packages
+                    .app_bundles()
+                    .is_ok_and(|bundles| !bundles.is_empty())
+        }
+        Err(_) => false,
+    }
 }
 
 fn executable_package_root_bases(executable: &Path) -> Vec<PathBuf> {
@@ -655,7 +674,11 @@ fn executable_package_root_bases(executable: &Path) -> Vec<PathBuf> {
 fn existing_repository_package_roots(base: &Path) -> Vec<PathBuf> {
     repository_package_roots(base)
         .into_iter()
-        .filter(|root| fs::symlink_metadata(root).is_ok())
+        .filter(|root| {
+            fs::symlink_metadata(root)
+                .map(|metadata| metadata.file_type().is_dir())
+                .unwrap_or(false)
+        })
         .collect()
 }
 
@@ -1067,17 +1090,17 @@ mod tests {
     }
 
     #[test]
-    fn default_package_roots_prefer_current_directory_then_fall_back_to_the_executable() {
+    fn default_package_roots_skip_partial_non_app_current_roots_and_prefer_executable_app_roots() {
         let base = unique_test_directory("fallback");
         let current = base.join("current");
         let executable_dir = base.join("archive");
         let executable = executable_dir.join("freya");
-        if let Err(error) = fs::create_dir_all(current.join("plugins")) {
-            panic!("create current plugins root: {error}");
-        }
-        if let Err(error) = fs::create_dir_all(executable_dir.join("bundles")) {
-            panic!("create executable bundles root: {error}");
-        }
+        write_test_plugin_package(&current.join("plugins"), "partial-plugin", "partial.plugin");
+        write_test_app_package(
+            &executable_dir.join("bundles"),
+            "packaged-app",
+            "fallback.app",
+        );
         if let Err(error) = fs::create_dir_all(executable_dir.join("skills")) {
             panic!("create executable skills root: {error}");
         }
@@ -1085,8 +1108,20 @@ mod tests {
         let from_current = resolve_default_package_roots(&current, Some(&executable));
         assert_eq!(
             from_current,
-            vec![current.join("plugins")],
-            "existing current-directory roots keep precedence over executable-adjacent roots"
+            vec![
+                executable_dir.join("bundles"),
+                executable_dir.join("skills")
+            ],
+            "a partial current-directory root without a launchable app must fall back to executable-adjacent roots"
+        );
+
+        let app_current = base.join("app-current");
+        write_test_app_package(&app_current.join("bundles"), "packaged-app", "current.app");
+        let from_app_current = resolve_default_package_roots(&app_current, Some(&executable));
+        assert_eq!(
+            from_app_current,
+            vec![app_current.join("bundles")],
+            "a current-directory root with a launchable app keeps precedence over executable-adjacent roots"
         );
 
         let empty_current = base.join("empty");
@@ -1103,6 +1138,23 @@ mod tests {
             "the executable directory provides fallback package roots"
         );
         let _removed = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_repository_package_roots_skip_non_directory_entries() {
+        let path = unique_test_directory("non-directory");
+        if let Err(error) = fs::write(path.join("bundles"), "not a directory") {
+            panic!("create non-directory bundles entry: {error}");
+        }
+        if let Err(error) = fs::create_dir_all(path.join("plugins")) {
+            panic!("create plugins root: {error}");
+        }
+        if let Err(error) = fs::write(path.join("skills"), "not a directory") {
+            panic!("create non-directory skills entry: {error}");
+        }
+        let roots = existing_repository_package_roots(&path);
+        assert_eq!(roots, vec![path.join("plugins")]);
+        let _removed = fs::remove_dir_all(&path);
     }
 
     #[test]
@@ -1125,6 +1177,7 @@ mod tests {
                 panic!("create resources root: {error}");
             }
         }
+        write_test_app_package(&resources.join("bundles"), "packaged-app", "macos.app");
         let roots = resolve_default_package_roots(&current, Some(&executable));
         assert_eq!(
             roots,
@@ -1162,6 +1215,44 @@ mod tests {
             panic!("create test directory: {error}");
         }
         path
+    }
+
+    fn write_test_app_package(root: &Path, directory: &str, id: &str) {
+        let package = root.join(directory);
+        if let Err(error) = fs::create_dir_all(package.join("host")) {
+            panic!("create test app package: {error}");
+        }
+        let manifest = format!(
+            "schema = \"manifest/v1\"\nid = \"{id}\"\nkind = \"app\"\nversion = \"1.0.0\"\napi_version = 1\nengine = \"lua5.4\"\nentry = \"host/init.lua\"\nui = \"ui/v1\"\nui_slots = [\"main\"]\n\n[metadata]\ntitle = \"Test App\"\n"
+        );
+        if let Err(error) = fs::write(package.join("app.toml"), manifest) {
+            panic!("write test app manifest: {error}");
+        }
+        if let Err(error) = fs::write(
+            package.join("host").join("init.lua"),
+            "local M = {}\nreturn M\n",
+        ) {
+            panic!("write test app entry: {error}");
+        }
+    }
+
+    fn write_test_plugin_package(root: &Path, directory: &str, id: &str) {
+        let package = root.join(directory);
+        if let Err(error) = fs::create_dir_all(package.join("host")) {
+            panic!("create test plugin package: {error}");
+        }
+        let manifest = format!(
+            "schema = \"manifest/v1\"\nid = \"{id}\"\nkind = \"plugin\"\nversion = \"0.1.0\"\napi_version = 1\nengine = \"lua5.4\"\nentry = \"host/init.lua\"\nprovide = [\"test.service\"]\n\n[metadata]\ntitle = \"Test Plugin\"\n"
+        );
+        if let Err(error) = fs::write(package.join("app.toml"), manifest) {
+            panic!("write test plugin manifest: {error}");
+        }
+        if let Err(error) = fs::write(
+            package.join("host").join("init.lua"),
+            "local M = {}\nreturn M\n",
+        ) {
+            panic!("write test plugin entry: {error}");
+        }
     }
 
     #[test]

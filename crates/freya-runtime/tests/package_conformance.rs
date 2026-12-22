@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use freya_runtime::PackageKind;
+use freya_runtime::{PackageInstallLimits, PackageKind};
 use package_conformance::{
     scan_package_root, scan_repository_package_roots, validate_package_directory, ConformanceError,
     ConformanceErrorKind, PACKAGE_MANIFEST_FILE, PACKAGE_ROOT_README, REPOSITORY_PACKAGE_ROOTS,
@@ -817,4 +817,123 @@ fn repository_roots_accept_conforming_packages_of_every_role() {
         kinds,
         [PackageKind::App, PackageKind::Plugin, PackageKind::Skill]
     );
+}
+
+#[test]
+fn conformance_validation_rejects_hidden_entries_and_shared_tree_bounds() {
+    let directory = TestDirectory::new("bounds");
+
+    let hidden_file = directory.path().join("hidden-file");
+    write_package(&hidden_file, VALID_APP_MANIFEST, "return {}\n");
+    expect_ok(
+        fs::write(hidden_file.join(".secret"), "hidden"),
+        "write hidden file",
+    );
+    let error = expect_error(
+        validate_package_directory(&hidden_file),
+        ConformanceErrorKind::Layout,
+        "hidden package file",
+    );
+    assert!(error.message().contains("hidden"), "{}", error.message());
+
+    let hidden_directory = directory.path().join("hidden-directory");
+    write_package(&hidden_directory, VALID_APP_MANIFEST, "return {}\n");
+    expect_ok(
+        fs::create_dir_all(hidden_directory.join("host").join(".hidden")),
+        "create hidden directory",
+    );
+    let error = expect_error(
+        validate_package_directory(&hidden_directory),
+        ConformanceErrorKind::Layout,
+        "hidden package directory",
+    );
+    assert!(error.message().contains("hidden"), "{}", error.message());
+
+    let file_count = directory.path().join("file-count");
+    write_package(&file_count, VALID_APP_MANIFEST, "");
+    for index in 0..(PackageInstallLimits::DEFAULT_MAX_FILES - 1) {
+        expect_ok(
+            fs::write(
+                file_count.join("host").join(format!("mod{index:03}.lua")),
+                "",
+            ),
+            "write count module",
+        );
+    }
+    let error = expect_error(
+        validate_package_directory(&file_count),
+        ConformanceErrorKind::Layout,
+        "too many files",
+    );
+    assert!(error.message().contains("maximum of"), "{error}");
+
+    let depth = directory.path().join("depth");
+    write_package(&depth, VALID_APP_MANIFEST, "return {}\n");
+    let mut nested = depth.join("host");
+    for index in 0..PackageInstallLimits::DEFAULT_MAX_DEPTH {
+        nested = nested.join(format!("d{index:02}"));
+        expect_ok(fs::create_dir_all(&nested), "create nested directory");
+    }
+    let error = expect_error(
+        validate_package_directory(&depth),
+        ConformanceErrorKind::Layout,
+        "too deep",
+    );
+    assert!(error.message().contains("maximum depth of"), "{error}");
+
+    let total_bytes = directory.path().join("total-bytes");
+    write_package(&total_bytes, VALID_APP_MANIFEST, "return {}\n");
+    let file_limit = match usize::try_from(PackageInstallLimits::DEFAULT_MAX_FILE_BYTES) {
+        Ok(limit) => limit,
+        Err(_) => panic!("the package file byte limit must fit usize on this target"),
+    };
+    let large_source = format!(
+        "-- {}\nreturn\n",
+        "a".repeat(file_limit - "-- \nreturn\n".len())
+    );
+    assert_eq!(large_source.len(), file_limit);
+    for name in ["large-a.lua", "large-b.lua", "large-c.lua", "large-d.lua"] {
+        expect_ok(
+            fs::write(total_bytes.join("host").join(name), &large_source),
+            "write large Lua source",
+        );
+    }
+    let error = expect_error(
+        validate_package_directory(&total_bytes),
+        ConformanceErrorKind::Layout,
+        "too many bytes",
+    );
+    assert!(error.message().contains("byte total limit"), "{error}");
+
+    // A package at the structural boundaries still conforms.
+    let boundary = directory.path().join("boundary");
+    write_package(&boundary, VALID_APP_MANIFEST, "return {}\n");
+    let mut nested = boundary.join("host");
+    for index in 1..PackageInstallLimits::DEFAULT_MAX_DEPTH {
+        nested = nested.join(format!("d{index:02}"));
+        expect_ok(
+            fs::create_dir_all(&nested),
+            "create boundary depth directory",
+        );
+    }
+    let extra_directories =
+        PackageInstallLimits::DEFAULT_MAX_DIRECTORIES - PackageInstallLimits::DEFAULT_MAX_DEPTH;
+    for index in 0..extra_directories {
+        expect_ok(
+            fs::create_dir_all(boundary.join("host").join(format!("extra{index:02}"))),
+            "create boundary sibling directory",
+        );
+    }
+    let extra_files = PackageInstallLimits::DEFAULT_MAX_FILES - 2;
+    for index in 0..extra_files {
+        expect_ok(
+            fs::write(boundary.join("host").join(format!("mod{index:03}.lua")), ""),
+            "write boundary module",
+        );
+    }
+    let conforming = expect_ok(
+        validate_package_directory(&boundary),
+        "boundary package conforms",
+    );
+    assert_eq!(conforming.lua_sources().len(), 255);
 }

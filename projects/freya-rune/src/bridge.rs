@@ -34,14 +34,24 @@
 //!
 //! [`UiActionQueue`] is the bounded `UiActionRequest` queue usable as the
 //! presentation layer's [`UiActionSink`]. UI events enqueue non-blockingly;
-//! the command thread drains accepted requests in order and awaits one
-//! `RuntimeHandle::dispatch_ui_action` at a time. Lifecycle commands are
-//! checked before queued actions so stop and start transitions are not starved
-//! by action traffic; action requests themselves drain in FIFO order. A
-//! rejected, stale or failed action becomes a bounded [`BridgeDiagnostic`] in
-//! [`BridgePresentation`] and never panics. A successful action re-renders in
-//! the runtime, advances the snapshot revision and wakes the watcher, so older
-//! tokens are stale.
+//! the command thread drains accepted requests in order and runs at most one
+//! `RuntimeHandle::dispatch_ui_action` at a time, so no action executes twice
+//! and FIFO order is preserved. While that action future is in flight the same
+//! thread keeps servicing lifecycle commands, snapshot and interaction watch
+//! futures, run event/completion waits and interaction resolutions, so a slow
+//! action (for example a synchronous Chat turn) cannot starve Stop, StartRun,
+//! SteerRun, CancelRun or ResolveInteraction. Queued actions wait until the
+//! in-flight action settles. A rejected, stale or failed action becomes a
+//! bounded [`BridgeDiagnostic`] in [`BridgePresentation`] and never panics.
+//! When `dispatch_ui_action` returns `Ok(())` the worker reads the committed
+//! snapshot and, if its revision did not advance, checks
+//! [`BridgeDriver::ui_render_failures`]; a failed follow-up render publishes a
+//! bounded `ActionFailed` diagnostic and releases the pending control guard
+//! instead of stranding the control, while the last committed tree stays
+//! valid for retry. A successful action re-renders in the runtime, advances
+//! the snapshot revision and wakes the watcher, so older tokens are stale;
+//! its settled token also reconciles a submitted button/input draft against
+//! the committed snapshot on the UI thread.
 //!
 //! Every queued action is stamped with the snapshot instance and revision that
 //! was current when it was submitted. When a newer snapshot is accepted, a
@@ -87,7 +97,13 @@
 //! closed flag and the last steer receipt. Stop, instance failure or
 //! replacement, a new run replacing a terminal one, and shutdown clear the run
 //! presentation and drop in-flight run futures (cancelling the run). Start,
-//! steer, event, completion and lag failures become bounded diagnostics.
+//! steer, event, completion and lag failures become bounded diagnostics. Run
+//! command and steer drafts stay in the host editors until an accepted run
+//! start or steer receipt settles them; rejection diagnostics keep the typed
+//! draft, and an accepted settlement removes only the submitted prefix so new
+//! typing after submission is preserved. Pending interaction resolutions are
+//! guarded per token on the UI thread until the pending snapshot advances or
+//! an interaction diagnostic arrives, so rapid clicks enqueue one command.
 //!
 //! # Shutdown
 //!
@@ -115,10 +131,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use freya_runtime::{
-    AppInstanceId, HostValue, InteractionResolution, InteractionResponse, LuaPackage,
-    PendingInteraction, PendingInteractionSnapshot, RunEventSequence, RunEventStreamOutcome, RunId,
-    RunState, RunSteerReceipt, RunSteerRequest, RuntimeError, RuntimeErrorCode, RuntimeHandle,
-    UiActionRequest, UiContributionId, UiProtocolVersion, UiSlot, UiSnapshot,
+    AppInstanceId, HostValue, InteractionResolution, InteractionResponse, InteractionToken,
+    LuaPackage, PendingInteraction, PendingInteractionSnapshot, RunEventSequence,
+    RunEventStreamOutcome, RunId, RunState, RunSteerReceipt, RunSteerRequest, RuntimeError,
+    RuntimeErrorCode, RuntimeHandle, UiActionRequest, UiActionToken, UiContributionId,
+    UiProtocolVersion, UiRenderFailure, UiSlot, UiSnapshot,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -265,6 +282,21 @@ pub trait BridgeDriver: Send + Sync + 'static {
         request: UiActionRequest,
     ) -> BridgeFuture<Result<(), RuntimeError>>;
 
+    /// Returns the view render-failure diagnostics recorded for `instance`.
+    ///
+    /// A successful action dispatch returns `Ok(())` even when its follow-up
+    /// view render failed and left the committed snapshot revision unchanged.
+    /// The bridge checks this after an action when the snapshot revision did
+    /// not advance so it can publish a bounded diagnostic and release pending
+    /// control guards. Test drivers that do not model render scheduling keep
+    /// the default empty result.
+    fn ui_render_failures(
+        &self,
+        _instance: &AppInstanceId,
+    ) -> Result<Vec<UiRenderFailure>, RuntimeError> {
+        Ok(Vec::new())
+    }
+
     /// Copies the current revisioned pending interaction snapshot of one
     /// instance.
     ///
@@ -406,6 +438,13 @@ impl BridgeDriver for RuntimeHandle {
     ) -> BridgeFuture<Result<(), RuntimeError>> {
         let handle = self.clone();
         Box::pin(async move { RuntimeHandle::dispatch_ui_action(&handle, request).await })
+    }
+
+    fn ui_render_failures(
+        &self,
+        instance: &AppInstanceId,
+    ) -> Result<Vec<UiRenderFailure>, RuntimeError> {
+        RuntimeHandle::ui_render_failures(self, instance)
     }
 
     fn pending_interaction_snapshot(
@@ -574,6 +613,19 @@ impl BridgeDiagnostic {
         }
     }
 
+    fn action_render_failed(instance: Option<AppInstanceId>, failure: &UiRenderFailure) -> Self {
+        Self {
+            kind: BridgeDiagnosticKind::ActionFailed,
+            code: Some(failure.error().code()),
+            instance,
+            message: format!(
+                "the action committed but rendering view `{}` failed: {}",
+                failure.contribution_id(),
+                failure.error().message()
+            ),
+        }
+    }
+
     fn interaction_failed(instance: Option<AppInstanceId>, error: &RuntimeError) -> Self {
         Self {
             kind: BridgeDiagnosticKind::InteractionFailed,
@@ -716,9 +768,12 @@ pub struct BridgePresentation {
     placeholders: Vec<ContributionPlaceholder>,
     interactions: Vec<PendingInteraction>,
     interaction_revision: u64,
+    pending_resolutions: std::cell::RefCell<BTreeSet<InteractionToken>>,
     run: Option<RunPresentation>,
     run_command_draft: TextEdit,
     run_steer_draft: TextEdit,
+    pending_run_command: Option<String>,
+    pending_run_steer: Option<String>,
 }
 
 impl BridgePresentation {
@@ -788,6 +843,20 @@ impl BridgePresentation {
         self.interactions.first()
     }
 
+    /// Returns whether a resolution for `token` is already queued on the
+    /// bridge command thread from this UI.
+    pub fn interaction_resolution_pending(&self, token: InteractionToken) -> bool {
+        self.pending_resolutions.borrow().contains(&token)
+    }
+
+    pub(crate) fn mark_interaction_resolution_pending(&self, token: InteractionToken) -> bool {
+        self.pending_resolutions.borrow_mut().insert(token)
+    }
+
+    pub(crate) fn release_interaction_resolution(&self, token: InteractionToken) {
+        let _removed = self.pending_resolutions.borrow_mut().remove(&token);
+    }
+
     /// Returns the revision of the last applied pending interaction snapshot.
     pub const fn interaction_revision(&self) -> u64 {
         self.interaction_revision
@@ -837,12 +906,34 @@ impl BridgePresentation {
         &mut self.run_steer_draft
     }
 
-    pub(crate) fn clear_run_steer_draft(&mut self) {
+    fn clear_run_steer_draft(&mut self) {
+        self.pending_run_steer = None;
         clear_text_edit(&mut self.run_steer_draft);
     }
 
-    pub(crate) fn clear_run_command_draft(&mut self) {
-        clear_text_edit(&mut self.run_command_draft);
+    pub(crate) fn mark_run_command_submitted(&mut self, draft: String) {
+        self.pending_run_command = Some(draft);
+    }
+
+    pub(crate) fn mark_run_steer_submitted(&mut self, draft: String) {
+        self.pending_run_steer = Some(draft);
+    }
+
+    fn clear_run_pending_submissions(&mut self) {
+        self.pending_run_command = None;
+        self.pending_run_steer = None;
+    }
+
+    fn settle_run_command_submission(&mut self) {
+        if let Some(submitted) = self.pending_run_command.take() {
+            consume_submitted_draft(&mut self.run_command_draft, &submitted);
+        }
+    }
+
+    fn settle_run_steer_submission(&mut self) {
+        if let Some(submitted) = self.pending_run_steer.take() {
+            consume_submitted_draft(&mut self.run_steer_draft, &submitted);
+        }
     }
 
     pub(crate) fn presentation_state_mut(&mut self) -> &mut PresentationState {
@@ -874,9 +965,12 @@ impl BridgePresentation {
             placeholders: Vec::new(),
             interactions: Vec::new(),
             interaction_revision: 0,
+            pending_resolutions: std::cell::RefCell::new(BTreeSet::new()),
             run: None,
             run_command_draft: TextEdit::default(),
             run_steer_draft: TextEdit::default(),
+            pending_run_command: None,
+            pending_run_steer: None,
         }
     }
 
@@ -884,6 +978,7 @@ impl BridgePresentation {
         let changed = !self.interactions.is_empty();
         self.interactions.clear();
         self.interaction_revision = 0;
+        self.pending_resolutions.borrow_mut().clear();
         changed
     }
 
@@ -1007,16 +1102,31 @@ impl BridgePresentation {
             }
         }
         let had_diagnostics = !update.diagnostics.is_empty();
+        let mut interaction_failed = false;
+        let mut run_submission_rejected = false;
         for diagnostic in update.diagnostics {
+            if diagnostic.kind() == BridgeDiagnosticKind::InteractionFailed {
+                interaction_failed = true;
+            }
+            if matches!(
+                diagnostic.kind(),
+                BridgeDiagnosticKind::RunRejected
+                    | BridgeDiagnosticKind::RunStartFailed
+                    | BridgeDiagnosticKind::RunSteerFailed
+            ) {
+                run_submission_rejected = true;
+            }
             if self.diagnostics.len() == MAX_BRIDGE_DIAGNOSTICS {
                 let _dropped = self.diagnostics.remove(0);
             }
             self.diagnostics.push(diagnostic);
             changed = true;
         }
+        let mut interaction_revised = false;
         match update.interactions {
             InteractionUpdate::None => {}
             InteractionUpdate::Clear => {
+                interaction_revised = true;
                 changed |= self.clear_interactions();
             }
             InteractionUpdate::Set(snapshot) => {
@@ -1031,6 +1141,7 @@ impl BridgePresentation {
                     if interactions != self.interactions
                         || snapshot.revision() != self.interaction_revision
                     {
+                        interaction_revised = true;
                         self.interactions = interactions;
                         self.interaction_revision = snapshot.revision();
                         changed = true;
@@ -1038,10 +1149,13 @@ impl BridgePresentation {
                 }
             }
         }
+        if interaction_revised || interaction_failed {
+            self.pending_resolutions.borrow_mut().clear();
+        }
         match update.run {
             RunUpdate::None => {}
             RunUpdate::Clear => {
-                changed |= self.clear_run(tx);
+                changed |= self.clear_run_presentation();
             }
             RunUpdate::Start {
                 instance,
@@ -1055,8 +1169,8 @@ impl BridgePresentation {
             } => {
                 if self.active_instance() == Some(&instance) {
                     let blur = self.run_command_draft.focused || self.run_steer_draft.focused;
-                    clear_text_edit(&mut self.run_command_draft);
-                    clear_text_edit(&mut self.run_steer_draft);
+                    self.settle_run_command_submission();
+                    self.clear_run_steer_draft();
                     if blur {
                         tx.blur();
                     }
@@ -1111,6 +1225,7 @@ impl BridgePresentation {
                         }
                         if let Some(receipt) = receipt {
                             run_changed |= run.set_receipt(receipt);
+                            self.settle_run_steer_submission();
                         }
                         changed |= run_changed;
                     }
@@ -1120,11 +1235,26 @@ impl BridgePresentation {
         if had_diagnostics {
             self.inputs.clear_pending_actions();
         }
+        if run_submission_rejected {
+            self.clear_run_pending_submissions();
+        }
+        for settlement in update.settled_actions {
+            if settlement.succeeded {
+                self.inputs.settle_submitted_draft(settlement.token);
+            } else {
+                self.inputs.discard_submitted_draft(settlement.token);
+            }
+        }
         changed
     }
 
+    fn clear_run_presentation(&mut self) -> bool {
+        self.run.take().is_some()
+    }
+
     fn clear_run(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = self.run.take().is_some();
+        let mut changed = self.clear_run_presentation();
+        self.clear_run_pending_submissions();
         let blur = self.run_command_draft.focused || self.run_steer_draft.focused;
         let had_draft = !self.run_command_draft.text.is_empty()
             || !self.run_steer_draft.text.is_empty()
@@ -1144,6 +1274,30 @@ fn clear_text_edit(edit: &mut TextEdit) {
         edit.replace_text("");
     }
     edit.set_selection(0, 0);
+}
+
+fn consume_submitted_draft(edit: &mut TextEdit, submitted: &str) {
+    if edit.text == submitted {
+        clear_text_edit(edit);
+        return;
+    }
+    if submitted.is_empty() || !edit.text.starts_with(submitted) {
+        return;
+    }
+    let prefix_len = submitted.len();
+    let rest = edit.text[prefix_len..].to_owned();
+    let anchor = clamp_text_boundary(&rest, edit.anchor.saturating_sub(prefix_len));
+    let focus = clamp_text_boundary(&rest, edit.focus.saturating_sub(prefix_len));
+    edit.replace_text(rest);
+    edit.set_selection(anchor, focus);
+}
+
+fn clamp_text_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 fn snapshot_is_renderable(snapshot: &UiSnapshot) -> bool {
@@ -1201,12 +1355,20 @@ enum RunUpdate {
     },
 }
 
+/// One completed background action settlement applied on the Rune UI thread.
+#[derive(Clone, Copy)]
+pub(crate) struct ActionSettlement {
+    pub(crate) token: UiActionToken,
+    pub(crate) succeeded: bool,
+}
+
 struct PresentationUpdate {
     status: Option<BridgeStatus>,
     snapshot: SnapshotUpdate,
     interactions: InteractionUpdate,
     run: RunUpdate,
     diagnostics: Vec<BridgeDiagnostic>,
+    settled_actions: Vec<ActionSettlement>,
 }
 
 /// Why a non-blocking bridge submission was rejected.

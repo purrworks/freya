@@ -449,7 +449,7 @@ fn process_output_bound_is_enforced_before_returning_to_lua() {
         &realm,
         "return freya.process.run({ program = 'tool.echo' })",
     ));
-    assert_eq!(error.code(), LuaHostErrorCode::HostFailed);
+    assert_eq!(error.code(), LuaHostErrorCode::ProcessRejected);
     assert!(error.message().contains("byte bound"));
     assert_eq!(dispatcher.calls().len(), 1);
     realm.shutdown();

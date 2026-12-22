@@ -32,6 +32,7 @@ use super::{
 };
 use crate::presentation::UiActionSink;
 use crate::run::{MAX_RUN_PRESENTED_EVENTS, MAX_RUN_STREAM_TEXT_BYTES};
+use rune::TextEdit;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -1582,26 +1583,32 @@ fn action_dispatch_errors_become_bounded_diagnostics_without_panicking() {
         .action_queue()
         .try_submit(action_request(UiActionToken::for_test(41)))
         .is_ok());
-    let (_instance, seen) = fixture.harness.wait_for_wait_armed();
-    assert_eq!(seen, 1);
-    fixture.rune.frame(0.0);
-    let diagnostics = fixture.rune.state.presentation.diagnostics();
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].kind(), BridgeDiagnosticKind::ActionFailed);
-    assert_eq!(
-        diagnostics[0].runtime_code(),
-        Some(RuntimeErrorCode::UiActionRejected)
-    );
-    assert_eq!(diagnostics[0].instance_id(), Some(&instance));
-    assert_eq!(
-        fixture
-            .rune
-            .state
+    wait_for_presentation(&mut fixture, |state| {
+        state
             .presentation
-            .snapshot()
-            .map(UiSnapshot::revision),
-        Some(1)
-    );
+            .diagnostics()
+            .first()
+            .is_some_and(|diagnostic| diagnostic.kind() == BridgeDiagnosticKind::ActionFailed)
+    });
+    {
+        let diagnostics = fixture.rune.state.presentation.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].kind(), BridgeDiagnosticKind::ActionFailed);
+        assert_eq!(
+            diagnostics[0].runtime_code(),
+            Some(RuntimeErrorCode::UiActionRejected)
+        );
+        assert_eq!(diagnostics[0].instance_id(), Some(&instance));
+        assert_eq!(
+            fixture
+                .rune
+                .state
+                .presentation
+                .snapshot()
+                .map(UiSnapshot::revision),
+            Some(1)
+        );
+    }
 
     fixture
         .harness
@@ -1615,9 +1622,9 @@ fn action_dispatch_errors_become_bounded_diagnostics_without_panicking() {
         .action_queue()
         .try_submit(action_request(UiActionToken::for_test(42)))
         .is_ok());
-    let (_instance, seen) = fixture.harness.wait_for_wait_armed();
-    assert_eq!(seen, 1);
-    fixture.rune.frame(0.0);
+    wait_for_presentation(&mut fixture, |state| {
+        state.presentation.diagnostics().len() >= 2
+    });
     let diagnostics = fixture.rune.state.presentation.diagnostics();
     assert_eq!(diagnostics.len(), 2);
     assert_eq!(
@@ -1640,16 +1647,19 @@ fn action_dispatch_errors_become_bounded_diagnostics_without_panicking() {
             .try_submit(action_request(UiActionToken::for_test(100 + index as u64)))
             .is_ok());
     }
-    for _ in 0..burst {
-        let (_instance, seen) = fixture.harness.wait_for_wait_armed();
-        assert_eq!(seen, 1);
-    }
-    fixture.rune.frame(0.0);
+    wait_for_presentation(&mut fixture, |state| {
+        state
+            .presentation
+            .diagnostics()
+            .last()
+            .is_some_and(|diagnostic| diagnostic.message() == format!("failure {}", burst - 1))
+    });
     let diagnostics = fixture.rune.state.presentation.diagnostics();
+    let expected_last = format!("failure {}", burst - 1);
     assert_eq!(diagnostics.len(), MAX_BRIDGE_DIAGNOSTICS);
     assert_eq!(
         diagnostics.last().map(|diagnostic| diagnostic.message()),
-        Some("failure 35")
+        Some(expected_last.as_str())
     );
 }
 
@@ -2572,6 +2582,30 @@ fn stop_and_shutdown_clear_run_presentation_and_drop_in_flight_run_futures() {
     assert_eq!(fixture.harness.backend().run_wait_alive(), 0);
     assert_eq!(fixture.harness.backend().run_completion_alive(), 0);
     let _ = second_run;
+}
+
+#[test]
+fn accepted_run_draft_consumption_preserves_new_typing_after_the_submitted_prefix() {
+    let mut unchanged = TextEdit::new("chat");
+    super::consume_submitted_draft(&mut unchanged, "chat");
+    assert_eq!(unchanged.text, "");
+    assert_eq!(unchanged.range(), (0, 0));
+
+    let mut appended = TextEdit::new("chat more");
+    appended.set_selection(9, 9);
+    super::consume_submitted_draft(&mut appended, "chat");
+    assert_eq!(
+        appended.text, " more",
+        "new typing after the submitted draft must be preserved"
+    );
+    assert_eq!(appended.range(), (5, 5));
+
+    let mut replaced = TextEdit::new("different");
+    super::consume_submitted_draft(&mut replaced, "chat");
+    assert_eq!(
+        replaced.text, "different",
+        "new text that replaced the submitted draft must not be cleared"
+    );
 }
 
 #[test]

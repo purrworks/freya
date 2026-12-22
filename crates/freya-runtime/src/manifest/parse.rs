@@ -52,7 +52,10 @@ impl PackageManifest {
     /// double-quoted basic strings, decimal integers, booleans, arrays and
     /// single-line inline tables. The parser rejects unknown tables or fields,
     /// duplicate keys, table headers and inline keys, wrong value types and
-    /// unsupported TOML features fail-closed. Validation covers schema, host
+    /// unsupported TOML features fail-closed. Array and inline-table value
+    /// nesting is bounded to 16 levels; deeper input fails with
+    /// [`RuntimeErrorCode::ManifestInvalid`] carrying the source position
+    /// instead of recursing without bound. Validation covers schema, host
     /// API, engine and UI protocol versions, package identity and kind,
     /// relative entry path shape and confinement, UI slot policy, service
     /// declaration uniqueness and required/optional disjointness, capability

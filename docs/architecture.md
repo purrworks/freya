@@ -175,20 +175,20 @@ The central boundary is:
 
 ## Platform object model
 
-| Object          | Meaning                                                                                                                    |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| **Package**     | An installable unit containing Lua, semantic UI views, skills and metadata                                                 |
-| **Plugin**      | A non-launchable package contributing services, tools, events, UI views or policy                                          |
-| **App**         | A launchable package contributing application commands, instances and UI views                                             |
-| **Realm**       | A Lua state, module cache, scheduler and resource budget owned by `freya-lua-host`                                         |
-| **AppInstance** | One running app instance with its own durable identity and state                                                           |
-| **Run**         | One cancellable execution with ordered events and a deadline                                                               |
-| **CallContext** | Caller identity and cancellation attached by Rust; effective grants stay runtime-owned and are resolved from that identity |
-| **EffectGroup** | All registrations and resources that Rust can revoke for one loaded package                                                |
-| **EventLog**    | Durable application facts owned by the runtime                                                                             |
-| **Projection**  | Versioned UI/application state derived from events                                                                         |
-| **UiSnapshot**  | Owned, revisioned semantic UI trees contributed by one live app instance                                                   |
-| **UiAction**    | A user intent bound to an opaque, revocable runtime-issued action token                                                    |
+| Object          | Meaning                                                                                                                                                                                                           |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Package**     | An installable unit containing Lua, semantic UI views, skills and metadata                                                                                                                                        |
+| **Plugin**      | A non-launchable package contributing services, tools, events, UI views or policy                                                                                                                                 |
+| **App**         | A launchable package contributing application commands, instances and UI views                                                                                                                                    |
+| **Realm**       | A Lua state, module cache, scheduler and resource budget owned by `freya-lua-host`                                                                                                                                |
+| **AppInstance** | One running app instance with its own durable identity and state                                                                                                                                                  |
+| **Run**         | One cancellable execution with ordered events and a deadline                                                                                                                                                      |
+| **CallContext** | Executing activation identity, opaque activation generation token, optional delegated caller principal and cancellation attached by Rust; effective grants stay runtime-owned and are resolved from that identity |
+| **EffectGroup** | All registrations and resources that Rust can revoke for one loaded package                                                                                                                                       |
+| **EventLog**    | Durable application facts owned by the runtime                                                                                                                                                                    |
+| **Projection**  | Versioned UI/application state derived from events                                                                                                                                                                |
+| **UiSnapshot**  | Owned, revisioned semantic UI trees contributed by one live app instance                                                                                                                                          |
+| **UiAction**    | A user intent bound to an opaque, revocable runtime-issued action token                                                                                                                                           |
 
 Conversation sessions and personas belong to the Chat App. They are not the platform's top-level
 composition model.
@@ -264,8 +264,11 @@ and revokes its activations, services and subscriptions without touching the roo
 A plugin record owns a handle to its target provider scope, so dropping the host's scope handle does
 not detach a pending record from parent close cleanup. A caller that drops a `mount_in` or
 `reload_in` future cancels the operation that future started: a pending mount is removed, a current
-reload generation keeps serving, and a loaded but uncommitted generation cannot publish later. The
-kernel does not claim to interrupt work a plugin started outside its load future.
+reload generation keeps serving, and a loaded but uncommitted generation cannot publish later.
+`reload_in_with_commit_hook` is the host-facing variant that invokes a synchronous callback with the
+committed handle and replaced generation after publication but before the old activation is revoked
+and drained; failed or cancelled reloads never invoke it. The kernel does not claim to interrupt
+work a plugin started outside its load future.
 
 Live events are typed by name, payload type and dispatch mode together. Notify, transform and
 intercept chains run sequentially in subscription order, so a slow handler is backpressure rather
@@ -515,18 +518,22 @@ slice owns:
   `EventSequence` numbers and global `LogEventId` identities atomically, enforces per-stream,
   per-instance and total quotas with `EVENT_LOG_FULL`, serves bounded cursor reads and stream
   metadata through a replaceable `EventLogStore` seam, and recovers validated state on reopen.
-  `EventLogJsonCodec` is the closed single-line JSON record codec, `MemoryEventLogStore` is the
-  volatile store, and `FileEventLogStore` persists one append-only `<root>/eventlog.v1.jsonl` log
-  with synced appends and fail-closed recovery of torn or corrupt records. Runtime handle
-  `append_event`, `read_events`, `latest_event_sequence`, `event_stream_metadata` and
-  `list_event_streams` expose the service with live-instance checks for appends and readable
-  persisted entries after stop or runtime recreation. Runtime persistence hooks record accepted
-  steer `user_input` facts, exactly-once run status transitions and guarded tool call/result facts
-  on durable streams (`run:<run_id>` for one run's facts, `instance:tools` outside a run) and
-  committed package reload facts on `instance:packages`; rejected steers, denied/invalid tool calls,
-  failed reloads and transient run events (including runtime model streaming chunks) never become
-  durable entries. App-specific projection implementations and live projection update transport
-  remain later milestones.
+  Default `EventLogLimits` allow 4,096 entries per stream, 65,536 streams per instance (aligned with
+  the 65,536 stored-entry quota so the runtime's one stream per run `run:<run_id>` and per job
+  `job:<n>` does not exhaust after a few hundred lifecycle tasks; hosts configure tighter bounds
+  with `EventLogLimits` and `EventLogService::in_memory_with_limits`/`open_file`), 256 entries per
+  bounded read and 65,536 stored entries. `EventLogJsonCodec` is the closed single-line JSON record
+  codec, `MemoryEventLogStore` is the volatile store, and `FileEventLogStore` persists one
+  append-only `<root>/eventlog.v1.jsonl` log with synced appends and fail-closed recovery of torn or
+  corrupt records. Runtime handle `append_event`, `read_events`, `latest_event_sequence`,
+  `event_stream_metadata` and `list_event_streams` expose the service with live-instance checks for
+  appends and readable persisted entries after stop or runtime recreation. Runtime persistence hooks
+  record accepted steer `user_input` facts, exactly-once run status transitions and guarded tool
+  call/result facts on durable streams (`run:<run_id>` for one run's facts, `instance:tools` outside
+  a run) and committed package reload facts on `instance:packages`; rejected steers, denied/invalid
+  tool calls, failed reloads and transient run events (including runtime model streaming chunks)
+  never become durable entries. App-specific projection implementations and live projection update
+  transport remain later milestones.
 - The versioned package manifest schema and host profile schema/configuration engine in the
   `manifest` and `profile` modules: `manifest/v1` defines bounded package identity and version,
   closed package kind (`app`, `plugin`, `skill`), host API version 1, `lua5.4` engine, bounded entry
@@ -548,19 +555,20 @@ slice owns:
   confinement are implemented in `freya-runtime::manifest` with line/column diagnostics and stable
   `MANIFEST_*` error codes. Package discovery, manifest binding and bundle assembly are implemented
   in `freya-runtime::package`: `discover_packages` scans configured roots deterministically without
-  executing package code, rejects invalid roots, stray files, symlinks, layout escapes, duplicates
-  and malformed packages with closed `PACKAGE_ROOT_INVALID`, `PACKAGE_LAYOUT_INVALID`,
-  `PACKAGE_DUPLICATE`, `PACKAGE_NOT_FOUND`, `PACKAGE_NOT_LAUNCHABLE` and `PACKAGE_BUNDLE_INVALID`
-  codes, binds each manifest to a `LuaPackage` with package-root module confinement and optional
-  service requirements, and assembles one launchable `AppBundle` per `app` package with its required
-  private plugins; skill packages remain discoverable metadata only. The desktop composition root
-  feeds discovered manifest config schemas into `AppConfigSchemas`, composes launcher entries from
-  app bundles and launches the resolved profile default app bundle. Host-owned package installation
-  and uninstallation through `PackageStore`, and the explicit-runner `LuaRocksAdapter`, are
-  implemented in `freya-runtime::package`; a desktop package installer UI or local plugin store
-  wiring, a remote registry/network fetch driver, package store signing/verification, a Rune app
-  reload UI, per-module hot replacement, durable app state migration, a skill runtime, host profile
-  config UI and app-specific settings UI are later milestones.
+  executing package code, rejects invalid roots, stray files, symlinks, hidden package entries,
+  shared tree bound violations, layout escapes, duplicates and malformed packages with closed
+  `PACKAGE_ROOT_INVALID`, `PACKAGE_LAYOUT_INVALID`, `PACKAGE_DUPLICATE`, `PACKAGE_NOT_FOUND`,
+  `PACKAGE_NOT_LAUNCHABLE` and `PACKAGE_BUNDLE_INVALID` codes, binds each manifest to a `LuaPackage`
+  with package-root module confinement and optional service requirements, and assembles one
+  launchable `AppBundle` per `app` package with its required private plugins; skill packages remain
+  discoverable metadata only. The desktop composition root feeds discovered manifest config schemas
+  into `AppConfigSchemas`, composes launcher entries from app bundles and launches the resolved
+  profile default app bundle. Host-owned package installation and uninstallation through
+  `PackageStore`, and the explicit-runner `LuaRocksAdapter`, are implemented in
+  `freya-runtime::package`; a desktop package installer UI or local plugin store wiring, a remote
+  registry/network fetch driver, package store signing/verification, a Rune app reload UI,
+  per-module hot replacement, durable app state migration, a skill runtime, host profile config UI
+  and app-specific settings UI are later milestones.
 - `call_service`, `invoke_tool`, `tool_definitions`, `emit` and `app_runtime` entries used by the
   vertical slice and by tests.
 
@@ -600,21 +608,29 @@ fail-closed, keeping the last valid snapshot. Validated snapshots carry owned re
 pixel data keyed by `UiAssetId` inside the view tree, bounded by `UiLimits::max_assets`; Lua state,
 file paths, URLs, handle strings and runtime objects never enter a snapshot. Asset registrations and
 issued handles are revoked on plugin unload or reload, instance stop or abort, explicit host
-unregistration and host capability revocation.
+unregistration and host capability revocation. Registration is serialised with activation release
+and instance close under the coordinator's asset lifecycle lock: the plugin activation is
+revalidated before insertion, so a concurrent reload, unload, stop or revocation either rejects the
+registration without inserting or revokes the inserted generation asset, never leaving an
+unrevocable stale asset or leaking the per-instance live capacity. On activation release the UI
+coordinator also revokes the superseded generation's action bindings directly from the binding
+table, so old-generation tokens are rejected immediately even while the last committed tree keeps
+serving until the replacement render publishes.
 
 Each app instance owns a purr-kit `Registry` backed by a `LuaToolSource` for that instance. The
 runtime implements `HostDispatcher`: `llm.generate` builds a real purr-kit `ModelRequest` and calls
 the injected `Provider`, while `tools.invoke` and `RuntimeHandle::invoke_tool` route through the
-runtime's guarded tool dispatcher. For tools, the dispatcher resolves the caller's
-`CapabilitySubject` from Rust-attached `CallContext` identity plus the live plugin activation,
-requires a host-approved `CapabilityRequest::ToolCall` grant from the runtime-owned
-`HostCapabilityBroker`, verifies the requested tool is the same active source-listed Lua tool in the
-instance registry and its tool source, validates the argument object against the tool's declared
-`ToolDefinition.input_schema` with the closed fail-closed schema subset, and only then calls the
-registry with an empty `CapSet`; broker-mediated Lua tools never receive a direct purr-kit
-`Binding`. Unknown or inactive tools, malformed schemas, invalid arguments and undeclared, denied or
-revoked grants reject before any Lua callback runs with stable `TOOL_*` codes at the Lua seam
-(`TOOL_NOT_FOUND`, `TOOL_INVALID_ARGUMENTS`, `TOOL_DENIED`, `TOOL_FAILED`) and `CAPABILITY_*`,
+runtime's guarded tool dispatcher. For tools, the dispatcher validates the `CallContext` activation
+generation token against the live published plugin activation, resolves the caller's
+`CapabilitySubject` (or the delegated original caller principal) from Rust-attached identity plus
+live runtime state, requires a host-approved `CapabilityRequest::ToolCall` grant from the
+runtime-owned `HostCapabilityBroker`, verifies the requested tool is the same active source-listed
+Lua tool in the instance registry and its tool source, validates the argument object against the
+tool's declared `ToolDefinition.input_schema` with the closed fail-closed schema subset, and only
+then calls the registry with an empty `CapSet`; broker-mediated Lua tools never receive a direct
+purr-kit `Binding`. Unknown or inactive tools, malformed schemas, invalid arguments and undeclared,
+denied or revoked grants reject before any Lua callback runs with stable `TOOL_*` codes at the Lua
+seam (`TOOL_NOT_FOUND`, `TOOL_INVALID_ARGUMENTS`, `TOOL_DENIED`, `TOOL_FAILED`) and `CAPABILITY_*`,
 `INVALID_ARGUMENT`, `TOOL_DENIED` or `TOOL_FAILED` at `RuntimeHandle`, plus recovery guidance;
 host/lifecycle failures such as a stopped instance, closed scope or cancellation stay distinct
 (`INSTANCE_*`, `REALM_CLOSED`, `CANCELLED`). Both operations check identity, liveness and
@@ -652,7 +668,9 @@ types.
 close hook or an effect drain to finish. A UI input or paint thread must not run those operations
 inline; the adapter moves them to a host executor or dedicated command task and keeps rendering
 responsive while the result arrives. Dropping a `Runtime` also joins its Tokio host executor thread,
-so teardown belongs on that same non-UI path.
+so teardown belongs on that same non-UI path; when the last owner drops on the executor thread
+itself, the drop records the self-join instead of deadlocking and the thread finishes teardown after
+the current task yields.
 
 A successful run publishes one `freya.run.completed` live event in the instance scope. This is not
 an event log: token deltas and live events are transient, while the durable `eventlog/v1` contract
@@ -851,8 +869,16 @@ preempt it and does not provide a real wall-clock deadline. A host that needs a 
 its own deadline or uses an interruptible native call and fails closed when neither is available.
 
 `HostValue` is the only value model crossing the boundary: null, bool, integer, finite float, UTF-8
-string, sequential array and string-keyed map, with depth, item and string-size limits. Cycles,
-mixed or sparse tables, functions, userdata, threads and non-finite numbers are rejected.
+string, sequential array and string-keyed map, with depth, item, string-size and whole-value total
+limits. `ValueLimits` bounds `max_depth`, `max_items` per container and `max_string_bytes` per
+string or key plus `max_total_values` (every visited value and map key, default 65,536) and
+`max_total_string_bytes` (every copied string and key, default 4 MiB). Shared acyclic tables,
+strings and keys convert as independent copies while each repeated occurrence charges the
+whole-value budgets, so a small shared DAG or repeated large shared strings fail with
+`VALUE_LIMIT_EXCEEDED` before exponential expansion or unbounded copying. Cycles, mixed or sparse
+tables, functions, userdata, threads and non-finite numbers are rejected. `HostValue::validate`
+checks the same bounds iteratively, and Lua allocation failures while converting values map to
+`MEMORY_LIMIT`.
 
 `RealmHandle::load` evaluates one entry source and returns raw `LuaRegistrations`: named service,
 event, tool and command callbacks plus staged view and action descriptors identified by realm-local
@@ -871,7 +897,8 @@ those registrations into kernel services, events and purr-kit tools. The narrow 
   `observe`/`transform`/`intercept` modes and `freya.hooks.invoke(name, mode, payload?)` invoking a
   hook chain through the host seam.
 - `freya.services.call(name, arguments?)` calling a dependency-declared Lua service in the same app
-  instance through a guarded synchronous host seam.
+  instance through a guarded synchronous host seam that propagates the original caller principal to
+  the callee callback.
 - `freya.tools.register(definition, callback)` and `freya.tools.invoke(name, arguments)`.
 - `freya.llm.generate(request)`.
 - `freya.app.command(name, callback)`.
@@ -1001,26 +1028,31 @@ declare `main`), provided/required/optional service names, `capability/v1` capab
 public command/event/service declaration metadata and a bounded app config schema naming setting
 keys and `HostValue` kinds. `PackageManifest::parse_str` and `parse_file` parse the documented
 closed `app.toml` subset (capped at 64 KiB UTF-8) and reject unknown tables, fields, duplicate keys,
-wrong types and unsupported versions fail-closed with line/column diagnostics and the stable
-`MANIFEST_INVALID`, `MANIFEST_UNSUPPORTED` and `MANIFEST_PATH_ESCAPE` codes;
-`PackageManifest::validate` rechecks builder-constructed manifests. The schema is closed for
-`manifest/v1` and contains no chat, persona, agent, conversation or subagent fields. Manifest
-parsing and path confinement are implemented in `freya-runtime::manifest`; repository discovery,
-layout validation, manifest-to-`LuaPackage` binding and app bundle assembly are implemented in
-`freya-runtime::package`. `discover_packages` scans configured package roots deterministically,
-ignores hidden entries and an optional non-empty `README.md`, requires real package directories with
-regular `app.toml`, confines each entry under the canonical package root, rejects symlinks, stray
-files, non-`.lua` entries, unreadable or invalid Lua sources and duplicate ids across roots, and
-returns owned descriptors with manifest, canonical root, resolved entry and manifest-bound
-`LuaPackage`. The binding preserves package id, version, provided/required/optional service names,
-metadata, UI declaration and config schema, uses the canonical package root as the package-local
-`require` root and keeps `RealmTrustMode::AppManaged`; capability declarations stay requests. The
-repository package roots `bundles/`, `plugins/` and `skills/` exist with tracked `README.md`
-convention documents, and a repository package is one directory with `app.toml` at its package root,
-a confined `host/init.lua` entry and optional package-local Lua modules under `host/`. The built-in
-`bundles/default-loop` package (`freya.default-loop`, `kind = "plugin"`) ships under `bundles/` and
-is discovered by repository discovery, the conformance harness and bundle assembly. The reusable
-conformance harness in `crates/freya-runtime/tests/support/package_conformance.rs` (driven by
+wrong types, unsupported versions and array or inline-table value nesting beyond 16 levels
+fail-closed with line/column diagnostics and the stable `MANIFEST_INVALID`, `MANIFEST_UNSUPPORTED`
+and `MANIFEST_PATH_ESCAPE` codes; `PackageManifest::validate` rechecks builder-constructed
+manifests. The schema is closed for `manifest/v1` and contains no chat, persona, agent, conversation
+or subagent fields. Manifest parsing and path confinement are implemented in
+`freya-runtime::manifest`; repository discovery, layout validation, manifest-to-`LuaPackage` binding
+and app bundle assembly are implemented in `freya-runtime::package`. `discover_packages` scans
+configured package roots deterministically, ignores hidden entries at a package root and an optional
+non-empty `README.md`, requires real package directories with regular `app.toml`, confines each
+entry under the canonical package root, validates every package tree with the shared bounded walker
+that installation also uses (hidden entries inside a package, non-`app.toml` files other than `.lua`
+sources, symlinks, special files, invalid Lua sources and the `PackageInstallLimits` file count,
+directory count, per-file byte, total byte, relative path length and depth bounds all fail closed;
+defaults are 256 files, 64 directories, 1 MiB per file, 4 MiB total, 16 nested directories and
+512-byte relative paths), rejects duplicate ids across roots, and returns owned descriptors with
+manifest, canonical root, resolved entry and manifest-bound `LuaPackage`. The binding preserves
+package id, version, provided/required/optional service names, metadata, UI declaration and config
+schema, uses the canonical package root as the package-local `require` root and keeps
+`RealmTrustMode::AppManaged`; capability declarations stay requests. The repository package roots
+`bundles/`, `plugins/` and `skills/` exist with tracked `README.md` convention documents, and a
+repository package is one directory with `app.toml` at its package root, a confined `host/init.lua`
+entry and optional package-local Lua modules under `host/`. The built-in `bundles/default-loop`
+package (`freya.default-loop`, `kind = "plugin"`) ships under `bundles/` and is discovered by
+repository discovery, the conformance harness and bundle assembly. The reusable conformance harness
+in `crates/freya-runtime/tests/support/package_conformance.rs` (driven by
 `tests/package_conformance.rs`) remains an independent layout oracle.
 `DiscoveredPackages::assemble_bundle` and `app_bundles` build one launchable bundle per discovered
 `app` package: exactly one app plus the private `plugin` packages its required service graph needs
@@ -1057,30 +1089,32 @@ authority. Installation never executes package code, starts a Lua realm, grants 
 opens a network connection.
 
 Local install sources must be real package directories outside the store root (neither inside it nor
-an ancestor of it). Validation mirrors discovery and package conformance fail-closed and adds strict
-installation entries: bounded UTF-8 file names, no symlinks, hidden entries, special files, path
-escapes or non-`app.toml` root files, `app.toml` at the package root, a confined `.lua` entry and
-`.lua` sources only (native modules, bytecode files and rockspecs are rejected), syntactically valid
-Lua 5.4 text, and the `PackageInstallLimits` file count, directory count, per-file byte, total byte,
-path length and depth bounds (defaults: 256 files, 64 directories, 1 MiB per file, 4 MiB total, 16
-nested directories and 512-byte relative paths). New packages install at `<root>/<package-id>`
-through a hidden staging directory created inside the canonical root, a recursive copy, revalidation
-of the staged tree and a same-filesystem rename. Duplicate ids fail with `PACKAGE_INSTALL_CONFLICT`
-unless the explicit `PackageReplacePolicy::AllowNewerVersion` policy confirms a strictly newer
-version under the documented deterministic version ordering (build metadata after `+` is ignored;
-numeric identifiers compare numerically; a release sorts after a pre-release with the same main
-version; shorter equal identifier lists sort first). Replacement renames the validated previous
-package directory to a hidden backup, commits the staged directory with rename and restores the
-backup if the commit rename fails; hidden staging and backup directories are removed on failure.
-Mutations and catalog reads for one canonical root serialize on a per-root lock so `list` and
-`lookup` observe a consistent catalog, while operations on distinct roots and unrelated runtime work
-proceed independently. `uninstall` revalidates the package through discovery, confirms its directory
-is a direct child of the canonical root, renames only that directory to a hidden trash path and
-deletes it; repeated or unknown uninstalls return structured `PACKAGE_INSTALL_NOT_FOUND` without
-deleting a parent, sibling package or mismatched directory. Invalid sources and trees use
-`PACKAGE_INSTALL_INVALID`, duplicates and occupied targets use `PACKAGE_INSTALL_CONFLICT`, absent
-uninstall targets use `PACKAGE_INSTALL_NOT_FOUND` and staging, copy, rename, rollback or lock
-failures use `PACKAGE_INSTALL_FAILED`; existing `PACKAGE_*` discovery codes are unchanged.
+an ancestor of it). Source validation reuses the same bounded package tree walker and hidden-entry
+policy as discovery and package conformance fail-closed: bounded UTF-8 file names, no symlinks,
+hidden entries, special files, path escapes or non-`app.toml` root files, `app.toml` at the package
+root, a confined `.lua` entry and `.lua` sources only (native modules, bytecode files and rockspecs
+are rejected), syntactically valid Lua 5.4 text, and the `PackageInstallLimits` file count,
+directory count, per-file byte, total byte, path length and depth bounds (defaults: 256 files, 64
+directories, 1 MiB per file, 4 MiB total, 16 nested directories and 512-byte relative paths);
+installation maps structural failures to `PACKAGE_INSTALL_INVALID`. New packages install at
+`<root>/<package-id>` through a hidden staging directory created inside the canonical root, a
+recursive copy, revalidation of the staged tree and a same-filesystem rename. Duplicate ids fail
+with `PACKAGE_INSTALL_CONFLICT` unless the explicit `PackageReplacePolicy::AllowNewerVersion` policy
+confirms a strictly newer version under the documented deterministic version ordering (build
+metadata after `+` is ignored; numeric identifiers compare numerically; a release sorts after a
+pre-release with the same main version; shorter equal identifier lists sort first). Replacement
+renames the validated previous package directory to a hidden backup, commits the staged directory
+with rename and restores the backup if the commit rename fails; hidden staging and backup
+directories are removed on failure. Mutations and catalog reads for one canonical root serialize on
+a per-root lock so `list` and `lookup` observe a consistent catalog, while operations on distinct
+roots and unrelated runtime work proceed independently. `uninstall` revalidates the package through
+discovery, confirms its directory is a direct child of the canonical root, renames only that
+directory to a hidden trash path and deletes it; repeated or unknown uninstalls return structured
+`PACKAGE_INSTALL_NOT_FOUND` without deleting a parent, sibling package or mismatched directory.
+Invalid sources and trees use `PACKAGE_INSTALL_INVALID`, duplicates and occupied targets use
+`PACKAGE_INSTALL_CONFLICT`, absent uninstall targets use `PACKAGE_INSTALL_NOT_FOUND` and staging,
+copy, rename, rollback or lock failures use `PACKAGE_INSTALL_FAILED`; existing `PACKAGE_*` discovery
+codes are unchanged.
 
 `LuaRocksAdapter` composes a store with the explicit replaceable `LuaRocksRunner` host seam. The
 runtime ships no default runner, network client, registry, vendored LuaRocks tool or `.rockspec`
@@ -1112,12 +1146,13 @@ function, manifest field, capability request or UI action can invoke a reload. `
 the app package activation of one live instance, `reload_plugin` replaces one mounted app-private
 plugin, `reload_discovered_package` selects app or plugin from a validated `DiscoveredPackage`, and
 `reload_package_from_root` revalidates an on-disk package directory with the same fail-closed
-manifest, path confinement, symlink, tree and Lua syntax rules as discovery before any runtime state
-changes. Each returns an owned `ReloadOutcome` carrying the instance, package id, app/plugin
-position, previous and committed versions and activation generations plus whether the old
-generation's cleanup drain reported clean. The app instance id, scope, private plugins, app
-settings, stores and durable event log stay in place; Lua realms and module caches are fresh, so
-arbitrary Lua memory is not preserved and only explicitly persisted or stored state survives.
+manifest, path confinement, symlink, hidden-entry, bounded tree and Lua syntax rules as discovery
+before any runtime state changes. Each returns an owned `ReloadOutcome` carrying the instance,
+package id, app/plugin position, previous and committed versions and activation generations plus
+whether the old generation's cleanup drain reported clean. The app instance id, scope, private
+plugins, app settings, stores and durable event log stay in place; Lua realms and module caches are
+fresh, so arbitrary Lua memory is not preserved and only explicitly persisted or stored state
+survives.
 
 Reload validation fails closed with stable errors before or during the kernel transaction: wrong app
 or plugin identity, an unmounted private plugin, reloading the app package through `reload_plugin`,
@@ -1130,20 +1165,32 @@ callback or module failures (`LUA_FAILED`), a concurrent reload of the same inst
 (`RELOAD_PENDING`) and stopped or unknown instances (`INSTANCE_STOPPED`/`INSTANCE_NOT_FOUND`). The
 kernel prepares the replacement generation while the current generation keeps serving; a failed load
 or publication leaves the old generation active for commands, views, action tokens, assets, jobs and
-interactions, and rollback releases staged UI claims without touching committed ones.
+interactions, and rollback releases staged UI claims without touching committed ones. The staged
+activation context carries its own activation generation token while the live published generation
+is still the old one, so authority-bearing host calls made by a reloaded entry chunk fail closed
+with `CAPABILITY_DENIED` (or their structured interaction/job rejection) before any broker check or
+backend operation: a failed reload's rejected package cannot use the old generation's grants, and
+the old generation keeps its approved authority and serving surfaces.
 
 On success the kernel publishes the new generation atomically and drains the old activation: the
 tool registry refresh removes old definitions, events, prompt sections, hooks and services switch to
-the new generation, old-generation jobs, pending interactions, capabilities and local UI assets are
-revoked with structured cancellation, and old-generation active app runs are cancelled before the
-load starts (a late run bound to the replaced generation is cancelled after commit; waiters observe
-`RUN_CANCELLED`). The UI coordinator stages replacement claims for the same plugin generation while
-the old committed claims, targets, trees, tokens and assets keep serving; the old generation's
-release commits the live staged replacement under one claims lock, removes contributions the new
-generation no longer declares, refreshes peer view tokens on the replacement render and revokes old
-assets. Pending old renders are fenced by scheduler generation and discarded, and an invalid new
-tree keeps the last committed tree with diagnostics. `stop_app` after a reload unloads the committed
-generation and closes its scope.
+the new generation, old-generation jobs, pending interactions, capabilities, action bindings and
+local UI assets are revoked with structured cancellation, and old-generation active app runs are
+cancelled at the commit boundary, after the replacement publishes and before the old activation
+drains (waiters observe `RUN_CANCELLED`). A failed or cancelled reload never invokes that commit
+boundary, so the old generation's active runs and queued steer input stay untouched; a failed
+rollback tombstones only its own activation generation, never the still-serving generation's jobs,
+interactions or runs, and a later provider cascade restart uses the last known good factory. An
+in-flight old-generation callback that resumes after publication carries the stale generation token
+and is rejected before capability, interaction, job or service resolution even when the new
+generation has fresh grants. The UI coordinator stages replacement claims for the same plugin
+generation while the old committed claims, targets, trees, tokens and assets keep serving; the old
+generation's release commits the live staged replacement under one claims lock, removes
+contributions the new generation no longer declares, revokes the superseded generation's action
+bindings and assets immediately, and refreshes peer view tokens on the replacement render. Pending
+old renders are fenced by scheduler generation and discarded, and an invalid new tree keeps the last
+committed tree with diagnostics. `stop_app` after a reload unloads the committed generation and
+closes its scope.
 
 Each committed reload appends one bounded `eventlog/v1` `workflow_transition` fact to the instance's
 `instance:packages` durable stream (`RuntimeHandle::package_event_stream`): the source and target
@@ -1255,10 +1302,19 @@ Lua packages describe UI as semantic node trees:
   HTML, CSS, URLs, file paths, scripts or adapter objects.
 - The runtime validates every tree against `UiLimits`, rejects unknown node types, fields, style
   keys and undeclared actions fail-closed, and publishes an owned `UiSnapshot` with instance
-  identity and a monotonic revision.
+  identity and a monotonic revision. `UiLimits` bounds depth, node count, children per node,
+  per-string text bytes (`max_text_bytes` 64 KiB), whole-tree retained text bytes
+  (`max_total_text_bytes` 4 MiB across keys, labels, text, values, placeholders, action names,
+  options and asset handles), options, actions and distinct resolved assets; a tree beyond the
+  aggregate text budget is rejected as `UI_TREE_INVALID` before further owned string clones.
 - Interactive nodes reference actions by name; the runtime replaces them with opaque
   `UiActionToken`s bound to instance, scope, plugin generation, view, action and revision. Tokens
-  are revoked on unload, reload and stop.
+  are revoked on unload, reload and stop. `RuntimeHandle::dispatch_ui_action` validates the action
+  payload iteratively against the runtime `ValueLimits` depth, item, string, whole-value and
+  finiteness bounds before touching the realm and rejects an invalid payload with
+  `UI_ACTION_REJECTED` without running the Lua callback; direct
+  `LuaPackageRuntime::invoke_ui_action` and `RealmHandle::invoke_ui_action` calls reject an invalid
+  argument payload with `VALUE_LIMIT_EXCEEDED` or `VALUE_INVALID` before Lua runs.
 - The trusted Rune shell owns windows, menus, dialogs, overlays and global chrome. Packages render
   only inside authorized semantic slots (`main`, `sidebar`, `panel`, `status`).
 - The Rune desktop adapter in `projects/freya-rune` maps validated `UiNode` trees to Rune elements.
@@ -1318,9 +1374,21 @@ are implemented in `freya-runtime`. A package manifest or configuration declares
 calls and tool calls. Manifest requests never grant authority: only a host approval
 (`HostCapabilityBroker::approve`) that matches a declared request becomes an effective
 `CapabilityGrant`. Grants are bound to a runtime-resolved `CapabilitySubject` containing the app
-package, app instance, plugin, activation generation and kernel scope; `CallContext` only identifies
-the caller (app, instance, run, plugin and cancellation) and never carries a grant set or capability
-object. Checks read the caller subject's own grants and fail closed with `CAPABILITY_UNDECLARED` (no
+package, app instance, plugin, activation generation and kernel scope. `CallContext` identifies the
+executing activation (app, instance, run, plugin, opaque activation generation token and
+cancellation) and optionally carries the Rust-owned `CallPrincipal` of the original caller when a
+service callback executes on another activation's behalf; it never carries a grant set or capability
+object. Resolution validates that the context activation generation token matches the live published
+kernel generation and that the exact package runtime is active, so a staged reload entry chunk or a
+stale old-generation callback is rejected fail-closed with `CAPABILITY_DENIED` before any broker
+check or host operation. Service calls attach the original caller principal to the callee context,
+preserve it through nested service calls and submitted job work contexts, revalidate it against live
+state on every capability check and recheck, and never add the callee's own grants. Interaction and
+job resolution bind to the executing activation while still requiring the generation token to match.
+The host-only `RuntimeHandle::call_service` entry point acts as the app package activation and
+passes the app activation's subject as the delegated principal.
+
+Checks read the caller subject's own grants and fail closed with `CAPABILITY_UNDECLARED` (no
 declaration or request), `CAPABILITY_DENIED` (declared but not approved, missing caller identity or
 unavailable authority) or `CAPABILITY_REVOKED` (subject, plugin, instance or scope revoked). Unload
 and reload revoke the plugin's activation subjects, stop revokes the instance and scope close
@@ -1500,10 +1568,12 @@ The desktop adapter implements the following layers and behaviors:
   snapshots and view trees into Rune `El` trees with scoped stable keys, semantic accessibility
   roles and labels, closed style token mappings and non-blocking press handlers wired to a
   caller-owned `UiActionSink`. `image` nodes map their owned snapshot `UiAsset` pixels through
-  `rune::Pixels::from_rgba` and `pixels_fit` (`SurfaceFit` from the closed `fit` token) to an
-  accessible `image` role element sized from the validated asset dimensions; a missing asset entry
-  maps to a neutral host placeholder instead of panicking, and the UI thread never calls Lua or the
-  runtime.
+  shared `Arc<[u8]>` `rune::Pixels::from_shared` handles cached per live `UiAssetId` in
+  `PresentationState` and `pixels_fit` (`SurfaceFit` from the closed `fit` token) to an accessible
+  `image` role element sized from the validated asset dimensions, so repeated map passes reuse the
+  same pixel identity without copying up to 16 MiB; reconciliation drops cached handles for assets
+  removed or revoked from the snapshot. A missing asset entry maps to a neutral host placeholder
+  instead of panicking, and the UI thread never calls Lua or the runtime.
 - Controlled input and presentation state (`PresentationState`, `map_snapshot_with_state`,
   `map_view_with_state`) keys long-lived Rune `TextEdit` editors, IME composition, caret/selection
   and pending action guards by contribution-scoped stable node key on the Rune UI thread.
@@ -1511,11 +1581,19 @@ The desktop adapter implements the following layers and behaviors:
   per keystroke and Return submits the current draft. Snapshot values reconcile without clobbering
   active composition or a local draft, Rune retains focus and scroll offsets under the stable keys,
   checkbox presses render a transient optimistic state, and each snapshot revision's action token is
-  claimed once so stale handlers cannot dispatch and repeated presses do not double-dispatch.
-  Reconciliation drops removed nodes' and contributions' editors, drafts, caret/selection, IME
-  composition, focus and pending guards, so a key or contribution reloaded later starts fresh
-  instead of resurrecting a stale draft, and removing a focused editor blurs it on the UI update
-  path.
+  claimed once so stale handlers cannot dispatch and repeated presses do not double-dispatch. A
+  button that declares optional `draft_input` naming a controlled `text_input` in the same tree
+  submits the current local draft as its action payload and keeps that draft until an accepted
+  snapshot settles the action; rejected actions retain it. Controlled selects own a local
+  popup/listbox with accessible listbox/option roles, pointer and keyboard selection,
+  Escape/outside-click dismissal and committed snapshot selection; the runtime validates that
+  `draft_input` names a `text_input` in the same tree. A controlled draft longer than
+  `MAX_CONTROLLED_TEXT_INPUT_BYTES` (65,536 UTF-8 bytes, matching the default
+  `UiLimits::max_text_bytes`) is rejected locally on submit without claiming the token, calling the
+  sink or touching the runtime or Lua, and stays in the local editor. Reconciliation drops removed
+  nodes' and contributions' editors, drafts, caret/selection, IME composition, focus and pending
+  guards, so a key or contribution reloaded later starts fresh instead of resurrecting a stale
+  draft, and removing a focused editor blurs it on the UI update path.
 - The background runtime bridge (`RuntimeBridge`) owns one dedicated `std::thread` that drives async
   `RuntimeHandle` operations through a small thread-waker executor without creating a second Tokio
   runtime. Commands and `UiActionRequest`s use bounded channels; a full or closed queue returns a
@@ -1526,10 +1604,15 @@ The desktop adapter implements the following layers and behaviors:
   bounded diagnostics) and never calls or awaits Lua or runtime operations. Accepted action requests
   drain in order through `dispatch_ui_action`; rejections and failures become UI diagnostics, and a
   successful action re-renders the runtime, advances the revision and wakes the watcher so older
-  tokens are stale. Each queued request is stamped with the snapshot instance and revision current
-  at submission; a newer snapshot, contribution removal, instance stop or explicit queue clear
-  discards queued requests whose scope is no longer current, and an in-flight stale or revoked token
-  becomes a bounded diagnostic instead of executing Lua or resurrecting removed views.
+  tokens are stale. An action dispatch runs concurrently with lifecycle commands and snapshot,
+  interaction and run-event watches, so a slow action cannot block Stop, Start, Cancel, Steer or
+  approval resolution; an action that returns Ok without advancing the snapshot revision (for
+  example an invalid replacement tree) releases its pending guard through a bounded diagnostic so
+  the control cannot become permanently inert. Each queued request is stamped with the snapshot
+  instance and revision current at submission; a newer snapshot, contribution removal, instance stop
+  or explicit queue clear discards queued requests whose scope is no longer current, and an
+  in-flight stale or revoked token becomes a bounded diagnostic instead of executing Lua or
+  resurrecting removed views.
 - Start and stop commands select and watch an app instance; stopping cancels snapshot watching and
   clears the cached snapshot. Shutdown and drop wake the command thread, abandon pending work,
   publish an idle cleared state and join without waiting for blocked runtime work.
@@ -1567,12 +1650,14 @@ The desktop adapter implements the following layers and behaviors:
   `run:events`, `run:event:<sequence>`, `run:command-input`, `run:start`, `run:steer-input`,
   `run:steer-send`, `run:cancel`) and accessible `region`, `textbox` and `button` roles and labels.
   It displays the active run id/state, closed marker, dropped-event count, bounded stream text and
-  event views; command and steer inputs are host-owned bounded `TextEdit` drafts cleared on submit,
-  run replacement and stop, with empty or oversized drafts rejected locally. Cancel is a safe no-op
-  while idle and all controls only enqueue bounded bridge commands. Packages render only inside
-  authorized slots and cannot create global chrome, menus or dialogs. Snapshots that are missing,
-  carry an unsupported protocol version, belong to another instance or repeat a contribution id are
-  not mapped and leave host placeholders. When a previously rendered contribution disappears from a
+  event views; command and steer inputs are host-owned `TextEdit` drafts capped locally at their
+  documented byte bounds and kept until the bridge or runtime accepts the command, so a rejected
+  submit restores/retains the typed text; they clear only on accepted submission, run replacement
+  and stop, with empty or oversized drafts rejected locally. Cancel is a safe no-op while idle and
+  all controls only enqueue bounded bridge commands. Packages render only inside authorized slots
+  and cannot create global chrome, menus or dialogs. Snapshots that are missing, carry an
+  unsupported protocol version, belong to another instance or repeat a contribution id are not
+  mapped and leave host placeholders. When a previously rendered contribution disappears from a
   newer snapshot the shell retains one host-owned `ContributionPlaceholder` for that contribution
   and slot and inserts it near the removed view's former slot position without any stale tree,
   title, label, node key or action handler; live views keep snapshot order. Reloading the
@@ -1695,25 +1780,32 @@ and the runtime owns one `EventLogService` over a replaceable `EventLogStore`.
   code. Quotas bound entries per stream, streams per instance and total stored entries, rejecting
   appends or recovery with `EVENT_LOG_FULL` without consuming a sequence or identity after a failed
   append; failed store writes also leave sequence and identity state unchanged. `EventLogLimits`
-  carries non-zero capacity, read and `ValueLimits` bounds. `EventLogStore` is the replaceable
-  storage seam; `MemoryEventLogStore` is volatile, while `FileEventLogStore` stores one append-only
+  carries non-zero capacity, read and `ValueLimits` bounds; its defaults are 4,096 entries per
+  stream, 65,536 streams per instance, 256 entries per bounded read and 65,536 stored entries.
+  Because the runtime records one durable stream per run (`run:<run_id>`) and per job (`job:<n>`),
+  the default per-instance stream quota matches the stored-entry quota and long-lived instances can
+  record thousands of lifecycle tasks before the fail-closed quota applies; hosts that need lower
+  retention configure explicit limits. `EventLogStore` is the replaceable storage seam;
+  `MemoryEventLogStore` is volatile, while `FileEventLogStore` stores one append-only
   `<root>/eventlog.v1.jsonl` record per line, syncs each appended record and rolls back a detected
   write error. Recovery validates every record fail-closed: malformed JSON, duplicate or unknown
   fields, zero identities or sequences, non-finite or oversized payloads, unknown or transient kinds
   such as token deltas, unsupported schema versions, duplicate or out-of-order event identities and
   missing, duplicate or out-of-order stream sequences are rejected with `EVENT_LOG_INVALID`,
-  `EVENT_LOG_UNSUPPORTED` or `EVENT_LOG_FULL`. A corrupt or torn tail (including a missing final
-  newline) is rejected without truncating or rewriting stored facts; no silent data loss is
-  performed. The runtime owns one service: `Runtime::new` and its variants use a volatile in-memory
-  service, while `Runtime::with_event_log` and `Runtime::without_provider_with_event_log` accept a
-  configured service (for example `EventLogService::open_file`). `RuntimeHandle::append_event`
-  rejects unknown or stopped instances with `INSTANCE_NOT_FOUND` or `INSTANCE_STOPPED`, validates
-  the closed vocabulary and payload bounds, and assigns sequence and identity atomically;
-  `read_events` takes an after-sequence cursor and a bounded non-zero limit, and
-  `latest_event_sequence`, `event_stream_metadata` and `list_event_streams` expose stream metadata.
-  Persisted logs are keyed by `(AppInstanceId, EventStreamId)`, remain readable after instance stop
-  or runtime recreation over the same durable store, and never contain token deltas or transient
-  `RunEvent` values.
+  `EVENT_LOG_UNSUPPORTED` or `EVENT_LOG_FULL`. The codec's duplicate-key scan bounds JSON container
+  nesting consistently with the codec `ValueLimits::max_depth` (capped at `serde_json`'s recursion
+  limit), so an over-deep JSON line within the 4 MiB record bound fails with `EVENT_LOG_INVALID`
+  instead of overflowing the Rust stack. A corrupt or torn tail (including a missing final newline)
+  is rejected without truncating or rewriting stored facts; no silent data loss is performed. The
+  runtime owns one service: `Runtime::new` and its variants use a volatile in-memory service, while
+  `Runtime::with_event_log` and `Runtime::without_provider_with_event_log` accept a configured
+  service (for example `EventLogService::open_file`). `RuntimeHandle::append_event` rejects unknown
+  or stopped instances with `INSTANCE_NOT_FOUND` or `INSTANCE_STOPPED`, validates the closed
+  vocabulary and payload bounds, and assigns sequence and identity atomically; `read_events` takes
+  an after-sequence cursor and a bounded non-zero limit, and `latest_event_sequence`,
+  `event_stream_metadata` and `list_event_streams` expose stream metadata. Persisted logs are keyed
+  by `(AppInstanceId, EventStreamId)`, remain readable after instance stop or runtime recreation
+  over the same durable store, and never contain token deltas or transient `RunEvent` values.
 - **Generic projection engine versus app schema.** `ProjectionEngine` implements the generic
   projection runtime service over one `(AppInstanceId, EventStreamId)` pair and an
   `EventLogService`: `ProjectionSpec` names the projection and accepted closed core kinds,
@@ -1746,8 +1838,11 @@ Subagent service. The built-in `bundles/subagent` plugin (`freya.subagent`, inje
 `list`/`cancel`/`clear` service operations, one generic `freya.jobs` background job per subagent
 whose callback runs the synchronous default-loop `run` operation with explicit `approval = "never"`,
 bounded in-memory tracking of at most 16 records per activation, and durable `job:<n>` lifecycle
-facts through the generic job primitive. Subagent UI, a durable subagent projection/history, the
-async approval policy path and cold resume remain later milestones.
+facts through the generic job primitive. Tool calls executed inside the default loop remain
+attributed to the requesting caller activation through the delegated service and job principal, so
+the host approves `CapabilityRequest::ToolCall` for that caller rather than granting the default
+loop provider implicit tool authority. Subagent UI, a durable subagent projection/history, the async
+approval policy path and cold resume remain later milestones.
 
 ## Repository layout
 
@@ -1809,9 +1904,11 @@ presentation semantics.
 ## Desktop packaging, signing and release
 
 `scripts/package_desktop.py` is a standard-library-only Python 3 tool that builds or accepts a
-prebuilt `freya` binary and produces deterministic release artifacts. The release version resolves
-from `projects/freya-rune/Cargo.toml` and optional `--version`/`FREYA_VERSION` must match it; the
-target triple resolves from `rustc -vV` unless `--target` is supplied. Packaging requires an
+prebuilt `freya` binary and produces normalized release artifacts. Unsigned (pre-signing) archives,
+metadata and checksums are byte-for-byte deterministic across runs; platform signing and
+notarization add timestamps and signature material, so signed artifacts vary. The release version
+resolves from `projects/freya-rune/Cargo.toml` and optional `--version`/`FREYA_VERSION` must match
+it; the target triple resolves from `rustc -vV` unless `--target` is supplied. Packaging requires an
 explicit signing policy: `--unsigned` records `signed: false`, while `--sign` and
 `--require-signing` are equivalent fail-closed requirements for platform-native signing and
 verification. An omitted policy fails with `SIGNING_MODE_REQUIRED`; missing credentials, tools,
@@ -1821,16 +1918,20 @@ directory, so an unsigned artifact can never be presented as signed.
 Staging validates and copies the repository package roots `bundles/`, `plugins/` and `skills/`
 without executing Lua: each root must be a real directory, each package must contain a regular
 `app.toml` declaring `schema = "manifest/v1"` and a confined `.lua` entry, actual entries must be
-regular files, symlinks and special files are rejected, hidden and generated local files are
-excluded, and visible secret-like files (`*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`)
-fail closed. `LICENSE` and `README.md` are included. Linux produces
-`freya-<version>-<target>.tar.gz` with `freya`, the three roots, `LICENSE` and `README.md`; Windows
-produces the equivalent `.zip` with `freya.exe`; macOS produces a `.zip` containing `Freya.app` with
-`Contents/Info.plist`, `Contents/MacOS/freya` and the package roots plus `LICENSE` and `README.md`
-under `Contents/Resources`. Archive timestamps, ownership and modes are normalized for byte-for-byte
-determinism, and every archive is re-opened and validated fail-closed for its required layout,
-matching staged entries, checksum consistency and absence of traversal names, links, duplicates or
-missing binaries.
+regular files, symlinks and special files are rejected, hidden, local and generated repository files
+(`*.pyc`, `*.pyo`, `*.local`, `*.tsbuildinfo`, `*.rs.bk`, and directories `__pycache__`,
+`node_modules`, `dist`, `dist-isolation`, `target` at every nesting level) are excluded, and visible
+secret-like files (`*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`) fail closed. `LICENSE`
+and `README.md` are included. Linux produces `freya-<version>-<target>.tar.gz` with `freya`, the
+three roots, `LICENSE` and `README.md`; Windows produces the equivalent `.zip` with `freya.exe`;
+macOS produces a `.zip` containing `Freya.app` with `Contents/Info.plist`, `Contents/MacOS/freya`
+and the package roots plus `LICENSE` and `README.md` under `Contents/Resources`. Archive timestamps,
+ownership and modes are normalized for byte-for-byte determinism of unsigned (pre-signing) outputs;
+signed artifacts vary because signing/notarization timestamps and signatures differ. Every archive
+is re-opened and validated fail-closed for its required layout, matching staged entries, member
+readability, checksum consistency and absence of traversal names, links, special device/FIFO
+members, duplicates or missing binaries; corrupt or truncated archives fail with structured
+`ARCHIVE_INVALID` errors.
 
 Each run writes the archive, a `freya-release/v1` JSON metadata document
 (`freya-<version>-<target>.json`) carrying version, target, platform, archive checksum and byte
@@ -1840,11 +1941,20 @@ armored signature to `<checksum-file>.asc`. macOS uses `codesign` (and optional 
 notarization with `xcrun stapler staple`/`validate`); Windows uses `signtool sign` plus
 `signtool verify /pa /all` with either a PFX path and password or a certificate thumbprint; Linux
 uses `gpg --detach-sign --armor` and `gpg --verify` with the key named by `FREYA_GPG_KEY_ID`.
-Credentials and tool paths come only from environment variables; the optional passphrase is passed
-to GPG on stdin, signing commands are never logged, and failure diagnostics redact configured secret
-values. Tool paths may be overridden for host runners with `FREYA_CODESIGN_TOOL`,
-`FREYA_XCRUN_TOOL`, `FREYA_SIGNTOOL_TOOL`, `FREYA_GPG_TOOL`, `FREYA_CARGO_TOOL` and
-`FREYA_RUSTC_TOOL`.
+Credentials and tool paths come from environment variables rather than repository files; signing
+commands are not logged, and failure diagnostics redact configured secret values. Child `cargo`,
+`rustc` and helper processes run with a filtered environment that excludes all `FREYA_*` signing
+credentials and unrelated secrets while preserving `PATH`, `HOME`, locale and Cargo/Rust toolchain
+essentials; explicit environment overrides remain available to intentional callers. Command-line
+exposure depends on the tool: the GPG passphrase is passed on stdin rather than argv; `codesign`
+receives the identity and optional keychain path; `xcrun notarytool` prefers the keychain profile
+and its apple-id/team-id/password fallback passes `--password` on argv (visible to local processes
+on the signing host); `signtool` prefers the certificate-store thumbprint flow and its PFX fallback
+passes `/f` and `/p` on argv; release workflow keychain provisioning passes temporary
+keychain/certificate passwords to `security` as arguments on the ephemeral runner. Temporary signing
+material is removed after each job. Tool paths may be overridden for host runners with
+`FREYA_CODESIGN_TOOL`, `FREYA_XCRUN_TOOL`, `FREYA_SIGNTOOL_TOOL`, `FREYA_GPG_TOOL`,
+`FREYA_CARGO_TOOL` and `FREYA_RUSTC_TOOL`.
 
 `projects/freya-rune` keeps the packaged resource lookup generic and app-agnostic. Explicit
 `DesktopConfig` roots and `FREYA_PACKAGE_ROOTS` remain highest precedence; otherwise the composition
@@ -1856,18 +1966,30 @@ tests in `projects/freya-rune/src/desktop.rs` cover this pure resolution helper 
 process environment.
 
 `.github/workflows/release.yml` runs on `v*` tag pushes and manual `workflow_dispatch` with a
-required `version` input and `allow_unsigned` defaulting to `false`. It uses the same SHA-pinned
-checkout and Rust 1.99.1 toolchain actions as CI, requests `contents: write` only on release-writing
-jobs while the workflow default remains `contents: read`, serializes releases with a non-cancelling
-concurrency group, creates a draft release, verifies version/tag consistency through the script,
-packages and signs Linux/macOS/Windows in parallel with repository secrets, uploads per-platform
-archives, metadata and checksums, and then finalizes the draft by downloading the assets, verifying
-and merging a sorted `SHA256SUMS`, optionally adding a GPG signature for signed releases, and
-publishing. Missing signing secrets or tools fail the signed path; the dispatch
-`allow_unsigned: true` input explicitly passes `--unsigned` and records `signed: false` in platform
-metadata. The workflow never echoes secret values and removes temporary signing material after each
-job. Required signing environment variables and local commands are documented in both READMEs; the
-existing `CI Required` checks are unchanged.
+required `version` input and `allow_unsigned` defaulting to `false`. Manual dispatch is guarded to
+the protected default branch `refs/heads/main`; tag pushes verify that the tag points to checked-out
+`HEAD` and that the tagged commit is an ancestor of protected `origin/main` before the draft release
+is created. It uses the same SHA-pinned checkout and Rust 1.99.1 toolchain actions as CI, requests
+`contents: write` only on release-writing jobs while the workflow default remains `contents: read`,
+sets `persist-credentials: false` on every checkout, scopes each platform's signing secrets to its
+matrix entry, and adds `--repo "$GITHUB_REPOSITORY"` to every `gh release` invocation. Its
+non-cancelling concurrency group is keyed to the resolved release tag (`release-v<version>`), so a
+manual dispatch and tag push for the same release serialize rather than racing the draft. The
+prepare job creates the draft release after verifying version/tag/HEAD consistency through the
+script; package jobs verify their expected archive, metadata, checksum and signed-state contract
+before uploading; and the finalize job downloads the draft assets and verifies that all three
+platform archives (one Linux `.tar.gz` and two `.zip`), three `freya-release/v1` metadata documents
+with expected signed flags, three per-platform checksum files and the merged sorted `SHA256SUMS`
+(six expected entries checked with `sha256sum --check --strict`) are present and consistent. Signed
+mode (the default) validates verified signing flags in every platform metadata file, requires and
+verifies the Linux per-platform `.sha256.asc` GPG checksum signature (and verifies any uploaded
+`.sha256.asc`), and creates a merged `SHA256SUMS.asc` GPG signature; explicitly unsigned dispatch
+requires `signed: false` metadata, rejects unexpected signatures and skips GPG entirely. Missing
+signing secrets or tools fail the signed path; the dispatch `allow_unsigned: true` input explicitly
+passes `--unsigned` and records `signed: false` in platform metadata. The workflow never echoes
+secret values and removes temporary signing material after each job. Required signing environment
+variables and local commands are documented in both READMEs; `CI Required` adds the packaging test
+job without weakening existing checks.
 
 Remaining packaging gaps are platform installers (`.dmg`/`.pkg`, `.deb`/`.rpm`, `.msi`/NSIS),
 auto-update, OS app store distribution, Lua package store signing/verification, a desktop package
@@ -1885,17 +2007,19 @@ pnpm install
 make setup
 make fmt
 make fmt-check
+make test-package
 make feature-check
 make doc
 make supply-chain
 make ci
 ```
 
-`make ci` is the current complete gate: formatting, locked Cargo check, tests, Clippy, feature
-checks, rustdoc and cargo-deny with warnings denied. Run `make setup` once per clone to install the
-pinned cargo-deny as well as the JavaScript tooling. Desktop packaging and signing use
+`make ci` is the current complete gate: formatting, locked Cargo check, tests, desktop packaging
+tests, Clippy, feature checks with the same diff checks as CI, rustdoc and cargo-deny with warnings
+denied and the same diff checks as CI. Run `make setup` once per clone to install the pinned
+cargo-deny as well as the JavaScript tooling. Desktop packaging and signing use
 `python3 scripts/package_desktop.py --unsigned` or `--require-signing`; its standard-library tests
-run with `python3 scripts/test_package_desktop.py`.
+run with `python3 scripts/test_package_desktop.py` or `make test-package`.
 
 Local working notes under `docs/plans/` and `docs/design-notes/` are ignored and are not release
 artifacts or formatting-gate inputs.
@@ -1903,13 +2027,17 @@ artifacts or formatting-gate inputs.
 ## Continuous integration
 
 GitHub Actions mirrors the local gate. `CI Required` is required on `main` and aggregates
-formatting, locked checks, tests, Clippy, rustdoc, feature and lock contracts, cargo-deny,
-Windows/macOS tests and binary builds, Rune desktop builds and headless UI tests, and the pinned
-Rust 1.99.1 toolchain.
+formatting, locked checks, tests, desktop packaging and release-workflow tests, Clippy, rustdoc,
+feature and lock contracts, cargo-deny, Windows/macOS tests and binary builds, Rune desktop builds
+and headless UI tests, and the pinned Rust 1.99.1 toolchain. The `test` job installs the same
+`libxkbcommon0` and `libwayland-client0` runtime libraries as the Rune desktop job, and CI checkouts
+disable persisted credentials. The packaging contract covers `scripts/package_desktop.py`, its
+stdlib tests and both workflow files.
 
 The release workflow `.github/workflows/release.yml` contains the packaging and signing jobs for
-tagged releases without adding any empty frontend job or weakening the required `CI Required`
-checks. Platform installer and signing extensions belong to their later implementation milestones.
+tagged releases and protected-main manual dispatch without adding any empty frontend job or
+weakening the required `CI Required` checks. Platform installer and signing extensions belong to
+their later implementation milestones.
 
 ## Milestones
 

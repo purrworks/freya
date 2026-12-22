@@ -7,9 +7,10 @@
 //! root, a confined Lua entry source under the package root and optional
 //! package-local `.lua` modules. Every manifest is parsed and validated with
 //! the public `manifest/v1` parser, entry resolution uses package-root
-//! confinement, duplicate package ids are rejected across packages and every
-//! Lua source is compiled with the pure `freya-lua-host` syntax check without
-//! executing package code.
+//! confinement, duplicate package ids are rejected across packages, hidden
+//! package entries and trees beyond the shared `PackageInstallLimits` bounds
+//! are rejected fail-closed, and every Lua source is compiled with the pure
+//! `freya-lua-host` syntax check without executing package code.
 //!
 //! Integration test targets use the module with
 //! `#[path = "support/package_conformance.rs"] mod package_conformance;` so
@@ -18,11 +19,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use freya_lua_host::validate_lua_source;
-use freya_runtime::{PackageId, PackageKind, PackageManifest, ResolvedEntryPath, RuntimeErrorCode};
+use freya_runtime::{
+    PackageId, PackageInstallLimits, PackageKind, PackageManifest, ResolvedEntryPath,
+    RuntimeErrorCode,
+};
 
 /// File name of the package manifest at a package root.
 pub const PACKAGE_MANIFEST_FILE: &str = "app.toml";
@@ -149,9 +154,11 @@ impl RepositoryConformance {
 ///
 /// The package root must contain a regular `app.toml` file, the manifest must
 /// parse and validate as `manifest/v1`, the declared entry must resolve to a
-/// `.lua` regular file confined under the canonical package root, and every
-/// `.lua` source under the package root must compile as Lua 5.4 text without
-/// executing. Symlinks anywhere under the package root are rejected.
+/// `.lua` regular file confined under the canonical package root, and the
+/// package tree must satisfy the documented hidden-entry, strict-entry and
+/// `PackageInstallLimits` bounds before every `.lua` source is compiled as Lua
+/// 5.4 text without executing. Symlinks anywhere under the package root are
+/// rejected.
 ///
 /// # Errors
 ///
@@ -258,10 +265,6 @@ pub fn validate_package_directory(
             ),
         ));
     }
-    for source in &lua_sources {
-        validate_lua_file(source)?;
-    }
-
     Ok(ConformingPackage {
         package_root: canonical_root,
         manifest,
@@ -496,10 +499,16 @@ fn ensure_unique_ids(packages: &[ConformingPackage]) -> Result<(), ConformanceEr
 }
 
 fn collect_lua_sources(canonical_root: &Path) -> Result<Vec<PathBuf>, ConformanceError> {
-    let mut pending = vec![canonical_root.to_path_buf()];
+    let limits = PackageInstallLimits::default();
+    let mut pending = vec![(PathBuf::new(), 0usize)];
     let mut sources = Vec::new();
-    while let Some(directory) = pending.pop() {
-        let entries = read_directory(&directory, ConformanceErrorKind::Layout)?;
+    let mut directory_count = 0usize;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    while let Some((relative_dir, depth)) = pending.pop() {
+        let absolute_dir = canonical_root.join(&relative_dir);
+        let entries = read_directory(&absolute_dir, ConformanceErrorKind::Layout)?;
+        let mut child_directories = Vec::new();
         for entry in entries {
             let path = entry.path();
             let name = match entry.file_name().into_string() {
@@ -508,14 +517,35 @@ fn collect_lua_sources(canonical_root: &Path) -> Result<Vec<PathBuf>, Conformanc
                     return Err(ConformanceError::new(
                         ConformanceErrorKind::Layout,
                         format!(
-                            "package `{}` contains a non-UTF-8 entry name",
-                            canonical_root.display()
+                            "package `{}` contains a non-UTF-8 entry name under `{}`",
+                            canonical_root.display(),
+                            relative_dir.display()
                         ),
                     ))
                 }
             };
-            if name.starts_with('.') {
-                continue;
+            validate_entry_name(&name)?;
+            let relative = relative_dir.join(&name);
+            let relative_text = match relative_path_text(&relative) {
+                Some(text) => text,
+                None => {
+                    return Err(ConformanceError::new(
+                        ConformanceErrorKind::Layout,
+                        format!(
+                            "package entry `{}` is not a relative path",
+                            relative.display()
+                        ),
+                    ))
+                }
+            };
+            if relative_text.len() > limits.max_path_bytes() {
+                return Err(ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!(
+                        "package entry `{relative_text}` exceeds the {} byte path limit",
+                        limits.max_path_bytes()
+                    ),
+                ));
             }
             let file_type = entry.file_type().map_err(|error| {
                 ConformanceError::new(
@@ -537,45 +567,202 @@ fn collect_lua_sources(canonical_root: &Path) -> Result<Vec<PathBuf>, Conformanc
                 ));
             }
             if file_type.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if file_type.is_file() {
-                if path.extension().and_then(|value| value.to_str()) == Some("lua") {
-                    sources.push(path);
+                let child_depth = depth.saturating_add(1);
+                if child_depth > limits.max_depth() {
+                    return Err(ConformanceError::new(
+                        ConformanceErrorKind::Layout,
+                        format!(
+                            "package entry `{relative_text}` exceeds the maximum depth of {}",
+                            limits.max_depth()
+                        ),
+                    ));
                 }
+                if directory_count >= limits.max_directories() {
+                    return Err(ConformanceError::new(
+                        ConformanceErrorKind::Layout,
+                        format!(
+                            "package `{}` exceeds the maximum of {} directories",
+                            canonical_root.display(),
+                            limits.max_directories()
+                        ),
+                    ));
+                }
+                directory_count += 1;
+                child_directories.push((relative.clone(), child_depth));
                 continue;
             }
-            return Err(ConformanceError::new(
-                ConformanceErrorKind::Layout,
-                format!(
-                    "package `{}` contains unsupported entry `{}`",
-                    canonical_root.display(),
-                    path.display()
-                ),
-            ));
+            if !file_type.is_file() {
+                return Err(ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!(
+                        "package `{}` contains unsupported entry `{}`",
+                        canonical_root.display(),
+                        path.display()
+                    ),
+                ));
+            }
+            if file_count >= limits.max_files() {
+                return Err(ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!(
+                        "package `{}` exceeds the maximum of {} files",
+                        canonical_root.display(),
+                        limits.max_files()
+                    ),
+                ));
+            }
+            file_count += 1;
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!("package entry `{relative_text}` could not be inspected: {error}"),
+                )
+            })?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!("package entry `{relative_text}` must be a regular file"),
+                ));
+            }
+            if metadata.len() > limits.max_file_bytes() {
+                return Err(ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!(
+                        "package file `{relative_text}` exceeds the {} byte file limit",
+                        limits.max_file_bytes()
+                    ),
+                ));
+            }
+            total_bytes = total_bytes.checked_add(metadata.len()).ok_or_else(|| {
+                ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!(
+                        "package `{}` byte total overflowed",
+                        canonical_root.display()
+                    ),
+                )
+            })?;
+            if total_bytes > limits.max_total_bytes() {
+                return Err(ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!(
+                        "package `{}` exceeds the {} byte total limit",
+                        canonical_root.display(),
+                        limits.max_total_bytes()
+                    ),
+                ));
+            }
+            if relative == Path::new(PACKAGE_MANIFEST_FILE) {
+                continue;
+            }
+            if path.extension().and_then(|value| value.to_str()) != Some("lua") {
+                return Err(ConformanceError::new(
+                    ConformanceErrorKind::Layout,
+                    format!(
+                        "package entry `{relative_text}` is not supported; packages accept only `{PACKAGE_MANIFEST_FILE}` at the package root and `.lua` Lua 5.4 sources (native modules, bytecode files and rockspecs are rejected)"
+                    ),
+                ));
+            }
+            let bytes = read_bounded_bytes(&path, limits.max_file_bytes())?;
+            let source = String::from_utf8(bytes).map_err(|_| {
+                ConformanceError::new(
+                    ConformanceErrorKind::LuaSource,
+                    format!("package Lua source `{relative_text}` is not valid UTF-8 text"),
+                )
+            })?;
+            validate_lua_source(&source).map_err(|error| {
+                ConformanceError::new(
+                    ConformanceErrorKind::LuaSource,
+                    format!("package Lua source `{relative_text}` is invalid: {error}"),
+                )
+            })?;
+            sources.push(path);
+        }
+        for child in child_directories.into_iter().rev() {
+            pending.push(child);
         }
     }
     sources.sort();
     Ok(sources)
 }
 
-fn validate_lua_file(path: &Path) -> Result<(), ConformanceError> {
-    let source = fs::read_to_string(path).map_err(|error| {
+fn validate_entry_name(name: &str) -> Result<(), ConformanceError> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(ConformanceError::new(
+            ConformanceErrorKind::Layout,
+            format!("package entry name `{name}` is invalid"),
+        ));
+    }
+    if name.starts_with('.') {
+        return Err(ConformanceError::new(
+            ConformanceErrorKind::Layout,
+            format!("package entry `{name}` is hidden; hidden entries are not allowed in packages"),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ConformanceError::new(
+            ConformanceErrorKind::Layout,
+            format!("package entry `{name}` contains a control character"),
+        ));
+    }
+    if name.contains('/') || name.contains('\\') || name.contains(':') {
+        return Err(ConformanceError::new(
+            ConformanceErrorKind::Layout,
+            format!("package entry `{name}` must be one relative path segment without `:`"),
+        ));
+    }
+    if name.trim() != name {
+        return Err(ConformanceError::new(
+            ConformanceErrorKind::Layout,
+            format!("package entry `{name}` must not have surrounding whitespace"),
+        ));
+    }
+    Ok(())
+}
+
+fn relative_path_text(path: &Path) -> Option<String> {
+    let mut segments = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(segment) => segments.push(segment.to_str()?),
+            _ => return None,
+        }
+    }
+    Some(segments.join("/"))
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ConformanceError> {
+    let file = File::open(path).map_err(|error| {
         ConformanceError::new(
-            ConformanceErrorKind::LuaSource,
+            ConformanceErrorKind::Layout,
             format!(
-                "Lua source `{}` is not readable UTF-8 text: {error}",
+                "package entry `{}` could not be read: {error}",
                 path.display()
             ),
         )
     })?;
-    validate_lua_source(&source).map_err(|error| {
-        ConformanceError::new(
-            ConformanceErrorKind::LuaSource,
-            format!("Lua source `{}` is invalid: {error}", path.display()),
-        )
-    })
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ConformanceError::new(
+                ConformanceErrorKind::Layout,
+                format!(
+                    "package entry `{}` could not be read: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(ConformanceError::new(
+            ConformanceErrorKind::Layout,
+            format!(
+                "package entry `{}` exceeds the {max_bytes} byte file limit",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn read_directory(

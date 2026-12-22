@@ -18,10 +18,11 @@ the versioned semantic UI protocol and coordinator, the `freya` desktop executab
 demo fallback, the built-in default-loop, chat, automation and subagent packages, the package
 manifest/discovery/store/LuaRocks/profile layer, durable event logs and projection engine,
 background jobs, prompt/hook/event contributions, Host Trusted and App Managed trust modes, guarded
-tool dispatch, storage/network/process integration and packaging and signing scripts exist. Worker
-Sandboxed trust mode, a real OS process sandbox backend, a real OS sandbox enforcer backend, a real
-network transport driver, runtime/Lua wiring for the implemented sandbox, skill and search adapters,
-a package skill runtime, app-specific durable projections and live projection transport, external or
+tool dispatch, storage/network/process integration, packaging and signing scripts, the automated
+tag/protected-main release workflow and desktop packaging workflow tests exist. Worker Sandboxed
+trust mode, a real OS process sandbox backend, a real OS sandbox enforcer backend, a real network
+transport driver, runtime/Lua wiring for the implemented sandbox, skill and search adapters, a
+package skill runtime, app-specific durable projections and live projection transport, external or
 durable log sinks, desktop configuration/installer UI and a network-backed model provider do not.
 Check what exists before naming a path. Do not create a module merely to make a proposed import
 resolve, and do not describe a planned path as implemented.
@@ -42,17 +43,18 @@ make fmt        # write formatting: rustfmt, then Prettier
 make fmt-check  # check formatting without modifying files
 make check      # cargo check --workspace --locked
 make test       # cargo test --workspace --locked
+make test-package # stdlib desktop packaging and release workflow tests
 make lint       # clippy for all workspace targets, warnings as errors
 make feature-check # locked metadata, feature contracts and diff checks
 make doc        # workspace rustdoc, warnings as errors
-make supply-chain # cargo-deny advisories, licenses, bans and sources
+make supply-chain # cargo-deny advisories, licenses, bans and sources with diff checks
 make ci         # the complete current gate
 ```
 
-`make ci` runs formatting checks, locked Cargo check, tests, Clippy, feature checks, rustdoc and
-cargo-deny. Run the checks for every package touched by a change once those packages and their
-scripts exist. Do not claim that a build, test or lint ran when its manifest or entry point does not
-exist.
+`make ci` runs formatting checks, locked Cargo check, tests, desktop packaging tests, Clippy,
+feature checks with diff checks, rustdoc and cargo-deny with diff checks. Run the checks for every
+package touched by a change once those packages and their scripts exist. Do not claim that a build,
+test or lint ran when its manifest or entry point does not exist.
 
 `cargo build` succeeding is not sufficient evidence: lints and behaviour tests carry rules that a
 build does not check.
@@ -64,7 +66,8 @@ GitHub Actions mirrors the local gate. `CI Required` is a required check on `mai
 - rustfmt and Prettier.
 - Locked Cargo check and workspace tests.
 - Clippy and rustdoc with warnings denied.
-- Locked metadata, mlua/purr-kit feature contracts, diff checks and cargo-deny.
+- Locked metadata, mlua/purr-kit/Tokio/Rune feature contracts, diff checks and cargo-deny.
+- Desktop packaging and release-workflow tests (`scripts/test_package_desktop.py`).
 - Windows and macOS workspace tests and desktop binary builds.
 - Rune desktop binary build and headless UI tests on Linux.
 - Rust 1.99.1 MSRV and pinned toolchain.
@@ -283,7 +286,11 @@ startup composition and owns `rune` (pinned to one `anomalyco/rune` git revision
 feature set) for presentation only. The runtime keeps that Tokio runtime on a dedicated host thread,
 runs provider futures there and never polls one on a Lua realm thread. `freya-kernel` has no
 third-party dependency. A new crate, a Rune revision/feature change or a wider feature set needs the
-same sign-off as any other dependency change.
+same sign-off as any other dependency change. `deny.toml` denies duplicate versions, wildcard
+dependencies, workspace default features, unknown registries and unknown git sources (only the
+pinned `anomalyco/rune` URL); transitive default features remain a documented deliberate exception
+because workspace manifests cannot disable defaults on transitive dependencies, while direct
+workspace dependency defaults are enforced by `deny.toml` and `scripts/check_features.py`.
 
 ### The compiler decides what the toolchain has
 

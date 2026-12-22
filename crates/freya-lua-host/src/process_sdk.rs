@@ -79,7 +79,7 @@ fn result_table(lua: &Lua, output: HostProcessOutput) -> Result<Value, LuaHostEr
         || output.stderr.len() > MAX_PROCESS_STDERR_BYTES
     {
         return Err(LuaHostError::new(
-            LuaHostErrorCode::HostFailed,
+            LuaHostErrorCode::ProcessRejected,
             "the process output exceeds the configured byte bound",
         ));
     }

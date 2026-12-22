@@ -1143,3 +1143,75 @@ fn dropping_a_pending_wait_future_revokes_the_request() {
         "a token after its wait future was dropped",
     );
 }
+
+#[test]
+fn revoking_a_staged_newer_generation_keeps_the_older_generation_serving() {
+    let scope_id = test_scope();
+    let instance = test_instance(12);
+    let coordinator = test_coordinator(&instance, scope_id, 4);
+    let plugin = test_plugin("lua.interaction.staged-reload");
+    let serving_generation = Generation::allocate();
+    let staged_generation = Generation::allocate();
+    assert!(staged_generation > serving_generation);
+    let serving_subject = test_subject(&instance, &plugin, serving_generation, scope_id);
+    let staged_subject = test_subject(&instance, &plugin, staged_generation, scope_id);
+
+    let serving_request = open_request(
+        &coordinator,
+        serving_subject.clone(),
+        None,
+        prompt("Serving activation approval", HostValue::Null),
+    );
+    let serving_token = pending_token(&coordinator, serving_request.request_id());
+
+    // A failed staged activation rolls back its own generation only.
+    assert_eq!(
+        coordinator.revoke_plugin_generation(
+            &plugin,
+            staged_generation,
+            "the staged activation rollback ended before the interaction was answered",
+        ),
+        0
+    );
+    assert_eq!(coordinator.pending().len(), 1);
+    assert_eq!(coordinator.pending()[0].generation(), serving_generation);
+    assert!(coordinator.contains_request(&serving_request.request_id()));
+
+    let resolved = match coordinator.resolve_token(
+        serving_token,
+        ApprovalDecision::Approve,
+        HostValue::Null,
+        &ValueLimits::default(),
+    ) {
+        Ok(resolution) => resolution,
+        Err(error) => panic!("the serving generation token must stay resolvable: {error}"),
+    };
+    assert_eq!(resolved.decision(), ApprovalDecision::Approve);
+    let mut waiter: WaitFuture = Box::pin(serving_request.wait());
+    let mut wait_context = Context::from_waker(Waker::noop());
+    match waiter.as_mut().poll(&mut wait_context) {
+        Poll::Ready(Ok(waited)) => assert_eq!(waited.decision(), ApprovalDecision::Approve),
+        Poll::Ready(Err(error)) => panic!("the serving generation waiter failed: {error}"),
+        Poll::Pending => panic!("a resolved serving generation wait must not park"),
+    }
+    let reopened = open_request(
+        &coordinator,
+        serving_subject,
+        None,
+        prompt("Serving activation reopened", HostValue::Null),
+    );
+    assert_eq!(coordinator.pending().len(), 1);
+    assert_eq!(coordinator.pending()[0].request_id(), reopened.request_id());
+    let _revoked = coordinator.revoke_request(&reopened.request_id(), "cleanup");
+
+    expect_code(
+        open_request_result(
+            &coordinator,
+            staged_subject,
+            None,
+            prompt("Staged activation approval", HostValue::Null),
+        ),
+        RuntimeErrorCode::InteractionRejected,
+        "the rolled-back staged generation stays rejected",
+    );
+}

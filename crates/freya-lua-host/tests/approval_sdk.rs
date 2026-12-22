@@ -549,13 +549,18 @@ fn an_immediate_dispatcher_rejection_fails_the_task_without_suspending() {
 }
 
 #[test]
-fn cancelling_a_task_waiting_for_approval_settles_its_continuation() {
+fn cancelling_a_task_waiting_for_approval_settles_its_continuation_and_cancels_the_host_call() {
     let (host, dispatcher) = controlled_host(None, None);
     let realm = expect_ok(host.start_realm());
     let value = expect_ok(block_on(realm.eval(
         r#"
-        freya.async.spawn(function()
-            freya.approval.request({ title = "Approve" })
+        outcomes = {}
+        handle = freya.async.spawn(function()
+            local ok, err = pcall(function()
+                return freya.approval.request({ title = "Approve" })
+            end)
+            outcomes.ok = ok
+            outcomes.error = tostring(err)
         end)
         return true
         "#,
@@ -564,15 +569,39 @@ fn cancelling_a_task_waiting_for_approval_settles_its_continuation() {
     )));
     assert_eq!(value, HostValue::Bool(true));
     let recorded = dispatcher.take_request();
+    assert!(!recorded.context.is_cancelled());
+    assert!(!recorded.continuation.is_settled());
+
     let cancelled = expect_ok(block_on(realm.eval(
-        "return true",
+        "return handle:cancel()",
         "@test/approval-task-cancel-step",
         CallContext::new(),
     )));
     assert_eq!(cancelled, HostValue::Bool(true));
-    // Realm shutdown closes pending continuations; the late host settlement
-    // must not resume disposed Lua state.
-    realm.shutdown();
-    assert!(recorded.continuation.is_settled());
+    assert!(
+        recorded.context.is_cancelled(),
+        "task cancellation must cancel the task's captured host CallContext token"
+    );
+    assert!(
+        recorded.continuation.is_settled(),
+        "task cancellation must settle the pending host continuation"
+    );
     assert!(!recorded.continuation.complete(HostValue::Null));
+
+    let state = expect_ok(block_on(realm.eval(
+        "return { status = handle:status(), ok = outcomes.ok, error = outcomes.error }",
+        "@test/approval-task-cancel-result",
+        CallContext::new(),
+    )));
+    assert_eq!(
+        state.get("status"),
+        Some(&HostValue::String("cancelled".to_owned()))
+    );
+    assert_eq!(state.get("ok"), Some(&HostValue::Bool(false)));
+    let error = state.get("error").and_then(HostValue::as_str).unwrap_or("");
+    assert!(
+        error.contains("CANCELLED"),
+        "unexpected cancellation error: {error}"
+    );
+    realm.shutdown();
 }

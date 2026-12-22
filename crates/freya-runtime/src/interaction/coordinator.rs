@@ -10,7 +10,7 @@
 //! owned [`PendingInteraction`] views and the requester receives only an
 //! [`InteractionHandle`] correlation handle that never carries the token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -60,10 +60,12 @@ struct PendingEntry {
 struct InteractionState {
     pending: BTreeMap<InteractionRequestId, PendingEntry>,
     by_token: BTreeMap<InteractionToken, InteractionRequestId>,
-    /// Highest revoked activation generation per plugin. Any late request open
-    /// bound to that generation or an older one is rejected, so a delayed
-    /// activation cannot register a request after its revocation effect ran.
-    revoked_generations: BTreeMap<PluginId, Generation>,
+    /// Exact revoked activation generations per plugin. A late request open
+    /// bound to one of these generations is rejected, so a delayed activation
+    /// cannot register a request after its revocation effect ran. A failed
+    /// staged reload rollback tombstones only its own generation and never
+    /// affects the still-serving previous generation.
+    revoked_generations: BTreeMap<PluginId, BTreeSet<Generation>>,
     /// Monotonic revision advanced on every open, resolution, revocation and
     /// close so frontends wake without polling.
     revision: u64,
@@ -274,7 +276,7 @@ impl InteractionCoordinator {
         if state
             .revoked_generations
             .get(subject.plugin_id())
-            .is_some_and(|revoked| subject.generation() <= *revoked)
+            .is_some_and(|revoked| revoked.contains(&subject.generation()))
         {
             return Err(interaction_rejected(format!(
                 "the activation of plugin {} generation {} has been revoked",
@@ -438,14 +440,15 @@ impl InteractionCoordinator {
         cancel_entries(removed, reason)
     }
 
-    /// Revokes one plugin activation generation and tombstones it.
+    /// Revokes one plugin activation generation and tombstones it exactly.
     ///
     /// Every pending request bound to `plugin_id` at exactly `generation` is
-    /// removed and its waiter resolved as cancelled. The generation is also
-    /// recorded as revoked so a delayed open bound to that generation or an
-    /// older one is rejected, while a later reload with a fresh generation can
-    /// register new requests. Returns how many live pending requests were
-    /// removed; repeated revocation is idempotent and returns zero.
+    /// removed and its waiter resolved as cancelled. That exact generation is
+    /// recorded as revoked so a delayed open bound to it is rejected, while an
+    /// older still-serving generation and a later reload with a fresh
+    /// generation can still register requests. Returns how many live pending
+    /// requests were removed; repeated revocation is idempotent and returns
+    /// zero.
     pub(crate) fn revoke_plugin_generation(
         &self,
         plugin_id: &PluginId,
@@ -454,13 +457,11 @@ impl InteractionCoordinator {
     ) -> usize {
         let removed = {
             let mut state = lock(&self.state);
-            let latest = state
+            let _inserted = state
                 .revoked_generations
                 .entry(plugin_id.clone())
-                .or_insert(generation);
-            if generation > *latest {
-                *latest = generation;
-            }
+                .or_default()
+                .insert(generation);
             let removed = take_matching(&mut state, |entry| {
                 entry.request.plugin_id() == plugin_id && entry.request.generation() == generation
             });

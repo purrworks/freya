@@ -926,6 +926,8 @@ fn plugin_reload_unload_host_revocation_and_stop_revoke_network_access() {
     let instance = expect_ok(block_on(
         runtime.start_app(app_package, vec![plugin_package.clone()]),
     ));
+    // The caller app is the capability principal. A grant on the provider
+    // plugin alone must not authorize the delegated service callback.
     grant_network(
         &runtime.handle(),
         &instance,
@@ -933,49 +935,50 @@ fn plugin_reload_unload_host_revocation_and_stop_revoke_network_access() {
         &["api.example.com"],
     );
     let input = request_input("api.example.com", "hello", None);
-    let working = lua_call(&runtime.handle(), &instance, "plugin_op", input.clone());
-    assert!(working.ok, "plugin request failed: {}", working.error);
-    assert_eq!(spy.count(&spy.issue_calls), 1);
-
-    let revoked = expect_ok(runtime.revoke_plugin_capabilities(&instance, PLUGIN_ID));
-    assert!(revoked >= 1);
-    assert!(spy.count(&spy.revoke_calls) >= 1);
-    let transport_calls = transport.requests().len();
-    let denied = lua_call(&runtime.handle(), &instance, "plugin_op", input.clone());
-    assert!(!denied.ok);
-    assert!(
-        denied.error.contains("CAPABILITY_REVOKED"),
-        "unexpected revoked error: {}",
-        denied.error
-    );
-    assert_eq!(transport.requests().len(), transport_calls);
-
-    let reloaded = expect_ok(block_on(
-        runtime.reload_plugin(&instance, plugin_package.clone()),
-    ));
-    assert!(reloaded.previous_generation() != reloaded.generation());
     let undeclared = lua_call(&runtime.handle(), &instance, "plugin_op", input.clone());
     assert!(!undeclared.ok);
     assert!(
         undeclared.error.contains("CAPABILITY_UNDECLARED"),
-        "a reloaded generation must declare and be approved again: {}",
+        "the provider grant must not authorize the caller: {}",
         undeclared.error
     );
+    assert_eq!(spy.count(&spy.issue_calls), 0);
+    assert!(transport.requests().is_empty());
+
     grant_network(
         &runtime.handle(),
         &instance,
-        PLUGIN_ID,
+        "network.plugin.app",
         &["api.example.com"],
     );
+    let working = lua_call(&runtime.handle(), &instance, "plugin_op", input.clone());
+    assert!(working.ok, "plugin request failed: {}", working.error);
+    assert_eq!(spy.count(&spy.issue_calls), 1);
+
+    // Revoking the provider's own capability subject never revokes the callers
+    // authority, and a provider reload keeps serving the caller's grant.
+    let revoked = expect_ok(runtime.revoke_plugin_capabilities(&instance, PLUGIN_ID));
+    assert!(revoked >= 1);
+    let still_caller = lua_call(&runtime.handle(), &instance, "plugin_op", input.clone());
+    assert!(
+        still_caller.ok,
+        "provider revocation must not revoke the caller: {}",
+        still_caller.error
+    );
+    let reloaded = expect_ok(block_on(
+        runtime.reload_plugin(&instance, plugin_package.clone()),
+    ));
+    assert!(reloaded.previous_generation() != reloaded.generation());
     let after_reload = lua_call(&runtime.handle(), &instance, "plugin_op", input.clone());
     assert!(
         after_reload.ok,
         "reloaded plugin request failed: {}",
         after_reload.error
     );
-    assert_eq!(spy.count(&spy.issue_calls), 2);
+    assert_eq!(spy.count(&spy.issue_calls), 1);
 
     let revoke_before = spy.count(&spy.revoke_calls);
+    let transport_calls = transport.requests().len();
     let _revoked = expect_ok(runtime.revoke_instance_capabilities(&instance));
     assert!(spy.count(&spy.revoke_calls) > revoke_before);
     let denied = lua_call(&runtime.handle(), &instance, "plugin_op", input);
@@ -985,6 +988,7 @@ fn plugin_reload_unload_host_revocation_and_stop_revoke_network_access() {
         "unexpected instance-revoked error: {}",
         denied.error
     );
+    assert_eq!(transport.requests().len(), transport_calls);
 
     expect_ok(block_on(runtime.stop_app(&instance)));
     assert!(spy.count(&spy.stop_calls) >= 1);

@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use freya_capabilities::ScriptedGenerator;
 use freya_runtime::{
     discover_packages, AppInstanceId, HostValue, JobFailure, JobId, JobSpec, JobState, LuaPackage,
-    PackageId, PackageKind, Runtime, RuntimeErrorCode, UiActionRequest, UiActionToken, UiNode,
-    UiSlot, UiSnapshot,
+    PackageId, PackageKind, PackageSource, Runtime, RuntimeErrorCode, UiActionRequest,
+    UiActionToken, UiNode, UiSlot, UiSnapshot,
 };
 use purr_kit::inference::Provider;
 
@@ -34,6 +34,64 @@ const EMPTY_JOBS_TEXT: &str = "No jobs yet. Submit a job to run it in the backgr
 const EMPTY_FILTERED_TEXT: &str = "No active jobs match the current filter.";
 const MAX_INPUT_BYTES: usize = 2048;
 const MAX_JOBS: usize = 16;
+const WAITER_DROP_APP_ID: &str = "freya.test.waiter-drop";
+const WAITER_DROP_SOURCE: &str = r#"
+local state = { job_id = nil, dropped = false, resumed = false, error = "" }
+
+freya.ui.view("waiter.main", { slot = "main", title = "Waiter" }, function()
+    return {
+        type = "text",
+        key = "waiter-root",
+        text = state.resumed and "resumed" or "waiting",
+    }
+end)
+
+freya.context.register_service("waiter.test.state", function()
+    return {
+        job_id = state.job_id or "",
+        resumed = state.resumed,
+        dropped = state.dropped,
+        error = state.error,
+    }
+end)
+
+freya.app.command("start_waiter", function()
+    local receipt = freya.jobs.submit({
+        label = "waiter-drop-job",
+        run = function()
+            return { ok = true }
+        end,
+    })
+    state.job_id = receipt.job_id
+    state.resumed = false
+    state.dropped = false
+    state.error = ""
+    freya.async.spawn(function()
+        local _ok, record = pcall(function()
+            return freya.jobs.wait(receipt.job_id)
+        end)
+        state.resumed = true
+        state.error = tostring(record)
+        if state.dropped then
+            return
+        end
+        pcall(function()
+            freya.ui.invalidate("waiter.main")
+        end)
+    end)
+    return { job_id = receipt.job_id }
+end)
+
+freya.app.command("drop_and_cancel", function()
+    if state.job_id ~= nil then
+        pcall(function()
+            freya.jobs.cancel(state.job_id)
+        end)
+    end
+    state.dropped = true
+    return { dropped = true }
+end)
+"#;
 
 fn expect_ok_label<T, E: fmt::Display>(result: Result<T, E>, label: &str) -> T {
     common::expect_ok(result.map_err(|error| format!("{label}: {error}")))
@@ -476,6 +534,23 @@ fn cancel_host_job(runtime: &Runtime, job_id: JobId) {
     );
     let error = expect_err(block_on(runtime.wait_job(&job_id)), "cancel host job wait");
     assert_eq!(error.code(), RuntimeErrorCode::JobCancelled);
+}
+
+fn wait_for_waiter_resumed(runtime: &Runtime, instance: &AppInstanceId) -> HostValue {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let state = expect_ok_label(
+            block_on(runtime.call_service(instance, "waiter.test.state", HostValue::Null)),
+            "read waiter state service",
+        );
+        if state.get("resumed") == Some(&HostValue::Bool(true)) {
+            return state;
+        }
+        if Instant::now() >= deadline {
+            panic!("the cleared job waiter never resumed through its host continuation");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -1417,13 +1492,48 @@ fn automation_cancel_clear_history_bounds_and_instance_isolation_hold() {
         Ok(JobState::Cancelled)
     );
     let clear_revision = cleared_snapshot.revision();
+    assert_eq!(snapshot_revision(&runtime, &instance), clear_revision);
     cancel_host_job(&runtime, blocker_two.job_id());
-    thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        snapshot_revision(&runtime, &instance),
-        clear_revision,
-        "a cleared job waiter must not revive state or invalidate the view"
+    // Coordinated quiescence barrier: submit a probe job and wait for its
+    // terminal snapshot. Driving a complete host job -> tracked waiter ->
+    // realm -> render cycle after the clear cancellation guarantees the
+    // cleared job's own waiter resumed; it must not revive the dropped entry.
+    let probe_reply = run_command(
+        &runtime,
+        &instance,
+        "submit",
+        submit_input_operation("quiescence probe", "checksum"),
     );
+    assert_eq!(
+        probe_reply.get("ok"),
+        Some(&HostValue::Bool(true)),
+        "{probe_reply:?}"
+    );
+    let probe_id = job_id_from_reply(&probe_reply);
+    let probe_snapshot = wait_for_snapshot(
+        &runtime,
+        &instance,
+        "quiescence probe completes",
+        |snapshot| {
+            snapshot_texts(snapshot)
+                .iter()
+                .any(|text| text == &format!("{probe_id} | checksum | succeeded"))
+        },
+    );
+    assert!(
+        probe_snapshot.revision() > clear_revision,
+        "the coordinated probe must publish a later revision"
+    );
+    assert!(
+        !snapshot_texts(&probe_snapshot)
+            .iter()
+            .any(|text| text.contains(&active_id.to_string())),
+        "the cleared job must not be revived after the coordinated barrier"
+    );
+    let listed = run_command(&runtime, &instance, "list", HostValue::Null);
+    assert_eq!(integer_field(&listed, "count"), 1);
+    assert_eq!(integer_field(&listed, "active"), 0);
+    let _cleared_probe = run_command(&runtime, &instance, "clear", HostValue::Null);
     let listed = run_command(&runtime, &instance, "list", HostValue::Null);
     assert_eq!(integer_field(&listed, "count"), 0);
 
@@ -1588,4 +1698,77 @@ fn automation_job_limits_surface_host_capacity_and_tracked_history_full_fail_clo
     }
     cancel_host_job(&runtime, blocker.job_id());
     expect_ok_label(block_on(runtime.stop_app(&instance)), "stop history app");
+}
+
+#[test]
+fn a_cleared_job_waiter_resuming_after_its_continuation_does_not_invalidate_the_view() {
+    let runtime = runtime_with_job_limits(4, 1);
+    let package = LuaPackage::new(WAITER_DROP_APP_ID, "1.0.0")
+        .provide("waiter.test.state")
+        .with_source(PackageSource::inline(
+            WAITER_DROP_SOURCE,
+            format!("@{WAITER_DROP_APP_ID}/init.lua"),
+        ));
+    let instance = expect_ok_label(
+        block_on(runtime.start_app(package, Vec::new())),
+        "start waiter app",
+    );
+    let initial = expect_ok_label(runtime.ui_snapshot(&instance), "initial waiter snapshot");
+    let initial_revision = initial.revision();
+
+    let spec = expect_ok_label(
+        JobSpec::new("waiter-blocker", HostValue::Null),
+        "blocker spec",
+    );
+    let blocker = expect_ok_label(
+        runtime.submit_job(&instance, WAITER_DROP_APP_ID, spec, |_context, _input| {
+            Box::pin(std::future::pending::<Result<HostValue, JobFailure>>())
+        }),
+        "submit waiter blocker",
+    );
+    wait_until_host_job_running(&runtime, blocker.job_id(), "waiter blocker");
+
+    let started = run_command(&runtime, &instance, "start_waiter", HostValue::Null);
+    let job_id = job_id_from_reply(&started);
+    assert_eq!(
+        runtime.job(&job_id).map(|record| record.state()),
+        Ok(JobState::Queued)
+    );
+    let dropped = run_command(&runtime, &instance, "drop_and_cancel", HostValue::Null);
+    assert_eq!(
+        dropped.get("dropped"),
+        Some(&HostValue::Bool(true)),
+        "{dropped:?}"
+    );
+
+    // The service state is set only after the tracked Lua waiter resumed from
+    // its host continuation, so polling it is a deterministic quiescence
+    // barrier rather than a fixed sleep. Once resumed, the cleared waiter must
+    // not invalidate or publish a later snapshot revision.
+    let waiter_state = wait_for_waiter_resumed(&runtime, &instance);
+    assert_eq!(
+        waiter_state.get("dropped"),
+        Some(&HostValue::Bool(true)),
+        "{waiter_state:?}"
+    );
+    assert!(
+        string_field(&waiter_state, "error").contains("JOB_CANCELLED"),
+        "the resumed waiter must observe the structured cancellation: {waiter_state:?}"
+    );
+    let after = expect_ok_label(
+        runtime.ui_snapshot(&instance),
+        "waiter snapshot after continuation",
+    );
+    assert_eq!(
+        after.revision(),
+        initial_revision,
+        "a cleared job waiter must not invalidate the view after quiescence"
+    );
+    assert_eq!(
+        text_by_key(&after, "waiter-root").as_deref(),
+        Some("waiting"),
+        "the dropped entry must not revive rendered state"
+    );
+    cancel_host_job(&runtime, blocker.job_id());
+    expect_ok_label(block_on(runtime.stop_app(&instance)), "stop waiter app");
 }

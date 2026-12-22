@@ -89,10 +89,17 @@
 //! marker and dropped-event count, bounded stream text and event views, and
 //! provides host-owned command, steer and cancel controls with accessible
 //! region, textbox and button roles and labels. The command and steer drafts
-//! are bounded local `TextEdit` values cleared on submit, run replacement and
-//! stop; empty or oversized drafts are rejected locally. Every control only
-//! enqueues a bounded bridge command and never calls or awaits the runtime or
-//! Lua on the UI thread; cancel is a safe no-op while idle.
+//! are bounded local `TextEdit` values capped at the host byte limits
+//! ([`crate::MAX_RUN_COMMAND_NAME_BYTES`] and
+//! [`crate::MAX_RUN_STEER_INPUT_BYTES`]) as the user types, rejecting oversize
+//! input on a UTF-8 boundary. Drafts stay in the editor until the bridge
+//! settles an accepted run start or steer receipt; rejected or failed commands
+//! keep the typed draft for correction, and new typing after a submission is
+//! preserved when the accepted prefix is removed. Run replacement and stop
+//! still clear the drafts. Empty or oversized drafts are rejected locally.
+//! Every control only enqueues a bounded bridge command and never calls or
+//! awaits the runtime or Lua on the UI thread; cancel is a safe no-op while
+//! idle.
 //!
 //! # State, ownership and threading
 //!
@@ -125,11 +132,20 @@
 //! snapshot refreshes without remounting editors. Reconciliation drops the
 //! local state of nodes and contributions that vanished, so a later reload of
 //! the same key starts a fresh editor instead of resurrecting a stale draft, and
-//! a removed focused editor blurs on the UI update path. Checkbox presses keep a
-//! transient optimistic checked value until the snapshot revision or a bridge
-//! diagnostic supersedes it, and every interactive node validates its captured
-//! action token against the current snapshot revision and claims one action per
-//! press to avoid stale-token use and duplicate dispatch.
+//! a removed focused editor blurs on the UI update path. Controlled selects
+//! own a local popup/listbox with accessible option roles, pointer and keyboard
+//! selection, Escape/outside-click dismissal and committed snapshot selection.
+//! Primary buttons that declare `draft_input` submit the current editor draft;
+//! the draft clears only when an accepted snapshot settles the action. Checkbox
+//! presses keep a transient optimistic checked value until the snapshot
+//! revision or a bridge diagnostic supersedes it, and every interactive node
+//! validates its captured action token against the current snapshot revision
+//! and claims one action per press to avoid stale-token use and duplicate
+//! dispatch. The host approval dialog is a Rune modal trap with background
+//! inertness, modal accessibility state, initial focus on its primary action
+//! button, an explicit approve/deny/cancel decision, and a per-token pending
+//! resolution guard that disables duplicate presses until the pending snapshot
+//! advances or an interaction diagnostic clears it.
 
 pub(crate) mod composition;
 #[cfg(test)]
@@ -563,7 +579,9 @@ impl ShellState {
     /// The token must come from a delivered pending view; the runtime rejects
     /// forged, foreign, stale, revoked and already-answered tokens. The Rune
     /// UI thread only enqueues the bounded bridge command and never calls the
-    /// runtime or Lua.
+    /// runtime or Lua. A rapid duplicate press for the same token before the
+    /// pending snapshot advances or an interaction diagnostic arrives is
+    /// guarded locally and enqueues only one resolution.
     ///
     /// # Errors
     ///
@@ -584,9 +602,16 @@ impl ShellState {
             .controller
             .get()
             .ok_or(ShellRequestError::Unavailable)?;
-        controller
-            .resolve_interaction(instance, token, decision)
-            .map_err(ShellRequestError::Submit)
+        if !self.presentation.mark_interaction_resolution_pending(token) {
+            return Ok(());
+        }
+        match controller.resolve_interaction(instance, token, decision) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.presentation.release_interaction_resolution(token);
+                Err(ShellRequestError::Submit(error))
+            }
+        }
     }
 
     /// Submits a non-blocking start for the launcher entry at `index`.
@@ -750,27 +775,34 @@ impl ShellState {
             .map_err(ShellRequestError::Submit)
     }
 
-    /// Validates and submits the host steer input draft, clearing the draft
-    /// only when the bounded command was accepted by the bridge queue.
+    /// Validates and submits the host steer input draft.
+    ///
+    /// The draft stays in the editor until the bridge forwards an accepted
+    /// steer receipt; a rejected or failed submit keeps the typed draft so it
+    /// can be corrected and retried.
     pub(crate) fn submit_run_steer(&mut self) -> Result<(), ShellRequestError> {
         let draft = self.presentation.run_steer_draft_text().to_owned();
         if draft.is_empty() || draft.len() > MAX_RUN_STEER_INPUT_BYTES {
             return Err(ShellRequestError::InvalidRunRequest);
         }
-        self.steer_run(HostValue::String(draft))?;
-        self.presentation.clear_run_steer_draft();
+        self.steer_run(HostValue::String(draft.clone()))?;
+        self.presentation.mark_run_steer_submitted(draft);
         Ok(())
     }
 
     /// Validates and submits the host run command draft with `HostValue::Null`
-    /// input, clearing the draft only when the bounded command was accepted.
+    /// input.
+    ///
+    /// The draft stays in the editor until the accepted run presentation
+    /// arrives; a rejected or failed start keeps the typed command.
     pub(crate) fn submit_run_command(&mut self) -> Result<(), ShellRequestError> {
-        let command = self.presentation.run_command_draft_text().trim().to_owned();
+        let draft = self.presentation.run_command_draft_text().to_owned();
+        let command = draft.trim().to_owned();
         if !validate_run_command(&command) {
             return Err(ShellRequestError::InvalidRunRequest);
         }
         self.start_run(command, HostValue::Null)?;
-        self.presentation.clear_run_command_draft();
+        self.presentation.mark_run_command_submitted(draft);
         Ok(())
     }
 

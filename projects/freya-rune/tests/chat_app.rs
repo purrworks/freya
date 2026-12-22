@@ -367,24 +367,23 @@ fn desktop_composes_chat_default_app_with_scripted_profile_and_ui_send_round_tri
         "the Chat clear button must render inside the main slot"
     );
 
-    // Compose through the real controlled text input and Return action.
-    focus_and_type(&mut rune, "freya:chat.main:composer-input", "hello chat");
-    press_enter(&mut rune);
-    assert!(
-        wait_for_state(&mut rune, Duration::from_secs(15), |state| {
-            state.presentation().snapshot().is_some_and(|snapshot| {
-                snapshot_text_input_value(snapshot, "composer-input").as_deref()
-                    == Some("hello chat")
-            })
-        }),
-        "the composer action did not update the controlled draft"
-    );
+    // Type into the controlled composer and click Send WITHOUT first pressing
+    // Return: the declared draft-input button sends the current editor draft.
     let revision = rune
         .state
         .presentation()
         .snapshot()
         .map(UiSnapshot::revision)
         .unwrap_or(0);
+    focus_and_type(&mut rune, "freya:chat.main:composer-input", "hello chat");
+    assert_eq!(
+        rune.state
+            .presentation()
+            .snapshot()
+            .map(UiSnapshot::revision),
+        Some(revision),
+        "local typing must not dispatch before Send"
+    );
 
     // Send runs the default loop synchronously through the scripted provider
     // selected by the profile, and the Chat view renders the transcript.

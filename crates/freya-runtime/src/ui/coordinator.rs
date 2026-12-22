@@ -52,8 +52,8 @@ use tokio::sync::{watch, Notify};
 use crate::error::{RuntimeError, RuntimeErrorCode};
 use crate::identity::AppInstanceId;
 use crate::ui::{
-    UiActionBinding, UiActionIssuer, UiActionToken, UiAssetStore, UiContributionId, UiLimits,
-    UiRenderScheduler, UiSlot, UiSnapshot, UiViewRegistration,
+    UiActionBinding, UiActionIssuer, UiActionToken, UiAssetId, UiAssetPixels, UiAssetStore,
+    UiContributionId, UiLimits, UiRenderScheduler, UiSlot, UiSnapshot, UiViewRegistration,
 };
 
 /// Adapter name used when an activation fails runtime UI contribution policy.
@@ -179,6 +179,10 @@ pub(crate) struct UiCoordinator {
     assets: Arc<UiAssetStore>,
     claims: Mutex<ClaimState>,
     closed: AtomicBool,
+    /// Serialises local asset registration against activation release and
+    /// instance close so a liveness check and the asset insertion cannot
+    /// interleave with generation revocation.
+    asset_lifecycle: Mutex<()>,
     render_notify: Arc<Notify>,
     render_settled: watch::Sender<u64>,
     render_shutdown: watch::Sender<bool>,
@@ -198,6 +202,7 @@ impl UiCoordinator {
             assets: Arc::new(UiAssetStore::new()),
             claims: Mutex::new(ClaimState::default()),
             closed: AtomicBool::new(false),
+            asset_lifecycle: Mutex::new(()),
             render_notify: Arc::new(Notify::new()),
             render_settled,
             render_shutdown,
@@ -218,6 +223,38 @@ impl UiCoordinator {
     /// Returns the live local UI asset store of this app instance.
     pub(crate) fn assets(&self) -> &Arc<UiAssetStore> {
         &self.assets
+    }
+
+    /// Registers one local UI asset after revalidating its activation while
+    /// holding the asset lifecycle lock.
+    ///
+    /// The `resolve` callback must not call back into this coordinator. While
+    /// the lock is held a concurrent activation release or instance close
+    /// cannot interleave between the liveness validation and the insertion:
+    /// either this registration observes the released or stopped state and
+    /// fails without inserting, or the release or close waits for the lock and
+    /// then revokes the inserted generation asset. Invalid pixels, duplicate
+    /// names, invalid names and capacity limits still fail closed inside the
+    /// asset store without leaking live capacity.
+    pub(crate) fn register_asset(
+        &self,
+        name: &str,
+        pixels: UiAssetPixels,
+        resolve: impl FnOnce() -> Result<(ScopeId, PluginId, Generation), RuntimeError>,
+    ) -> Result<UiAssetId, RuntimeError> {
+        let _lifecycle = lock(&self.asset_lifecycle);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(self.stopped_error());
+        }
+        let (scope_id, plugin_id, generation) = resolve()?;
+        self.assets.register(
+            &self.instance_id,
+            scope_id,
+            &plugin_id,
+            generation,
+            name,
+            pixels,
+        )
     }
 
     /// Claims the view contributions of one package activation.
@@ -407,10 +444,13 @@ impl UiCoordinator {
     /// dropping the plugin's views: superseded contributions keep serving the
     /// last committed tree until the new generation's render publishes, while
     /// contributions the replacement no longer declares are removed and old
-    /// generation assets, tokens and callbacks stop being reachable. A
-    /// released staged generation rolls back only its own staged entries, so a
-    /// failed reload leaves the previous generation's claims, targets, trees,
-    /// tokens and assets exactly as they were.
+    /// generation assets, action bindings, tokens and callbacks stop being
+    /// reachable immediately. In particular the superseded generation's
+    /// bindings are revoked from the action binding table on release rather
+    /// than waiting for the replacement render to replace them. A released
+    /// staged generation rolls back only its own staged entries, so a failed
+    /// reload leaves the previous generation's claims, targets, trees, tokens
+    /// and assets exactly as they were.
     pub(crate) fn release_activation(&self, plugin_id: &PluginId, generation: Generation) {
         if self.closed.load(Ordering::Acquire) {
             let mut claims = lock(&self.claims);
@@ -423,7 +463,7 @@ impl UiCoordinator {
                 let _removed = claims.staged_generations.remove(plugin_id);
             }
             drop(claims);
-            self.assets.revoke_plugin_generation(plugin_id, generation);
+            self.revoke_generation_surfaces(plugin_id, generation);
             return;
         }
 
@@ -437,7 +477,7 @@ impl UiCoordinator {
                 let _removed = claims.staged_generations.remove(plugin_id);
                 remove_generation_entries(&mut claims, plugin_id, generation);
                 drop(claims);
-                self.assets.revoke_plugin_generation(plugin_id, generation);
+                self.revoke_generation_surfaces(plugin_id, generation);
                 return;
             }
             Some(staged) if staged.is_live() => {
@@ -490,7 +530,7 @@ impl UiCoordinator {
                     self.promote_claim(&mut claims, claim);
                 }
                 drop(claims);
-                self.assets.revoke_plugin_generation(plugin_id, generation);
+                self.revoke_generation_surfaces(plugin_id, generation);
                 return;
             }
             Some(staged) => {
@@ -540,10 +580,22 @@ impl UiCoordinator {
             }
             ids
         };
-        self.assets.revoke_plugin_generation(plugin_id, generation);
+        self.revoke_generation_surfaces(plugin_id, generation);
         for id in released {
             let _revision = self.scheduler.remove_view(&id);
         }
+    }
+
+    /// Revokes the local assets and action bindings of one released activation
+    /// generation immediately.
+    fn revoke_generation_surfaces(&self, plugin_id: &PluginId, generation: Generation) {
+        {
+            let _lifecycle = lock(&self.asset_lifecycle);
+            self.assets.revoke_plugin_generation(plugin_id, generation);
+        }
+        let _revoked = self
+            .scheduler
+            .revoke_activation_bindings(plugin_id, generation);
     }
 
     /// Registers one claim as a committed render target and schedules its
@@ -728,7 +780,10 @@ impl UiCoordinator {
             claims.targets.clear();
             claims.staged_generations.clear();
         }
-        self.assets.clear();
+        {
+            let _lifecycle = lock(&self.asset_lifecycle);
+            self.assets.clear();
+        }
         let revision = self.scheduler.clear();
         if revision.is_none() {
             self.scheduler.wake_revision_waiters();
@@ -1032,5 +1087,186 @@ mod tests {
         assert!(coordinator
             .target(&UiContributionId::from("app.main"))
             .is_none());
+    }
+
+    #[test]
+    fn releasing_a_superseded_generation_revokes_its_bindings_before_the_replacement_renders() {
+        let plugin = PluginId::new("lua.ui.release.bindings");
+        let first = Generation::allocate();
+        let second = Generation::allocate();
+        let coordinator = committed_coordinator(
+            &plugin,
+            first,
+            &[view("main", "main")],
+            &[action("main", "go")],
+        );
+        let scope = scope_id();
+        let contribution = UiContributionId::from("main");
+        let revision = coordinator.scheduler().revision();
+        let token = coordinator.scheduler().with_bindings_for_test(|bindings| {
+            bindings.issue(UiActionBinding::new(
+                coordinator.instance_id.clone(),
+                scope,
+                plugin.clone(),
+                first,
+                contribution.clone(),
+                "go",
+                revision,
+            ))
+        });
+        assert!(coordinator.scheduler().contains_action_token(token));
+        assert!(coordinator.scheduler().authorize_action(token).is_ok());
+
+        if let Err(error) = claim(
+            &coordinator,
+            &plugin,
+            second,
+            scope,
+            &[view("main", "main")],
+            &[action("main", "run")],
+        ) {
+            panic!("stage replacement: {error}");
+        }
+        assert!(
+            coordinator.scheduler().contains_action_token(token),
+            "staging alone must not revoke the serving generation's bindings"
+        );
+
+        coordinator.release_activation(&plugin, first);
+        assert!(
+            !coordinator.scheduler().contains_action_token(token),
+            "the binding table must revoke old-generation bindings on release before the new render publishes"
+        );
+        match coordinator.scheduler().authorize_action(token) {
+            Ok(binding) => panic!(
+                "an old-generation binding must not authorize after release: {}",
+                binding.action()
+            ),
+            Err(error) => assert_eq!(error.code(), RuntimeErrorCode::UiActionRejected),
+        }
+        assert_eq!(
+            coordinator
+                .target(&contribution)
+                .map(|target| target.generation()),
+            Some(second),
+            "the replacement target is committed without having rendered yet"
+        );
+        assert_eq!(
+            coordinator.scheduler().revision(),
+            revision,
+            "no replacement render has published yet"
+        );
+    }
+
+    #[test]
+    fn asset_registration_is_serialised_with_activation_release_and_leaves_no_stale_entry() {
+        let coordinator = Arc::new(UiCoordinator::new(AppInstanceId::from_name(
+            freya_kernel::KernelName::from_string("freya.instance.coordinator.assets".to_owned()),
+        )));
+        let plugin = PluginId::new("lua.ui.asset.race");
+        let generation = Generation::allocate();
+        let scope = scope_id();
+        let pixels = match UiAssetPixels::from_rgba(1, 1, vec![1, 2, 3, 4]) {
+            Ok(pixels) => pixels,
+            Err(error) => panic!("valid pixels: {error}"),
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let registering = {
+            let coordinator = Arc::clone(&coordinator);
+            let plugin = plugin.clone();
+            std::thread::spawn(move || {
+                coordinator.register_asset("race", pixels, move || {
+                    let _sent = entered_tx.send(());
+                    let _ = proceed_rx.recv_timeout(std::time::Duration::from_secs(5));
+                    Ok((scope, plugin, generation))
+                })
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("registration did not reach validation: {error}"));
+        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        let releasing = {
+            let coordinator = Arc::clone(&coordinator);
+            let plugin = plugin.clone();
+            std::thread::spawn(move || {
+                coordinator.release_activation(&plugin, generation);
+                let _sent = released_tx.send(());
+            })
+        };
+        assert!(
+            released_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "release must wait for the in-flight asset registration lifecycle lock"
+        );
+        let _sent = proceed_tx.send(());
+        match registering.join() {
+            Ok(Ok(_id)) => {}
+            Ok(Err(error)) => panic!("registration failed: {error}"),
+            Err(_) => panic!("registration thread panicked"),
+        }
+        if releasing.join().is_err() {
+            panic!("release thread panicked");
+        }
+        released_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("release did not finish after registration: {error}"));
+        assert!(
+            coordinator
+                .assets()
+                .resolve_name(&coordinator.instance_id, scope, &plugin, generation, "race")
+                .is_none(),
+            "a release that races registration must revoke the inserted generation asset"
+        );
+    }
+
+    #[test]
+    fn failed_asset_lifecycle_validation_does_not_insert_or_leak_capacity() {
+        let coordinator = UiCoordinator::new(AppInstanceId::from_name(
+            freya_kernel::KernelName::from_string("freya.instance.coordinator.capacity".to_owned()),
+        ));
+        let plugin = PluginId::new("lua.ui.asset.capacity");
+        let generation = Generation::allocate();
+        let scope = scope_id();
+        let pixels = match UiAssetPixels::from_rgba(1, 1, vec![9, 9, 9, 9]) {
+            Ok(pixels) => pixels,
+            Err(error) => panic!("valid pixels: {error}"),
+        };
+        for index in 0..=crate::ui::MAX_UI_ASSETS_PER_INSTANCE {
+            let name = format!("rejected-{index}");
+            match coordinator.register_asset(&name, pixels.clone(), || {
+                Err(RuntimeError::new(
+                    RuntimeErrorCode::CapabilityDenied,
+                    "stale activation",
+                ))
+            }) {
+                Ok(_) => panic!("a failed lifecycle validation must reject registration"),
+                Err(error) => assert_eq!(error.code(), RuntimeErrorCode::CapabilityDenied),
+            }
+        }
+        assert!(coordinator
+            .assets()
+            .resolve_name(
+                &coordinator.instance_id,
+                scope,
+                &plugin,
+                generation,
+                "rejected-0"
+            )
+            .is_none());
+        for index in 0..crate::ui::MAX_UI_ASSETS_PER_INSTANCE {
+            let name = format!("live-{index}");
+            let live_plugin = plugin.clone();
+            match coordinator.register_asset(&name, pixels.clone(), move || {
+                Ok((scope, live_plugin, generation))
+            }) {
+                Ok(_) => {}
+                Err(error) => panic!(
+                    "the full live capacity must remain available after rejected attempts: {error}"
+                ),
+            }
+        }
     }
 }

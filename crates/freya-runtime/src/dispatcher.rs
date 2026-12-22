@@ -129,7 +129,7 @@ use crate::model_stream::{finish_name, stream_event_chunks};
 use crate::network::network_runtime_error;
 use crate::process::process_runtime_error;
 use crate::run_protocol::{RunEventKind, RunInput};
-use crate::runtime::{AppInstance, ModelStreamRun, RuntimeState};
+use crate::runtime::{service_callee_context, AppInstance, ModelStreamRun, RuntimeState};
 use crate::storage::storage_runtime_error;
 use crate::tool::{
     call_registered, content_to_value, execution_failure_payload, lua_execution_error,
@@ -548,21 +548,32 @@ impl HostDispatcher for RuntimeDispatcher {
         context: &CallContext,
     ) -> Result<HostValue, LuaHostError> {
         let state = self.state()?;
-        let (instance, _subject) = state.resolve_caller_subject(context).map_err(|error| {
+        let binding = state.resolve_caller_binding(context).map_err(|error| {
             LuaHostError::new(
                 LuaHostErrorCode::ExtensionRejected,
                 format!("the prompt collection caller is not live: {error}"),
             )
         })?;
+        let instance = binding.instance;
+        let executing_plugin = binding.plugin;
         if context.is_cancelled() {
             return Err(cancelled(
                 "the prompt collection was cancelled before dispatch",
             ));
         }
         for (plugin_id, runtime) in instance.active_package_runtimes() {
-            if !runtime.prompt_section_registrations().is_empty()
-                && instance.realm_is_blocked(&plugin_id)
-            {
+            if runtime.prompt_section_registrations().is_empty() {
+                continue;
+            }
+            if plugin_id == executing_plugin {
+                return Err(LuaHostError::new(
+                    LuaHostErrorCode::ExtensionRejected,
+                    format!(
+                        "prompt section collection would deadlock against the caller realm {plugin_id}"
+                    ),
+                ));
+            }
+            if instance.realm_is_blocked(&plugin_id) {
                 return Err(LuaHostError::new(
                     LuaHostErrorCode::ExtensionRejected,
                     format!("prompt collection would deadlock against blocked realm {plugin_id}"),
@@ -572,6 +583,7 @@ impl HostDispatcher for RuntimeDispatcher {
         let limits = state.value_limits;
         let request = PromptSectionRequest::new(context_value)
             .with_cancellation(context.cancellation().clone());
+        let _blocked = instance.block_realm(&executing_plugin);
         let instance_for_task = Arc::clone(&instance);
         let receiver = state.host.spawn(async move {
             extensions::collect_prompt_sections(&instance_for_task, request, &limits).await
@@ -633,21 +645,32 @@ impl HostDispatcher for RuntimeDispatcher {
         context: &CallContext,
     ) -> Result<HostValue, LuaHostError> {
         let state = self.state()?;
-        let (instance, _subject) = state.resolve_caller_subject(context).map_err(|error| {
+        let binding = state.resolve_caller_binding(context).map_err(|error| {
             LuaHostError::new(
                 LuaHostErrorCode::ExtensionRejected,
                 format!("the backend hook caller is not live: {error}"),
             )
         })?;
+        let instance = binding.instance;
+        let executing_plugin = binding.plugin;
         if context.is_cancelled() {
             return Err(cancelled(
                 "the backend hook invocation was cancelled before dispatch",
             ));
         }
         for (plugin_id, runtime) in instance.active_package_runtimes() {
-            if !runtime.backend_hook_registrations(&name, mode).is_empty()
-                && instance.realm_is_blocked(&plugin_id)
-            {
+            if runtime.backend_hook_registrations(&name, mode).is_empty() {
+                continue;
+            }
+            if plugin_id == executing_plugin {
+                return Err(LuaHostError::new(
+                    LuaHostErrorCode::ExtensionRejected,
+                    format!(
+                        "the backend hook `{name}` would deadlock against the caller realm {plugin_id}"
+                    ),
+                ));
+            }
+            if instance.realm_is_blocked(&plugin_id) {
                 return Err(LuaHostError::new(
                     LuaHostErrorCode::ExtensionRejected,
                     format!(
@@ -660,6 +683,7 @@ impl HostDispatcher for RuntimeDispatcher {
         let mode = backend_hook_mode(mode);
         let request = BackendHookRequest::new(name, mode, payload)
             .with_cancellation(context.cancellation().clone());
+        let _blocked = instance.block_realm(&executing_plugin);
         let instance_for_task = Arc::clone(&instance);
         let receiver = state.host.spawn(async move {
             extensions::invoke_backend_hook(&instance_for_task, request, &limits).await
@@ -707,12 +731,15 @@ impl HostDispatcher for RuntimeDispatcher {
         context: &CallContext,
     ) -> Result<HostValue, LuaHostError> {
         let state = self.state()?;
-        let (instance, subject) = state.resolve_caller_subject(context).map_err(|error| {
+        let binding = state.resolve_caller_binding(context).map_err(|error| {
             LuaHostError::new(
                 LuaHostErrorCode::ServiceRejected,
                 format!("the service caller is not live: {error}"),
             )
         })?;
+        let instance = binding.instance;
+        let executing_plugin = binding.plugin;
+        let subject = binding.subject;
         if context.is_cancelled() {
             return Err(cancelled("the service call was cancelled before dispatch"));
         }
@@ -735,18 +762,15 @@ impl HostDispatcher for RuntimeDispatcher {
                 format!("the service arguments must not exceed {MAX_SERVICE_ARGUMENT_BYTES} bytes"),
             ));
         }
-        let caller = instance
-            .package_factory(subject.plugin_id())
-            .ok_or_else(|| {
-                LuaHostError::new(
-                    LuaHostErrorCode::ServiceRejected,
-                    format!(
-                        "the caller plugin {} is not mounted in app instance {}",
-                        subject.plugin_id(),
-                        instance.id
-                    ),
-                )
-            })?;
+        let caller = instance.package_factory(&executing_plugin).ok_or_else(|| {
+            LuaHostError::new(
+                LuaHostErrorCode::ServiceRejected,
+                format!(
+                    "the caller plugin {} is not mounted in app instance {}",
+                    executing_plugin, instance.id
+                ),
+            )
+        })?;
         let declared = caller
             .package()
             .requires()
@@ -781,7 +805,7 @@ impl HostDispatcher for RuntimeDispatcher {
                     format!("service `{name}` generation {generation} is not active"),
                 )
             })?;
-        if provider == *subject.plugin_id() {
+        if provider == executing_plugin {
             return Err(LuaHostError::new(
                 LuaHostErrorCode::ServiceRejected,
                 format!(
@@ -789,12 +813,17 @@ impl HostDispatcher for RuntimeDispatcher {
                 ),
             ));
         }
-        let mut callee_context = instance.base_context.clone().with_plugin(provider.as_str());
-        if let Some(run_id) = context.run_id() {
-            callee_context = callee_context.with_run(run_id);
+        if instance.realm_is_blocked(&provider) {
+            return Err(LuaHostError::new(
+                LuaHostErrorCode::ServiceRejected,
+                format!(
+                    "service `{name}` belongs to a blocked realm and cannot be called synchronously"
+                ),
+            ));
         }
-        let callee_context = callee_context.with_cancellation(context.cancellation().clone());
-        let _blocked = instance.block_realm(subject.plugin_id());
+        let callee_context =
+            service_callee_context(&instance, &provider, generation, &subject, context);
+        let _blocked = instance.block_realm(&executing_plugin);
         let result = block_on_cancellable(
             resolved.call(arguments, &callee_context),
             context.cancellation(),
@@ -858,37 +887,13 @@ impl HostDispatcher for RuntimeDispatcher {
                 "the event name must contain between one and 128 bytes",
             ));
         }
-        let (instance, subject) = state
-            .resolve_caller_subject(context)
+        let binding = state
+            .resolve_caller_binding(context)
             .map_err(event_rejected)?;
-        let factory = instance
-            .package_factory(subject.plugin_id())
-            .ok_or_else(|| {
-                event_rejected(RuntimeError::new(
-                    RuntimeErrorCode::CapabilityDenied,
-                    format!(
-                        "the caller plugin {} is not mounted in app instance {}",
-                        subject.plugin_id(),
-                        instance.id
-                    ),
-                ))
-            })?;
-        let runtime = factory
-            .active_runtime_for_generation(subject.generation())
-            .filter(|runtime| runtime.plugin_id() == subject.plugin_id())
-            .ok_or_else(|| {
-                event_rejected(RuntimeError::new(
-                    RuntimeErrorCode::CapabilityDenied,
-                    format!(
-                        "the caller plugin {} generation {} is not active",
-                        subject.plugin_id(),
-                        subject.generation()
-                    ),
-                ))
-            })?;
+        let instance = binding.instance;
         let scope_id = match request.scope {
-            LuaEventScope::Instance => runtime.provider_scope_id(),
-            LuaEventScope::Local => runtime.private_scope_id(),
+            LuaEventScope::Instance => binding.runtime.provider_scope_id(),
+            LuaEventScope::Local => binding.runtime.private_scope_id(),
         };
         if context.is_cancelled() {
             return Err(cancelled(

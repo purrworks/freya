@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Waker};
 use freya_capabilities::ScriptedGenerator;
 use freya_runtime::{
     AppInstanceId, HostValue, LuaPackage, PackageSource, Runtime, RuntimeErrorCode,
-    UiActionRequest, UiActionToken, UiNode, UiSlot, UiSnapshot, UiTree,
+    UiActionRequest, UiActionToken, UiNode, UiSlot, UiSnapshot, UiTree, ValueLimits,
 };
 use purr_kit::inference::Provider;
 
@@ -279,6 +279,58 @@ fn a_lua_view_renders_actions_and_republishes_with_fresh_tokens() {
         rendered.revision(),
         2,
         "an earlier snapshot stays unchanged after later commits"
+    );
+    expect_ok(block_on(runtime.stop_app(&instance)));
+}
+
+#[test]
+fn dispatch_ui_action_rejects_invalid_payloads_before_running_the_lua_callback() {
+    let runtime = test_runtime();
+    let instance = expect_ok(block_on(
+        runtime.start_app(package("lua.ui.payload.app", ACTION_APP), Vec::new()),
+    ));
+    let initial = snapshot(&runtime, &instance);
+    let token = first_action(initial.views()[0].tree());
+    let limits = ValueLimits::default();
+
+    let mut deep = HostValue::Null;
+    for _ in 0..=limits.max_depth {
+        deep = HostValue::Array(vec![deep]);
+    }
+    let oversized_string = HostValue::map([(
+        "text".to_owned(),
+        HostValue::String("x".repeat(limits.max_string_bytes + 1)),
+    )]);
+    let too_many_items = HostValue::map([(
+        "text".to_owned(),
+        HostValue::Array(vec![HostValue::Null; limits.max_items + 1]),
+    )]);
+    let non_finite = HostValue::map([("text".to_owned(), HostValue::Float(f64::NAN))]);
+
+    for payload in [deep, oversized_string, too_many_items, non_finite] {
+        let error = expect_err(dispatch(&runtime, token, payload));
+        assert_eq!(error.code(), RuntimeErrorCode::UiActionRejected);
+        assert!(
+            error.message().contains("payload"),
+            "the payload rejection reason was lost: {}",
+            error.message()
+        );
+    }
+    let unchanged = snapshot(&runtime, &instance);
+    assert_eq!(unchanged.revision(), initial.revision());
+    assert_eq!(
+        view_texts(unchanged.views()[0].tree())[0],
+        "count 0",
+        "invalid payloads must never run the Lua action callback"
+    );
+
+    expect_ok(dispatch(&runtime, token, text_argument("hello")));
+    let rendered = snapshot(&runtime, &instance);
+    assert_eq!(rendered.revision(), initial.revision() + 1);
+    assert_eq!(
+        view_texts(rendered.views()[0].tree())[0],
+        "count 1",
+        "a valid payload still reaches the action callback"
     );
     expect_ok(block_on(runtime.stop_app(&instance)));
 }

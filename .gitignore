@@ -17,15 +17,12 @@
 !/deny.toml
 !/package.json
 !/pnpm-lock.yaml
-!/pnpm-workspace.yaml
-!/tsconfig.base.json
 
 # Project directories.
 !/crates/
 !/docs/
 !/projects/
 !/scripts/
-!/personas/
 !/bundles/
 !/plugins/
 !/skills/

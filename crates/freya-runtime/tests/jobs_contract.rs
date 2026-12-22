@@ -12,10 +12,12 @@
 mod common;
 
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +25,7 @@ use freya_capabilities::ScriptedGenerator;
 use freya_runtime::{
     AppInstanceId, EventLogKind, EventLogLimits, EventLogService, EventStreamId, HostValue,
     JobFailure, JobId, JobProtocolVersion, JobSpec, JobState, LuaPackage, PackageSource, Runtime,
-    RuntimeError, RuntimeErrorCode, RuntimeHandle, ValueLimits,
+    RuntimeError, RuntimeErrorCode, ValueLimits,
 };
 use purr_kit::inference::Provider;
 
@@ -380,16 +382,12 @@ impl Drop for TempRoot {
     }
 }
 
-fn wait_outcome_in_thread(
-    handle: RuntimeHandle,
-    job_id: JobId,
-) -> Receiver<Result<freya_runtime::JobRecord, RuntimeError>> {
-    let (sender, receiver) = channel();
-    let _spawned = thread::spawn(move || {
-        let outcome = common::block_on(handle.wait_job(&job_id));
-        let _sent = sender.send(outcome);
-    });
-    receiver
+fn poll_pending_once<F: Future>(future: &mut Pin<Box<F>>) {
+    let mut context = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Pending => {}
+        Poll::Ready(_) => panic!("the job waiter future must park before the instance stops"),
+    }
 }
 
 #[test]
@@ -882,21 +880,20 @@ fn stopping_an_instance_cancels_running_and_queued_jobs_wakes_waiters_and_remove
     wait_until_running(&runtime, running.job_id(), "running job");
     let running_id = running.job_id();
     let queued_id = queued.job_id();
-    let running_waiter = wait_outcome_in_thread(runtime.handle(), running_id);
-    let queued_waiter = wait_outcome_in_thread(runtime.handle(), queued_id);
-    // Give both waiter tasks a moment to subscribe before stopping.
-    thread::sleep(Duration::from_millis(20));
+    let handle = runtime.handle();
+    // Poll each waiter once so its first poll subscribes to the job's watch
+    // channel before stop_app closes the coordinator. This replaces a sleep
+    // race: the subscription is guaranteed before the stop below.
+    let mut running_waiter = Box::pin(handle.wait_job(&running_id));
+    let mut queued_waiter = Box::pin(handle.wait_job(&queued_id));
+    poll_pending_once(&mut running_waiter);
+    poll_pending_once(&mut queued_waiter);
     expect_ok(block_on(runtime.stop_app(&instance)), "stop app");
 
-    for (waiter, label) in [
-        (running_waiter, "running job waiter"),
-        (queued_waiter, "queued job waiter"),
+    for (outcome, label) in [
+        (block_on(running_waiter), "running job waiter"),
+        (block_on(queued_waiter), "queued job waiter"),
     ] {
-        let outcome = match waiter.recv_timeout(Duration::from_secs(3)) {
-            Ok(outcome) => outcome,
-            Err(RecvTimeoutError::Timeout) => panic!("{label}: waiter did not wake"),
-            Err(error) => panic!("{label}: waiter channel failed: {error}"),
-        };
         let error = expect_err(outcome, label);
         assert_eq!(error.code(), RuntimeErrorCode::JobCancelled, "{label}");
     }

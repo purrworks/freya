@@ -23,8 +23,8 @@ use freya_capabilities::ScriptedGate;
 use freya_runtime::{
     discover_packages, discover_repository_packages, AppInstanceId, ApprovalDecision, CallContext,
     Cancellation, CapabilityDeclaration, CapabilityGrant, CapabilityRequest, HostValue,
-    InteractionResponse, LuaPackage, PackageId, PackageKind, PackageSource, RunSteerRequest,
-    Runtime, RuntimeErrorCode,
+    InteractionResponse, LuaPackage, PackageId, PackageKind, PackageSource, RealmLimits,
+    RunSteerRequest, Runtime, RuntimeErrorCode,
 };
 use purr_kit::inference::Provider;
 use purr_kit::inference::{
@@ -372,6 +372,14 @@ fn runtime_with(generator: Arc<SequenceGenerator>) -> Runtime {
     Runtime::new(provider)
 }
 
+fn runtime_with_lua_limits(generator: Arc<SequenceGenerator>, limits: RealmLimits) -> Runtime {
+    let provider = Provider::new(Arc::clone(&generator) as Arc<dyn Generator>);
+    expect_ok(
+        Runtime::with_lua_limits(provider, limits),
+        "Runtime::with_lua_limits",
+    )
+}
+
 fn grant_tool_call(runtime: &Runtime, instance: &AppInstanceId, plugin: &str) {
     let _subject = expect_ok(
         runtime.declare_plugin_capabilities(
@@ -548,7 +556,7 @@ freya.tools.register({
 end)
 "#;
     let (_directory, instance) = setup(&runtime, "tool", plugin_source);
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let outcome = expect_ok(
         block_on(runtime.run(&instance, "run_loop", loop_request("use tool"))),
         "run tool loop",
@@ -614,7 +622,7 @@ freya.tools.register({
 end)
 "#;
     let (_directory, instance) = setup(&runtime, "tool-failures", plugin_source);
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let policy = HostValue::map([
         ("max_tool_calls".to_owned(), HostValue::Integer(10)),
         ("max_tool_result_bytes".to_owned(), HostValue::Integer(64)),
@@ -803,7 +811,7 @@ end)
         );
     write_package(&root, "helper-b", &second_manifest, high_source);
     let instance = start_bundle(&runtime, &root);
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let response = run_loop_direct(&runtime, &instance, loop_request("hook test"));
     assert_eq!(response.get("ok"), Some(&HostValue::Bool(true)));
     let result = response
@@ -920,7 +928,7 @@ freya.tools.register({
 end)
 "#;
     let (_directory, instance) = setup(&runtime, "steer", plugin_source);
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let handle = expect_ok(
         runtime.start_run(&instance, "run_loop", loop_request("start")),
         "start loop run",
@@ -1093,7 +1101,7 @@ fn approval_approve_deny_and_cancel_decisions_are_explicit() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let (_directory, instance) = setup(&runtime, "approval-approve", echo_tool_plugin_source());
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let approval = HostValue::map([(
         "tool_names".to_owned(),
         HostValue::Array(vec![HostValue::String("echo".to_owned())]),
@@ -1152,7 +1160,7 @@ fn approval_approve_deny_and_cancel_decisions_are_explicit() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let (_directory, instance) = setup(&runtime, "approval-deny", echo_tool_plugin_source());
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let loop_id = start_async_request(
         &runtime,
         &instance,
@@ -1191,7 +1199,7 @@ fn approval_approve_deny_and_cancel_decisions_are_explicit() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let (_directory, instance) = setup(&runtime, "approval-cancel", echo_tool_plugin_source());
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let loop_id = start_async_request(
         &runtime,
         &instance,
@@ -1231,7 +1239,7 @@ fn stopping_during_approval_revokes_the_instance_and_pending_request() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let (_directory, instance) = setup(&runtime, "approval-stop", echo_tool_plugin_source());
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let _loop_id = start_async_request(
         &runtime,
         &instance,
@@ -1436,7 +1444,7 @@ fn configured_turn_message_tool_and_byte_limits_stop_with_stable_codes() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let (_directory, instance) = setup(&runtime, "limit-turns", echo_tool_plugin_source());
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let request = HostValue::map([
         (
             "input".to_owned(),
@@ -1482,7 +1490,7 @@ fn configured_turn_message_tool_and_byte_limits_stop_with_stable_codes() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let (_directory, instance) = setup(&runtime, "limit-tools", echo_tool_plugin_source());
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let request = HostValue::map([
         (
             "input".to_owned(),
@@ -1527,7 +1535,7 @@ fn configured_turn_message_tool_and_byte_limits_stop_with_stable_codes() {
     ));
     let runtime = runtime_with(Arc::clone(&generator));
     let (_directory, instance) = setup(&runtime, "limit-messages", echo_tool_plugin_source());
-    grant_tool_call(&runtime, &instance, LOOP_ID);
+    grant_tool_call(&runtime, &instance, APP_ID);
     let request = HostValue::map([
         (
             "input".to_owned(),
@@ -1694,8 +1702,8 @@ fn two_instances_keep_loop_state_and_pending_approvals_isolated() {
     );
     let first = start_bundle(&runtime, &root);
     let second = start_bundle(&runtime, &root);
-    grant_tool_call(&runtime, &first, LOOP_ID);
-    grant_tool_call(&runtime, &second, LOOP_ID);
+    grant_tool_call(&runtime, &first, APP_ID);
+    grant_tool_call(&runtime, &second, APP_ID);
     let first_loop = start_async_request(
         &runtime,
         &first,
@@ -1990,4 +1998,118 @@ end)
         RuntimeErrorCode::InstanceNotFound | RuntimeErrorCode::InstanceStopped
     ));
     let _ = second;
+}
+
+#[test]
+fn failed_start_removes_its_record_and_does_not_poison_task_capacity() {
+    let generator = Arc::new(SequenceGenerator::new(
+        [
+            tool_call_response("", &[("call_1", "echo", "{\"text\":\"pending\"}")]),
+            text_response("recovered"),
+        ],
+        None,
+        None,
+    ));
+    let limits = RealmLimits {
+        max_tasks: 1,
+        ..RealmLimits::default()
+    };
+    let runtime = runtime_with_lua_limits(Arc::clone(&generator), limits);
+    let (_directory, instance) = setup(&runtime, "failed-start", echo_tool_plugin_source());
+    grant_tool_call(&runtime, &instance, APP_ID);
+
+    let first_id = start_async_request(
+        &runtime,
+        &instance,
+        approval_request("hold task capacity", HostValue::String("always".to_owned())),
+    );
+    let _token = wait_for_pending_token(&runtime, &instance, "task capacity");
+
+    let failed = loop_service_call(
+        &runtime,
+        &instance,
+        HostValue::map([
+            ("op".to_owned(), HostValue::String("start".to_owned())),
+            ("request".to_owned(), loop_request("must fail to spawn")),
+        ]),
+    );
+    assert_eq!(
+        failed.get("ok"),
+        Some(&HostValue::Bool(false)),
+        "{failed:?}"
+    );
+    let error = failed
+        .get("error")
+        .unwrap_or_else(|| panic!("failure error"));
+    assert_eq!(
+        error.get("code"),
+        Some(&HostValue::String("QUEUE_FULL".to_owned())),
+        "{failed:?}"
+    );
+    assert_eq!(generator.request_count(), 1);
+
+    // The failed start left no poisoned record: status and cancel report it
+    // unknown, and the active task still owns the only task slot.
+    for op in ["status", "cancel"] {
+        let reply = loop_service_call(
+            &runtime,
+            &instance,
+            HostValue::map([
+                ("op".to_owned(), HostValue::String(op.to_owned())),
+                (
+                    "loop_id".to_owned(),
+                    HostValue::String("freya.default_loop.2".to_owned()),
+                ),
+            ]),
+        );
+        assert_eq!(
+            reply.get("found"),
+            Some(&HostValue::Bool(false)),
+            "{reply:?}"
+        );
+        assert_eq!(
+            reply.get("state"),
+            Some(&HostValue::String("unknown".to_owned())),
+            "{reply:?}"
+        );
+    }
+
+    // Cancelling the first task releases the slot; a new start succeeds and
+    // the cancelled loop record settles cleanly.
+    let cancelled = loop_service_call(
+        &runtime,
+        &instance,
+        HostValue::map([
+            ("op".to_owned(), HostValue::String("cancel".to_owned())),
+            ("loop_id".to_owned(), HostValue::String(first_id.clone())),
+        ]),
+    );
+    assert_eq!(
+        cancelled.get("ok"),
+        Some(&HostValue::Bool(true)),
+        "{cancelled:?}"
+    );
+    assert_eq!(
+        cancelled.get("cancelled"),
+        Some(&HostValue::Bool(true)),
+        "{cancelled:?}"
+    );
+    let terminal = take_loop_until_terminal(&runtime, &instance, &first_id, "cancelled loop");
+    assert_eq!(host_string(&terminal, "state"), "cancelled");
+
+    let recovery_id = start_async_request(&runtime, &instance, loop_request("recover"));
+    let recovered = take_loop_until_terminal(&runtime, &instance, &recovery_id, "recovery loop");
+    assert_eq!(host_string(&recovered, "state"), "completed");
+    let result = recovered
+        .get("result")
+        .unwrap_or_else(|| panic!("recovery loop result"));
+    assert_eq!(result.get("ok"), Some(&HostValue::Bool(true)));
+    assert_eq!(
+        result.get("text"),
+        Some(&HostValue::String("recovered".to_owned()))
+    );
+    expect_ok(
+        block_on(runtime.stop_app(&instance)),
+        "stop failed-start app",
+    );
 }

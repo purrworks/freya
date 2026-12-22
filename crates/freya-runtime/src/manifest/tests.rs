@@ -660,6 +660,69 @@ fn manifest_validation_rejects_builder_constructed_policy_conflicts() {
 }
 
 #[test]
+fn manifest_value_nesting_is_bounded_with_source_positions() {
+    use super::syntax::{parse_document, MAX_VALUE_NESTING};
+
+    let array_at_limit = format!(
+        "key = {}1{}\n",
+        "[".repeat(MAX_VALUE_NESTING),
+        "]".repeat(MAX_VALUE_NESTING)
+    );
+    expect_ok(parse_document(&array_at_limit), "array at nesting limit");
+    let array_over_limit = format!(
+        "key = {}1{}\n",
+        "[".repeat(MAX_VALUE_NESTING + 1),
+        "]".repeat(MAX_VALUE_NESTING + 1)
+    );
+    let error = expect_err(
+        parse_document(&array_over_limit),
+        "array over nesting limit",
+    );
+    assert_eq!(error.code(), RuntimeErrorCode::ManifestInvalid);
+    assert!(
+        error.message().contains("nesting"),
+        "the nesting reason was lost: {}",
+        error.message()
+    );
+    assert!(
+        error.message().contains("line 1, column"),
+        "the nesting diagnostic must carry a position: {}",
+        error.message()
+    );
+
+    let inline_at_limit = format!(
+        "key = {}1{}\n",
+        "{ value = ".repeat(MAX_VALUE_NESTING),
+        "}".repeat(MAX_VALUE_NESTING)
+    );
+    expect_ok(
+        parse_document(&inline_at_limit),
+        "inline table at nesting limit",
+    );
+    let inline_over_limit = format!(
+        "key = {}1{}\n",
+        "{ value = ".repeat(MAX_VALUE_NESTING + 1),
+        "}".repeat(MAX_VALUE_NESTING + 1)
+    );
+    let error = expect_err(
+        parse_document(&inline_over_limit),
+        "inline table over nesting limit",
+    );
+    assert_eq!(error.code(), RuntimeErrorCode::ManifestInvalid);
+    assert!(error.message().contains("nesting"), "{}", error.message());
+    assert!(
+        error.message().contains("line 1, column"),
+        "{}",
+        error.message()
+    );
+
+    let huge = format!("key = {}\n", "[".repeat(60_000));
+    let error = expect_err(parse_document(&huge), "very deep array");
+    assert_eq!(error.code(), RuntimeErrorCode::ManifestInvalid);
+    assert!(error.message().contains("nesting"), "{}", error.message());
+}
+
+#[test]
 fn manifest_schema_source_defines_no_chat_or_agent_specific_fields() {
     let sources = [
         ("mod.rs", include_str!("mod.rs")),

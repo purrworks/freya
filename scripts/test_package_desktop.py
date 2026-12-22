@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import warnings
 import zipfile
 from pathlib import Path
@@ -40,12 +41,84 @@ LUA_ENTRY = """freya.ui.view("test.fixture.main", { slot = "main" }, function()
 end)
 """
 
+WORKFLOW_DIR = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+
+
+def read_workflow(name):
+    path = WORKFLOW_DIR / name
+    if not path.is_file():
+        raise AssertionError("workflow {} must exist".format(path))
+    return path.read_text(encoding="utf-8")
+
+
+def extract_job(text, job_name):
+    lines = text.splitlines()
+    marker = "  {}:".format(job_name)
+    start = None
+    for index, line in enumerate(lines):
+        if line == marker:
+            start = index
+            break
+    if start is None:
+        raise AssertionError("workflow is missing job {}".format(job_name))
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[index]):
+            end = index
+            break
+    return "\n".join(lines[start:end])
+
+
+def extract_step(job_text, step_name):
+    lines = job_text.splitlines()
+    marker = "- name: {}".format(step_name)
+    start = None
+    for index, line in enumerate(lines):
+        if line.startswith("      - ") and line[6:] == marker:
+            start = index
+            break
+    if start is None:
+        raise AssertionError("job is missing step {!r}".format(step_name))
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if lines[index].startswith("      - "):
+            end = index
+            break
+    return "\n".join(lines[start:end])
+
+
+def assert_checkout_hardening(test, text):
+    pattern = re.compile(
+        r"(?ms)^(?P<indent>[ ]*)- uses: actions/checkout@[0-9a-f]{40}\n"
+        r"(?:(?P=indent)[ ]+.*\n|(?P=indent)\n)*"
+    )
+    matches = list(pattern.finditer(text))
+    test.assertTrue(matches, "workflow must check out the repository")
+    for match in matches:
+        test.assertIn(
+            "persist-credentials: false",
+            match.group(0),
+            "every checkout must disable persisted credentials",
+        )
+
+
+def assert_action_pins(test, text):
+    uses = re.findall(r"uses:\s*([^\s]+)", text)
+    test.assertTrue(uses, "workflow must use pinned actions")
+    for entry in uses:
+        test.assertRegex(
+            entry,
+            r"^[^@]+@[0-9a-f]{40}$",
+            "workflow action {} must be pinned to a full commit SHA".format(entry),
+        )
+
 
 class FakeRunner(pd.CommandRunner):
     def __init__(self, which_map=None, handler=None):
         self.which_map = dict(which_map or {})
         self.handler = handler
         self.calls = []
+        self.envs = []
 
     def which(self, name):
         return self.which_map.get(name)
@@ -53,6 +126,7 @@ class FakeRunner(pd.CommandRunner):
     def run(self, argv, *, cwd=None, env=None, input_text=None):
         recorded = (list(argv), cwd, input_text)
         self.calls.append(recorded)
+        self.envs.append(None if env is None else dict(env))
         if self.handler is not None:
             return self.handler(list(argv), cwd, input_text)
         return pd.CommandResult(0, "", "")
@@ -328,7 +402,7 @@ class PackageDesktopTests(unittest.TestCase):
             info = bundle.getinfo("freya.exe")
             self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
 
-    def test_archive_creation_is_deterministic_across_runs_and_platforms(self):
+    def test_unsigned_pre_signing_archives_are_byte_deterministic_across_runs_and_platforms(self):
         cases = (
             ("linux", "x86_64-unknown-linux-gnu", "tar.gz"),
             ("macos", "aarch64-apple-darwin", "zip"),
@@ -354,12 +428,31 @@ class PackageDesktopTests(unittest.TestCase):
                     self.assertEqual(
                         first_output.read_bytes(),
                         second_output.read_bytes(),
-                        "{} must be byte-for-byte deterministic".format(first_output.name),
+                        "unsigned pre-signing {} must be byte-for-byte deterministic".format(
+                            first_output.name
+                        ),
                     )
                 self.assertEqual(first.metadata, second.metadata)
+                self.assertIs(first.metadata["signed"], False)
                 self.assertTrue(
                     any(path.name.endswith(extension) for path in first.outputs)
                 )
+
+    def require_symlink_support(self):
+        target = self.base / "symlink-support-target"
+        link = self.base / "symlink-support-link"
+        target.write_text("probe", encoding="utf-8")
+        try:
+            os.symlink(target, link)
+        except (AttributeError, NotImplementedError, OSError) as error:
+            self.skipTest(
+                "symlink creation is unavailable on this platform: {}".format(error)
+            )
+        finally:
+            try:
+                link.unlink()
+            except OSError:
+                pass
 
     def test_package_root_conformance_failures(self):
         repo = FixtureRepo(self.base / "bad-root")
@@ -387,6 +480,20 @@ class PackageDesktopTests(unittest.TestCase):
         self.assert_error("PACKAGE_LAYOUT_INVALID", repo.package)
         manifest.write_text(original_manifest, encoding="utf-8")
 
+        missing_root = FixtureRepo(self.base / "bad-root-missing")
+        (missing_root.root / "plugins" / "README.md").unlink()
+        (missing_root.root / "plugins").rmdir()
+        self.assert_error("PACKAGE_ROOT_INVALID", missing_root.package)
+        license_repo = FixtureRepo(self.base / "bad-license")
+        (license_repo.root / "LICENSE").unlink()
+        self.assert_error("LICENSE_MISSING", license_repo.package)
+
+    def test_package_conformance_rejects_symlinks_when_supported(self):
+        # Windows runners without symlink privilege cannot create these
+        # fixtures; the conformance code still rejects archive/tar symlinks in
+        # the portable archive tests below.
+        self.require_symlink_support()
+        repo = FixtureRepo(self.base / "bad-root-symlink")
         link = repo.root / "bundles" / "demo" / "host" / "link.lua"
         link.symlink_to(repo.root / "LICENSE")
         self.assert_error("PACKAGE_LAYOUT_INVALID", repo.package)
@@ -396,15 +503,104 @@ class PackageDesktopTests(unittest.TestCase):
         repo2 = FixtureRepo(self.base / "bad-root-link")
         (repo2.root / "skills" / "README.md").unlink()
         (repo2.root / "skills").rmdir()
-        os.symlink(self.base / "missing-skills", repo2.root / "skills")
+        os.symlink(
+            self.base / "missing-skills",
+            repo2.root / "skills",
+            target_is_directory=True,
+        )
         self.assert_error("PACKAGE_ROOT_INVALID", repo2.package)
-        missing_root = FixtureRepo(self.base / "bad-root-missing")
-        (missing_root.root / "plugins" / "README.md").unlink()
-        (missing_root.root / "plugins").rmdir()
-        self.assert_error("PACKAGE_ROOT_INVALID", missing_root.package)
-        license_repo = FixtureRepo(self.base / "bad-license")
-        (license_repo.root / "LICENSE").unlink()
-        self.assert_error("LICENSE_MISSING", license_repo.package)
+
+    def test_package_tree_excludes_nested_local_generated_and_repository_artifacts(self):
+        package = self.repo.root / "bundles" / "demo"
+        generated = {
+            "host/local.lua.local": "-- local state",
+            "host/build.tsbuildinfo": "{}",
+            "host/source.rs.bk": "-- backup",
+            "host/dist/generated.lua": "-- generated",
+            "host/dist-isolation/isolated.lua": "-- isolated",
+            "host/target/nested/generated.lua": "-- target output",
+            "host/node_modules/dependency/index.lua": "-- dependency cache",
+            "host/__pycache__/cache.cpython-313.pyc": "cache",
+            "host/other.PYO": "compiled cache",
+        }
+        for relative, content in generated.items():
+            path = package.joinpath(*relative.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        result = self.repo.package()
+        archive = (
+            self.repo.root / "dist" / "freya-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+        )
+        entries = pd.validate_archive(archive, "linux", version="0.1.0")
+        self.assertIn("bundles/demo/host/init.lua", entries)
+        for relative in generated:
+            self.assertNotIn("bundles/demo/" + relative, entries)
+        self.assertFalse(
+            any(
+                name.startswith("bundles/demo/host/")
+                and any(
+                    part in ("dist", "dist-isolation", "target", "node_modules", "__pycache__")
+                    for part in name.split("/")
+                )
+                for name in entries
+            )
+        )
+        self.assertEqual(result.metadata["packages"], {"bundles": ["demo"], "plugins": [], "skills": []})
+
+    def test_command_runner_filters_signing_and_unrelated_environment(self):
+        runner = pd.CommandRunner()
+        path_value = os.environ.get("PATH", "")
+        home_value = os.environ.get("HOME", "")
+        injected = {
+            "FREYA_GPG_PASSPHRASE": "gpg-passphrase-secret",
+            "FREYA_MACOS_NOTARY_PASSWORD": "notary-password-secret",
+            "FREYA_MACOS_KEYCHAIN_PASSWORD": "keychain-password-secret",
+            "FREYA_MACOS_SIGN_CERT_PASSWORD": "cert-password-secret",
+            "FREYA_WINDOWS_SIGN_PFX_PASSWORD": "pfx-password-secret",
+            "GH_TOKEN": "github-token-secret",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            "PATH": path_value,
+            "HOME": home_value,
+            "LANG": "C.UTF-8",
+            "CARGO_HOME": "/tmp/freya-cargo-home",
+        }
+        script = (
+            "import json, os; "
+            "print(json.dumps({key: value for key, value in os.environ.items()}))"
+        )
+        with mock.patch.dict(os.environ, injected, clear=False):
+            result = runner.run([sys.executable, "-c", script])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        child_env = json.loads(result.stdout)
+        for name in (
+            "FREYA_GPG_PASSPHRASE",
+            "FREYA_MACOS_NOTARY_PASSWORD",
+            "FREYA_MACOS_KEYCHAIN_PASSWORD",
+            "FREYA_MACOS_SIGN_CERT_PASSWORD",
+            "FREYA_WINDOWS_SIGN_PFX_PASSWORD",
+            "GH_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+        ):
+            self.assertNotIn(name, child_env)
+        self.assertFalse(
+            [name for name in child_env if name.startswith("FREYA_")],
+            "no FREYA_* signing variable may be inherited by child tools",
+        )
+        self.assertEqual(child_env.get("PATH"), path_value)
+        self.assertEqual(child_env.get("HOME"), home_value)
+        self.assertEqual(child_env.get("LANG"), "C.UTF-8")
+        self.assertEqual(child_env.get("CARGO_HOME"), "/tmp/freya-cargo-home")
+
+        override_script = "import os; print(os.environ.get('FREYA_TEST_OVERRIDE', ''))"
+        override = runner.run(
+            [sys.executable, "-c", override_script],
+            env={"FREYA_TEST_OVERRIDE": "explicit"},
+        )
+        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assertEqual(override.stdout.strip(), "explicit")
+        self.assertEqual(
+            runner.run([sys.executable, "-c", override_script]).stdout.strip(), ""
+        )
 
     def test_missing_binary_and_build_failure_are_structured(self):
         options = pd.PackageOptions(
@@ -579,6 +775,70 @@ class PackageDesktopTests(unittest.TestCase):
         self.assert_error(
             "ARCHIVE_UNSAFE_ENTRY", pd.validate_archive, symlink_tar, "linux"
         )
+
+    def test_archive_validation_rejects_corrupt_truncated_and_special_members(self):
+        corrupt_zip = self.base / "corrupt.zip"
+        corrupt_zip.write_bytes(b"not a zip archive")
+        self.assert_error("ARCHIVE_INVALID", pd.validate_archive, corrupt_zip, "linux")
+        self.assert_error(
+            "ARCHIVE_INVALID", pd.read_archive_member_text, corrupt_zip, "freya"
+        )
+        corrupt_tar = self.base / "corrupt.tar.gz"
+        corrupt_tar.write_bytes(b"not a gzip tar archive")
+        self.assert_error("ARCHIVE_INVALID", pd.validate_archive, corrupt_tar, "linux")
+
+        valid_zip = self.base / "valid.zip"
+        with zipfile.ZipFile(valid_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("freya", b"binary" * 500)
+        truncated_zip = self.base / "truncated.zip"
+        truncated_zip.write_bytes(valid_zip.read_bytes()[:-40])
+        self.assert_error("ARCHIVE_INVALID", pd.validate_archive, truncated_zip, "linux")
+
+        valid_tar = self.base / "valid.tar.gz"
+        with tarfile.open(valid_tar, "w:gz") as archive:
+            info = tarfile.TarInfo("freya")
+            info.size = 4096
+            archive.addfile(info, io.BytesIO(b"x" * 4096))
+        truncated_tar = self.base / "truncated.tar.gz"
+        raw_tar = valid_tar.read_bytes()
+        truncated_tar.write_bytes(raw_tar[: max(1, len(raw_tar) // 2)])
+        self.assert_error("ARCHIVE_INVALID", pd.validate_archive, truncated_tar, "linux")
+
+        crc_zip = self.base / "bad-crc.zip"
+        payload = b"corrupt-me-with-crc-mismatch"
+        with zipfile.ZipFile(crc_zip, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("freya", payload)
+        raw_zip = bytearray(crc_zip.read_bytes())
+        offset = raw_zip.index(payload)
+        raw_zip[offset] ^= 0xFF
+        crc_zip.write_bytes(bytes(raw_zip))
+        self.assert_error("ARCHIVE_INVALID", pd.validate_archive, crc_zip, "linux")
+
+        special_members = (
+            ("hardlink", tarfile.LNKTYPE, {"linkname": "freya"}),
+            ("fifo", tarfile.FIFOTYPE, {}),
+            ("char-device", tarfile.CHRTYPE, {"devmajor": 1, "devminor": 3}),
+            ("block-device", tarfile.BLKTYPE, {"devmajor": 1, "devminor": 3}),
+        )
+        for label, member_type, attributes in special_members:
+            with self.subTest(member=label):
+                archive_path = self.base / "special-{}.tar.gz".format(label)
+                with tarfile.open(archive_path, "w:gz") as archive:
+                    regular = tarfile.TarInfo("freya")
+                    regular.size = 1
+                    regular.mode = 0o755
+                    archive.addfile(regular, io.BytesIO(b"x"))
+                    special = tarfile.TarInfo("special-{}".format(label))
+                    special.type = member_type
+                    for key, value in attributes.items():
+                        setattr(special, key, value)
+                    archive.addfile(special)
+                self.assert_error(
+                    "ARCHIVE_UNSAFE_ENTRY",
+                    pd.validate_archive,
+                    archive_path,
+                    "linux",
+                )
 
     def test_linux_signing_refuses_missing_key_tool_and_failed_commands(self):
         error = self.assert_error(
@@ -1024,49 +1284,230 @@ class PackageDesktopTests(unittest.TestCase):
         self.assertNotIn(password, metadata_text)
 
     def test_release_workflow_contract(self):
-        workflow = (
-            Path(__file__).resolve().parent.parent
-            / ".github"
-            / "workflows"
-            / "release.yml"
-        )
-        self.assertTrue(workflow.is_file(), "release workflow must exist")
-        text = workflow.read_text(encoding="utf-8")
-        self.assertIn("tags:", text)
-        self.assertIn("'v*'", text)
-        self.assertIn("workflow_dispatch", text)
-        self.assertIn("allow_unsigned", text)
+        text = read_workflow("release.yml")
+        self.assertRegex(text, r"tags:\s*\n\s*-\s*['\"]v\*['\"]")
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("allow_unsigned:", text)
         self.assertRegex(text, r"default:\s*false")
-        self.assertIn("contents: read", text)
-        self.assertIn("contents: write", text)
-        self.assertIn("concurrency:", text)
-        self.assertIn("fetch-depth: 0", text)
-        self.assertIn("refs/tags/$tag", text)
-        self.assertIn("scripts/package_desktop.py", text)
-        self.assertIn("scripts/test_package_desktop.py", text)
-        self.assertIn("--unsigned", text)
-        self.assertIn("--require-signing", text)
-        self.assertIn("GH_TOKEN", text)
-        self.assertIn("sha256sum --check --strict SHA256SUMS", text)
-        self.assertIn("*.sha256.asc", text)
-        self.assertIn("GIT_CONFIG_KEY_0", text)
-        self.assertIn('GIT_CONFIG_VALUE_0: sha256', text)
-        uses = re.findall(r"uses:\s*([^\s]+)", text)
-        self.assertTrue(uses, "release workflow must use pinned actions")
-        for entry in uses:
-            self.assertRegex(
-                entry,
-                r"^[^@]+@[0-9a-f]{40}$",
-                "workflow action {} must be pinned to a full commit SHA".format(entry),
+
+        top = text.split("\njobs:\n", 1)[0]
+        self.assertRegex(top, r"(?m)^permissions:\n  contents: read$")
+        self.assertNotIn("contents: write", top)
+        concurrency = re.search(r"(?ms)^concurrency:\n(?:  .*\n)+", top)
+        self.assertIsNotNone(concurrency, "release workflow must declare concurrency")
+        self.assertIn("inputs.version", concurrency.group(0))
+        self.assertIn("github.ref_name", concurrency.group(0))
+        self.assertIn("cancel-in-progress: false", concurrency.group(0))
+
+        for job_name in ("prepare", "package", "finalize"):
+            job = extract_job(text, job_name)
+            guard_match = re.search(
+                r"(?ms)^    if:[^\n]*\n(?:      .*\n)*", job
             )
+            self.assertIsNotNone(guard_match, "{} must declare an if guard".format(job_name))
+            guard = " ".join(guard_match.group(0).split())
+            self.assertIn("github.event_name == 'push'", guard)
+            self.assertIn("workflow_dispatch", guard)
+            self.assertIn("github.ref ==", guard)
+            self.assertIn("'refs/heads/main'", guard)
+            self.assertRegex(job, r"(?m)^    permissions:\n      contents: write$")
+
+        prepare = extract_job(text, "prepare")
+        self.assertIn("fetch-depth: 0", prepare)
+        resolve = extract_step(
+            prepare,
+            "Resolve release version, protected-branch ancestry and signing policy",
+        )
+        self.assertIn("refs/heads/main", resolve)
+        self.assertIn("refs/remotes/origin/main", resolve)
+        self.assertIn("git merge-base --is-ancestor", resolve)
+        self.assertIn("ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}", resolve)
+        create = extract_step(prepare, "Create draft GitHub release")
+        self.assertIn("gh release create", create)
+        self.assertIn('--repo "$GITHUB_REPOSITORY"', create)
+        self.assertIn("--draft", create)
+
+        package = extract_job(text, "package")
+        signing = extract_step(package, "Package and sign desktop release")
+        self.assertIn("UNSIGNED: ${{ needs.prepare.outputs.unsigned }}", signing)
+        self.assertIn('case "$UNSIGNED" in', signing)
+        self.assertIn("true) mode_args+=(--unsigned)", signing)
+        self.assertIn("false) mode_args+=(--require-signing)", signing)
+        self.assertIn("*)", signing)
+        expected_scoping = {
+            "FREYA_MACOS_SIGN_IDENTITY": "macos",
+            "FREYA_MACOS_NOTARY_KEYCHAIN_PROFILE": "macos",
+            "FREYA_MACOS_NOTARY_APPLE_ID": "macos",
+            "FREYA_MACOS_NOTARY_TEAM_ID": "macos",
+            "FREYA_MACOS_NOTARY_PASSWORD": "macos",
+            "FREYA_WINDOWS_SIGN_PFX_PASSWORD": "windows",
+            "FREYA_WINDOWS_SIGN_THUMBPRINT": "windows",
+            "FREYA_WINDOWS_SIGN_TIMESTAMP_URL": "windows",
+            "FREYA_GPG_KEY_ID": "linux",
+            "FREYA_GPG_PASSPHRASE": "linux",
+        }
+        signing_flat = " ".join(signing.split())
+        for secret_name, platform in expected_scoping.items():
+            expected_entry = (
+                "{}: ${{{{ matrix.platform == '{}' && secrets.{} || '' }}}}".format(
+                    secret_name, platform, secret_name
+                )
+            )
+            self.assertIn(
+                expected_entry,
+                signing_flat,
+                "secret {} must be scoped to the {} platform".format(
+                    secret_name, platform
+                ),
+            )
+        for line in signing.splitlines():
+            if "secrets." in line and "secrets.GITHUB_TOKEN" not in line:
+                self.assertIn("matrix.platform ==", line)
+
+        macos_provision = extract_step(package, "Provision macOS signing keychain")
+        self.assertIn(
+            "if: matrix.platform == 'macos' && needs.prepare.outputs.unsigned != 'true'",
+            macos_provision,
+        )
+        self.assertIn("FREYA_MACOS_SIGN_CERT_BASE64", macos_provision)
+        self.assertIn("FREYA_MACOS_KEYCHAIN_PASSWORD", macos_provision)
+        windows_provision = extract_step(package, "Prepare Windows signing certificate")
+        self.assertIn(
+            "if: matrix.platform == 'windows' && needs.prepare.outputs.unsigned != 'true'",
+            windows_provision,
+        )
+        self.assertIn("FREYA_WINDOWS_SIGN_THUMBPRINT", windows_provision)
+        self.assertIn('if [ -n "$THUMBPRINT" ]', windows_provision)
+        self.assertIn("FREYA_WINDOWS_SIGN_PFX_BASE64", windows_provision)
+        linux_import = extract_step(package, "Import Linux GPG signing key")
+        self.assertIn(
+            "if: matrix.platform == 'linux' && needs.prepare.outputs.unsigned != 'true'",
+            linux_import,
+        )
+        self.assertIn("FREYA_GPG_PRIVATE_KEY", linux_import)
+
+        upload = extract_step(package, "Upload platform release assets")
+        self.assertIn('case "${{ matrix.platform }}" in', upload)
+        self.assertIn("tar.gz", upload)
+        self.assertIn("zip", upload)
+        self.assertIn('if [ "$UNSIGNED" = "true" ]', upload)
+        self.assertIn('elif [ "${{ matrix.platform }}" = "linux" ]', upload)
+        self.assertIn(".asc", upload)
+        self.assertIn(
+            'gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY"',
+            upload,
+        )
+
+        finalize = extract_job(text, "finalize")
+        verify_assets = extract_step(
+            finalize, "Verify expected platform archives, metadata flags and checksums"
+        )
+        for expected in (
+            "freya-release/v1",
+            "expected three platform archives",
+            "tar.gz",
+            ".zip",
+            "signed",
+            "verified",
+            ".sha256.asc",
+            'platform == "linux"',
+            "linux",
+            "macos",
+            "windows",
+        ):
+            self.assertIn(expected, verify_assets)
+        merge = extract_step(finalize, "Merge and verify platform checksums")
+        self.assertIn("sha256sum --check --strict SHA256SUMS", merge)
+        self.assertIn("six archive/metadata checksum entries", merge)
+        self.assertIn(".tar.gz", merge)
+        self.assertIn(".zip", merge)
+        self.assertIn(".json", merge)
+        for step_name in (
+            "Import Linux GPG signing key for final checksum",
+            "Verify platform GPG signatures",
+            "Sign merged SHA256SUMS (GPG)",
+        ):
+            step = extract_step(finalize, step_name)
+            self.assertIn("if: needs.prepare.outputs.unsigned != 'true'", step)
+            self.assertIn("GPG", step_name)
+        verify_signatures = extract_step(finalize, "Verify platform GPG signatures")
+        self.assertIn("linux_checksums", verify_signatures)
+        self.assertIn(".sha256.asc", verify_signatures)
+        self.assertIn("gpg --batch --verify", verify_signatures)
+        publish = extract_step(finalize, "Upload merged checksums and publish release")
+        self.assertIn('if [ "$UNSIGNED" = "true" ]', publish)
+        self.assertIn("SHA256SUMS.asc", publish)
+        self.assertIn(
+            'gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY"',
+            publish,
+        )
+        self.assertIn("gh release edit", publish)
+        self.assertIn('--repo "$GITHUB_REPOSITORY"', publish)
+
+        gh_release_lines = [
+            line for line in text.splitlines() if "gh release " in line
+        ]
+        self.assertTrue(gh_release_lines)
+        for line in gh_release_lines:
+            self.assertIn(
+                '--repo "$GITHUB_REPOSITORY"',
+                line,
+                "every gh release invocation must target GITHUB_REPOSITORY",
+            )
+
+        self.assertIn("GIT_CONFIG_KEY_0", text)
+        self.assertIn("GIT_CONFIG_VALUE_0: sha256", text)
+        assert_checkout_hardening(self, text)
+        assert_action_pins(self, text)
         self.assertNotRegex(
             text,
             r"echo\s+\$\{\{\s*secrets\.",
             "workflow must not echo secrets",
         )
-        self.assertIn("FREYA_MACOS_SIGN_IDENTITY", text)
-        self.assertIn("FREYA_WINDOWS_SIGN_PFX_PASSWORD", text)
-        self.assertIn("FREYA_GPG_PRIVATE_KEY", text)
+
+    def test_ci_workflow_contract(self):
+        text = read_workflow("ci.yml")
+        assert_action_pins(self, text)
+        assert_checkout_hardening(self, text)
+        top = text.split("\njobs:\n", 1)[0]
+        self.assertRegex(top, r"(?m)^permissions:\n  contents: read$")
+        self.assertNotIn("contents: write", top)
+
+        packaging = extract_job(text, "packaging")
+        self.assertIn("runs-on: ubuntu-latest", packaging)
+        self.assertIn("python3 scripts/test_package_desktop.py", packaging)
+
+        test_job = extract_job(text, "test")
+        self.assertIn("libxkbcommon0", test_job)
+        self.assertIn("libwayland-client0", test_job)
+        rune_desktop = extract_job(text, "rune-desktop")
+        self.assertIn("libxkbcommon0", rune_desktop)
+        self.assertIn("libwayland-client0", rune_desktop)
+
+        feature_check = extract_job(text, "feature-check")
+        self.assertIn("python3 scripts/check_features.py", feature_check)
+        self.assertIn("git diff --check", feature_check)
+        self.assertIn("git diff --exit-code", feature_check)
+        supply_chain = extract_job(text, "supply-chain")
+        self.assertIn("cargo deny check advisories licenses bans sources", supply_chain)
+        self.assertIn("git diff --check", supply_chain)
+        self.assertIn("git diff --exit-code", supply_chain)
+
+        required_job = extract_job(text, "required")
+        for job_name in (
+            "format",
+            "check",
+            "test",
+            "clippy",
+            "docs",
+            "feature-check",
+            "supply-chain",
+            "packaging",
+            "cross-platform",
+            "rune-desktop",
+            "msrv",
+        ):
+            self.assertIn("- {}".format(job_name), required_job)
 
 
 if __name__ == "__main__":

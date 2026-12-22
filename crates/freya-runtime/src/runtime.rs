@@ -14,8 +14,8 @@ use freya_kernel::{
     PluginVersion, Scope, ScopeVisibility, ServiceKey,
 };
 use freya_lua_host::{
-    CallContext, CallbackId, Cancellation, HostJobRequest, HostValue, LuaHost, LuaHostError,
-    RealmLimits, RealmTrustMode, ValueLimits,
+    CallContext, CallPrincipal, CallbackId, Cancellation, HostJobRequest, HostValue, LuaHost,
+    LuaHostError, RealmLimits, RealmTrustMode, ValueLimits,
 };
 
 use crate::log::{LogCaller, LogSink, RuntimeLogRecord, DEFAULT_LOG_CAPACITY};
@@ -646,6 +646,21 @@ struct RuntimeInner {
     lua_host: LuaHost,
 }
 
+/// One live caller binding as resolved from a Rust-attached [`CallContext`].
+///
+/// `plugin`, `generation` and `runtime` identify the executing activation for
+/// lifecycle, UI ownership, interaction and job binding, while `subject` is the
+/// capability principal capability checks must evaluate: either the executing
+/// activation itself or the validated original caller of a delegated service
+/// call.
+pub(crate) struct CallerBinding {
+    pub(crate) instance: Arc<AppInstance>,
+    pub(crate) plugin: PluginId,
+    pub(crate) generation: Generation,
+    pub(crate) runtime: Arc<LuaPackageRuntime>,
+    pub(crate) subject: CapabilitySubject,
+}
+
 pub(crate) struct RuntimeState {
     pub(crate) kernel: Kernel,
     pub(crate) provider: Provider,
@@ -850,36 +865,216 @@ impl RuntimeState {
         RunId::from_name(KernelName::from_string(format!("freya.run.{sequence}")))
     }
 
-    /// Resolves the live package runtime of one exact activation generation.
-    fn resolve_live_package_runtime(
+    /// Resolves the live executing activation named by a Rust-attached
+    /// [`CallContext`].
+    ///
+    /// The app, instance, plugin identity and activation generation token are
+    /// assigned or validated from live runtime state: the plugin must have a
+    /// published `Active` kernel activation, the package runtime for that exact
+    /// generation must be active, and the context's opaque activation
+    /// generation token must match the live published generation. A missing,
+    /// foreign, staged, stale, revoked or stopped binding fails closed with
+    /// [`RuntimeErrorCode::CapabilityDenied`] before any capability, job,
+    /// interaction or service side effect.
+    fn resolve_caller_activation(
         &self,
-        instance: &Arc<AppInstance>,
-        plugin: &PluginId,
-        generation: Generation,
-    ) -> Result<Arc<LuaPackageRuntime>, RuntimeError> {
-        let factory = instance.package_factory(plugin).ok_or_else(|| {
-            job_rejected(format!(
-                "plugin {plugin} is not mounted in app instance {}",
+        context: &CallContext,
+    ) -> Result<
+        (
+            Arc<AppInstance>,
+            PluginId,
+            Generation,
+            Arc<LuaPackageRuntime>,
+        ),
+        RuntimeError,
+    > {
+        let app_id = required_capability_identity(context.app_id(), "application")?;
+        let instance_id = required_capability_identity(context.instance_id(), "app instance")?;
+        let plugin_name = required_capability_identity(context.plugin_id(), "plugin")?;
+        let instance = lock(&self.instances)
+            .get(instance_id)
+            .cloned()
+            .ok_or_else(|| {
+                capability_denied(format!(
+                    "the caller app instance {instance_id} is not running"
+                ))
+            })?;
+        if instance.is_stopped() || instance.scope.is_closed() {
+            return Err(capability_denied(format!(
+                "app instance {instance_id} has stopped"
+            )));
+        }
+        if instance.app_factory().package().id().as_str() != app_id {
+            return Err(capability_denied(format!(
+                "the caller app `{app_id}` does not own app instance {instance_id}"
+            )));
+        }
+        let plugin_id = PluginId::from_string(plugin_name.to_owned());
+        let factory = instance.package_factory(&plugin_id).ok_or_else(|| {
+            capability_denied(format!(
+                "plugin {plugin_id} is not mounted in app instance {instance_id}"
+            ))
+        })?;
+        let handle = self
+            .kernel
+            .plugin_handle_in(instance.scope.id(), &plugin_id)
+            .ok_or_else(|| {
+                capability_denied(format!(
+                    "plugin {plugin_id} has no live activation in app instance {instance_id}"
+                ))
+            })?;
+        if handle.state() != PluginState::Active {
+            return Err(capability_denied(format!(
+                "plugin {plugin_id} is not active in app instance {instance_id}"
+            )));
+        }
+        let generation = handle.generation();
+        let expected = activation_generation_token(generation);
+        match context.activation_generation() {
+            Some(token) if token == expected => {}
+            Some(_) => {
+                return Err(capability_denied(format!(
+                    "the caller context activation generation does not match the live activation of plugin {plugin_id} in app instance {instance_id}"
+                )))
+            }
+            None => {
+                return Err(capability_denied(format!(
+                    "the caller context for plugin {plugin_id} in app instance {instance_id} is missing its activation generation binding"
+                )))
+            }
+        }
+        let runtime = factory
+            .active_runtime_for_generation(generation)
+            .filter(|runtime| runtime.plugin_id() == &plugin_id)
+            .ok_or_else(|| {
+                capability_denied(format!(
+                    "plugin {plugin_id} generation {generation} is not active in app instance {instance_id}"
+                ))
+            })?;
+        Ok((instance, plugin_id, generation, runtime))
+    }
+
+    /// Resolves the capability subject of one delegated caller principal.
+    ///
+    /// The delegated principal originates from Rust, but it is revalidated
+    /// against live runtime state on every capability resolution: its app,
+    /// instance and scope must match the live app instance, and its plugin and
+    /// generation must still name a published active activation with an active
+    /// package runtime. A stale, unloaded or reloaded caller therefore loses
+    /// delegated authority immediately instead of keeping an old grant.
+    fn resolve_delegated_subject(
+        &self,
+        instance: &AppInstance,
+        principal: &CallPrincipal,
+    ) -> Result<CapabilitySubject, RuntimeError> {
+        if principal.instance_id() != instance.id.as_str() {
+            return Err(capability_denied(format!(
+                "the delegated caller instance `{}` does not match app instance {}",
+                principal.instance_id(),
+                instance.id
+            )));
+        }
+        let app_id = instance.app_factory().package().id().clone();
+        if principal.app_id() != app_id.as_str() {
+            return Err(capability_denied(format!(
+                "the delegated caller app `{}` does not own app instance {}",
+                principal.app_id(),
+                instance.id
+            )));
+        }
+        if principal.scope_id() != instance.scope.id().to_string() {
+            return Err(capability_denied(format!(
+                "the delegated caller scope does not match app instance {}",
+                instance.id
+            )));
+        }
+        let plugin_id = PluginId::from_string(principal.plugin_id().to_owned());
+        let factory = instance.package_factory(&plugin_id).ok_or_else(|| {
+            capability_denied(format!(
+                "the delegated caller plugin {plugin_id} is not mounted in app instance {}",
                 instance.id
             ))
         })?;
-        factory
-            .active_runtime_for_generation(generation)
-            .filter(|runtime| runtime.plugin_id() == plugin)
+        let handle = self
+            .kernel
+            .plugin_handle_in(instance.scope.id(), &plugin_id)
             .ok_or_else(|| {
-                job_rejected(format!(
-                    "plugin {plugin} generation {generation} is not active in app instance {}",
+                capability_denied(format!(
+                    "the delegated caller plugin {plugin_id} has no live activation in app instance {}",
                     instance.id
                 ))
-            })
+            })?;
+        if handle.state() != PluginState::Active {
+            return Err(capability_denied(format!(
+                "the delegated caller plugin {plugin_id} is not active in app instance {}",
+                instance.id
+            )));
+        }
+        let generation = handle.generation();
+        if principal.generation() != activation_generation_token(generation) {
+            return Err(capability_denied(format!(
+                "the delegated caller activation generation for plugin {plugin_id} is no longer live"
+            )));
+        }
+        if factory
+            .active_runtime_for_generation(generation)
+            .filter(|runtime| runtime.plugin_id() == &plugin_id)
+            .is_none()
+        {
+            return Err(capability_denied(format!(
+                "the delegated caller plugin {plugin_id} generation {generation} is not active in app instance {}",
+                instance.id
+            )));
+        }
+        Ok(CapabilitySubject::new(
+            app_id,
+            instance.id.clone(),
+            plugin_id,
+            generation,
+            instance.scope.id(),
+        ))
+    }
+
+    /// Resolves one complete live caller binding: the executing activation and
+    /// the capability subject it acts for.
+    ///
+    /// A delegated service callback keeps the executing activation's plugin,
+    /// generation and runtime for lifecycle, UI, interaction and job binding,
+    /// while its capability subject is the original caller principal validated
+    /// against live state. The callee's own broader grants are never included.
+    pub(crate) fn resolve_caller_binding(
+        &self,
+        context: &CallContext,
+    ) -> Result<CallerBinding, RuntimeError> {
+        let (instance, plugin, generation, runtime) = self.resolve_caller_activation(context)?;
+        let subject = match context.delegated_principal() {
+            Some(principal) => self.resolve_delegated_subject(&instance, principal)?,
+            None => CapabilitySubject::new(
+                instance.app_factory().package().id().clone(),
+                instance.id.clone(),
+                plugin.clone(),
+                generation,
+                instance.scope.id(),
+            ),
+        };
+        Ok(CallerBinding {
+            instance,
+            plugin,
+            generation,
+            runtime,
+            subject,
+        })
     }
 
     /// Resolves the live caller binding for a Lua job operation.
     ///
     /// The app, instance, plugin identity and activation generation come from
-    /// live runtime state keyed by the Rust-owned call context; a missing,
-    /// foreign, stale, revoked or stopped binding rejects with
-    /// [`RuntimeErrorCode::JobRejected`].
+    /// live runtime state keyed by the Rust-owned call context, and the context
+    /// activation generation token must match the live published generation; a
+    /// missing, foreign, staged, stale, revoked or stopped binding rejects with
+    /// [`RuntimeErrorCode::JobRejected`]. Jobs are always bound to the executing
+    /// activation so a provider reload or unload revokes them even when the
+    /// callback acts for a delegated caller principal.
     pub(crate) fn resolve_job_caller(
         &self,
         context: &CallContext,
@@ -892,13 +1087,15 @@ impl RuntimeState {
         ),
         RuntimeError,
     > {
-        let (instance, subject) = self
-            .resolve_caller_subject(context)
+        let binding = self
+            .resolve_caller_binding(context)
             .map_err(|error| job_rejected(error.to_string()))?;
-        let plugin = subject.plugin_id().clone();
-        let generation = subject.generation();
-        let runtime = self.resolve_live_package_runtime(&instance, &plugin, generation)?;
-        Ok((instance, plugin, generation, runtime))
+        Ok((
+            binding.instance,
+            binding.plugin,
+            binding.generation,
+            binding.runtime,
+        ))
     }
 
     /// Resolves the live host-addressed plugin activation for one app instance.
@@ -951,7 +1148,16 @@ impl RuntimeState {
         context: &CallContext,
         request: HostJobRequest,
     ) -> Result<JobReceipt, RuntimeError> {
-        let (instance, plugin, generation, runtime) = self.resolve_job_caller(context)?;
+        let binding = self
+            .resolve_caller_binding(context)
+            .map_err(|error| job_rejected(error.to_string()))?;
+        let CallerBinding {
+            instance,
+            plugin,
+            generation,
+            runtime,
+            subject,
+        } = binding;
         let spec = JobSpec::new(request.label, request.input)?;
         let base_context = instance.base_context.clone();
         let callback = request.callback;
@@ -961,11 +1167,15 @@ impl RuntimeState {
         };
         let work_runtime = Arc::clone(&runtime);
         let work_plugin = plugin.clone();
+        let work_generation = activation_generation_token(generation);
+        let work_principal = call_principal_from_subject(&subject);
         let work: JobWork = Box::new(move |job_context: JobContext, input: HostValue| {
             let runtime = Arc::clone(&work_runtime);
             let context = base_context
                 .clone()
                 .with_plugin(work_plugin.as_str())
+                .with_activation_generation(work_generation.clone())
+                .with_delegated_principal(work_principal.clone())
                 .with_cancellation(job_context.cancellation().clone());
             Box::pin(async move {
                 let _lease = lease;
@@ -1389,10 +1599,13 @@ impl RuntimeState {
     /// Resolves and validates the authoritative binding for one new interaction.
     ///
     /// The caller's [`CallContext`] supplies the app, app instance, plugin and
-    /// optional run identities; the runtime validates them against the live
-    /// instance, the active kernel plugin generation, the package runtime's
-    /// exact active generation and, when present, the active run owned by that
-    /// instance and plugin. Generation and kernel scope are never supplied by
+    /// optional run identities plus the opaque activation generation token; the
+    /// runtime validates them against the live instance, the active kernel
+    /// plugin generation, the package runtime's exact active generation and,
+    /// when present, the active run owned by that instance and plugin. The
+    /// activation generation token must match the live published generation, so
+    /// a staged reload load or a stale old-generation callback is rejected
+    /// before an interaction is registered. Kernel scope is never supplied by
     /// the caller, so a script cannot forge a binding to another activation.
     fn resolve_interaction_subject(
         &self,
@@ -1452,6 +1665,20 @@ impl RuntimeState {
             return Err(interaction_rejected(format!(
                 "plugin {plugin} generation {generation} is not active in app instance {instance_id}"
             )));
+        }
+        let expected_generation = activation_generation_token(generation);
+        match context.activation_generation() {
+            Some(token) if token == expected_generation => {}
+            Some(_) => {
+                return Err(interaction_rejected(format!(
+                    "the caller context activation generation does not match the live activation of plugin {plugin} in app instance {instance_id}"
+                )))
+            }
+            None => {
+                return Err(interaction_rejected(format!(
+                    "the caller context for plugin {plugin} in app instance {instance_id} is missing its activation generation binding"
+                )))
+            }
         }
         let subject = CapabilitySubject::new(
             app_package.clone(),
@@ -1695,6 +1922,48 @@ impl RuntimeState {
             .is_some_and(|instance| !instance.is_stopped() && !instance.scope.is_closed())
     }
 
+    /// Revalidates the live app generation before inserting a run record.
+    ///
+    /// The caller holds the runs lock, so a concurrent stop's run scan either
+    /// observes the inserted record and cancels it or this check sees the
+    /// stopped or removed instance before any run record or durable `Running`
+    /// fact exists. The same fence rejects a run whose app activation was
+    /// replaced by a successful reload after the initial validation.
+    fn run_start_generation_live(
+        &self,
+        instance: &AppInstance,
+        app_plugin: &PluginId,
+        generation: Generation,
+        runtime: &Arc<LuaPackageRuntime>,
+    ) -> Result<(), RuntimeError> {
+        let registered = lock(&self.instances)
+            .get(instance.id.as_name())
+            .is_some_and(|current| std::ptr::eq(current.as_ref(), instance));
+        if !registered || instance.is_stopped() || instance.scope.is_closed() {
+            return Err(RuntimeError::new(
+                RuntimeErrorCode::InstanceStopped,
+                format!("app instance {} has stopped", instance.id),
+            ));
+        }
+        let active = self
+            .kernel
+            .plugin_handle_in(instance.scope.id(), app_plugin)
+            .is_some_and(|handle| {
+                handle.state() == PluginState::Active && handle.generation() == generation
+            })
+            && runtime.is_active();
+        if !active {
+            return Err(RuntimeError::new(
+                RuntimeErrorCode::InstanceStopped,
+                format!(
+                    "app instance {} has no active app package activation for generation {generation}",
+                    instance.id
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn running_instance(
         &self,
         context: &CallContext,
@@ -1725,67 +1994,19 @@ impl RuntimeState {
     ///
     /// The app, instance, plugin, activation generation and kernel scope are
     /// assigned or validated from live runtime state; no value supplied by Lua
-    /// is trusted beyond the identity strings the realm attached. A missing
-    /// or foreign identity, an app/instance mismatch, a stopped instance, a
-    /// closed scope or an inactive plugin activation fails closed with
-    /// [`RuntimeErrorCode::CapabilityDenied`].
+    /// is trusted beyond the identity strings the realm attached. The context
+    /// must carry an opaque activation generation token matching the live
+    /// published kernel generation, so a staged reload entry load or a stale
+    /// old-generation callback is rejected with
+    /// [`RuntimeErrorCode::CapabilityDenied`]. A missing or foreign identity, an
+    /// app/instance mismatch, a stopped instance, a closed scope or an inactive
+    /// plugin activation fails closed with the same code.
     pub(crate) fn resolve_caller_subject(
         &self,
         context: &CallContext,
     ) -> Result<(Arc<AppInstance>, CapabilitySubject), RuntimeError> {
-        let app_id = required_capability_identity(context.app_id(), "application")?;
-        let instance_id = required_capability_identity(context.instance_id(), "app instance")?;
-        let plugin_name = required_capability_identity(context.plugin_id(), "plugin")?;
-        let instance = lock(&self.instances)
-            .get(instance_id)
-            .cloned()
-            .ok_or_else(|| {
-                capability_denied(format!(
-                    "the caller app instance {instance_id} is not running"
-                ))
-            })?;
-        if instance.is_stopped() || instance.scope.is_closed() {
-            return Err(capability_denied(format!(
-                "app instance {instance_id} has stopped"
-            )));
-        }
-        if instance.app_factory().package().id().as_str() != app_id {
-            return Err(capability_denied(format!(
-                "the caller app `{app_id}` does not own app instance {instance_id}"
-            )));
-        }
-        let plugin_id = PluginId::from_string(plugin_name.to_owned());
-        let factory = instance.package_factory(&plugin_id).ok_or_else(|| {
-            capability_denied(format!(
-                "plugin {plugin_id} is not mounted in app instance {instance_id}"
-            ))
-        })?;
-        let handle = self
-            .kernel
-            .plugin_handle_in(instance.scope.id(), &plugin_id)
-            .ok_or_else(|| {
-                capability_denied(format!(
-                    "plugin {plugin_id} has no live activation in app instance {instance_id}"
-                ))
-            })?;
-        if handle.state() != PluginState::Active {
-            return Err(capability_denied(format!(
-                "plugin {plugin_id} is not active in app instance {instance_id}"
-            )));
-        }
-        let generation = handle.generation();
-        if factory
-            .active_runtime_for_generation(generation)
-            .filter(|runtime| runtime.plugin_id() == &plugin_id)
-            .is_none()
-        {
-            return Err(capability_denied(format!(
-                "plugin {plugin_id} generation {generation} is not active in app instance {instance_id}"
-            )));
-        }
-        let subject =
-            CapabilitySubject::from_call_context(context, generation, instance.scope.id())?;
-        Ok((instance, subject))
+        let binding = self.resolve_caller_binding(context)?;
+        Ok((binding.instance, binding.subject))
     }
 
     /// Resolves the live caller binding for one structured diagnostic log
@@ -1958,7 +2179,7 @@ pub(crate) struct AppInstance {
     pub(crate) jobs: Arc<JobCoordinator>,
     packages: Mutex<BTreeMap<PluginId, Arc<LuaPluginFactory>>>,
     mounted: Mutex<Vec<PluginId>>,
-    blocked_realms: Mutex<BTreeSet<PluginId>>,
+    blocked_realms: Arc<RealmBlockRegistry>,
     reload_lock: tokio::sync::Mutex<()>,
     stopped: AtomicBool,
     pub(crate) base_context: CallContext,
@@ -2004,24 +2225,21 @@ impl AppInstance {
             .collect()
     }
 
-    /// Marks one plugin realm as blocked in a synchronous service call.
+    /// Marks one plugin realm as blocked in a synchronous cross-realm wait.
     ///
-    /// While the realm owner thread waits for a cross-realm service callback,
-    /// a prompt-section collection or backend-hook chain must not enqueue a
-    /// callback onto that same blocked realm: that would deadlock both owner
-    /// threads. The returned guard clears the mark on drop.
-    pub(crate) fn block_realm(self: &Arc<Self>, plugin_id: &PluginId) -> BlockedRealmGuard {
-        let _inserted = lock(&self.blocked_realms).insert(plugin_id.clone());
-        BlockedRealmGuard {
-            instance: Arc::clone(self),
-            plugin_id: plugin_id.clone(),
-        }
+    /// While the realm owner thread waits for a cross-realm service,
+    /// prompt-section or backend-hook callback, another callback must not be
+    /// enqueued onto that same blocked realm: that would deadlock both owner
+    /// threads. The returned guard clears the mark on drop, including the
+    /// error, cancellation and panic paths.
+    pub(crate) fn block_realm(&self, plugin_id: &PluginId) -> BlockedRealmGuard {
+        self.blocked_realms.block(plugin_id)
     }
 
     /// Returns whether `plugin_id` is currently blocked in a synchronous
-    /// cross-realm service call.
+    /// cross-realm wait.
     pub(crate) fn realm_is_blocked(&self, plugin_id: &PluginId) -> bool {
-        lock(&self.blocked_realms).contains(plugin_id)
+        self.blocked_realms.is_blocked(plugin_id)
     }
 
     /// Returns every active package runtime mounted in this instance.
@@ -2081,15 +2299,44 @@ impl Drop for AppInstance {
     }
 }
 
-/// Clears one blocked-realm mark when a synchronous service call returns.
+/// Shared blocked-realm marks for one app instance.
+///
+/// Every package factory and Lua package runtime in an instance shares this
+/// registry so synchronous cross-realm waits in the dispatcher and event
+/// callback dispatch in the Lua plugin adapter observe the same marks.
+pub(crate) struct RealmBlockRegistry {
+    blocked: Mutex<BTreeSet<PluginId>>,
+}
+
+impl RealmBlockRegistry {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            blocked: Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    pub(crate) fn block(self: &Arc<Self>, plugin_id: &PluginId) -> BlockedRealmGuard {
+        let _inserted = lock(&self.blocked).insert(plugin_id.clone());
+        BlockedRealmGuard {
+            registry: Arc::clone(self),
+            plugin_id: plugin_id.clone(),
+        }
+    }
+
+    pub(crate) fn is_blocked(&self, plugin_id: &PluginId) -> bool {
+        lock(&self.blocked).contains(plugin_id)
+    }
+}
+
+/// Clears one blocked-realm mark when a synchronous cross-realm wait returns.
 pub(crate) struct BlockedRealmGuard {
-    instance: Arc<AppInstance>,
+    registry: Arc<RealmBlockRegistry>,
     plugin_id: PluginId,
 }
 
 impl Drop for BlockedRealmGuard {
     fn drop(&mut self) {
-        let _removed = lock(&self.instance.blocked_realms).remove(&self.plugin_id);
+        let _removed = lock(&self.registry.blocked).remove(&self.plugin_id);
     }
 }
 
@@ -2795,6 +3042,7 @@ impl RuntimeHandle {
                     "the app package assembly has no app package",
                 )
             })?;
+        let blocked_realms = RealmBlockRegistry::new();
         let ui = Arc::new(UiCoordinator::new(id.clone()));
         let interactions = Arc::new(InteractionCoordinator::new(
             id.clone(),
@@ -2817,7 +3065,8 @@ impl RuntimeHandle {
                 .with_ui_coordinator(Arc::clone(&ui), LuaPackageRole::App)
                 .with_interaction_coordinator(Arc::clone(&interactions))
                 .with_job_coordinator(Arc::clone(&jobs))
-                .with_capability_authority(Arc::clone(&state.capabilities)),
+                .with_capability_authority(Arc::clone(&state.capabilities))
+                .with_realm_blocks(Arc::clone(&blocked_realms)),
         );
         let instance = Arc::new(AppInstance {
             id: id.clone(),
@@ -2830,7 +3079,7 @@ impl RuntimeHandle {
             jobs,
             packages: Mutex::new(BTreeMap::new()),
             mounted: Mutex::new(Vec::new()),
-            blocked_realms: Mutex::new(BTreeSet::new()),
+            blocked_realms,
             reload_lock: tokio::sync::Mutex::new(()),
             stopped: AtomicBool::new(false),
             base_context,
@@ -2855,7 +3104,8 @@ impl RuntimeHandle {
                         )
                         .with_interaction_coordinator(Arc::clone(&instance.interactions))
                         .with_job_coordinator(Arc::clone(&instance.jobs))
-                        .with_capability_authority(Arc::clone(&state.capabilities)),
+                        .with_capability_authority(Arc::clone(&state.capabilities))
+                        .with_realm_blocks(Arc::clone(&instance.blocked_realms)),
                 )
             };
             instance.register_package(Arc::clone(&factory));
@@ -3036,17 +3286,21 @@ impl RuntimeHandle {
     /// duplicate providers, missing required services, self dependencies,
     /// required-service cycles and dropping a service a private plugin still
     /// requires are rejected with [`RuntimeErrorCode::ReloadRejected`] before
-    /// any state changes. Active app runs bound to the replaced generation are
-    /// cancelled first (their waiters observe [`RuntimeErrorCode::RunCancelled`],
-    /// pending interactions bound to the run are revoked) so an old realm
-    /// callback cannot hold the drain indefinitely.
+    /// any state changes. The kernel prepares the new activation while the old
+    /// generation still serves, and after publication succeeds the runtime
+    /// cancels active app runs bound to the replaced generation at that commit
+    /// boundary, before the old activation drains (their waiters observe
+    /// [`RuntimeErrorCode::RunCancelled`] and pending interactions bound to the
+    /// run are revoked), so an old realm callback cannot hold the drain
+    /// indefinitely. A failed or cancelled reload never reaches that boundary:
+    /// old-generation active runs and queued steer input stay untouched.
     ///
-    /// The kernel prepares the new activation while the old generation still
-    /// serves. Publication switches registrations, tools, events, prompt
+    /// Publication switches registrations, tools, events, prompt
     /// sections, hooks, UI claims, action tokens and assets atomically; the
     /// old generation's effects are drained so old jobs, interactions,
     /// capabilities, local UI assets and renders are revoked or discarded.
-    /// Failed loads keep the old generation active and serving. Reloading
+    /// Failed loads keep the old generation active and serving, and a failed
+    /// staged rollback revokes only its own activation generation. Reloading
     /// while another reload of the instance is in flight fails closed with
     /// [`RuntimeErrorCode::ReloadPending`]. On success the committed reload is
     /// recorded as a bounded `workflow_transition` fact on the instance's
@@ -3268,16 +3522,22 @@ impl RuntimeHandle {
         let new_factory = Arc::new(old_factory.reload_factory(package.clone()));
         let new_version = package.version().clone();
         let target_name = KernelName::from_string(target_id.as_str().to_owned());
-        let _cancelled = state.cancel_runs_where(|record| {
-            record.instance == *instance.id.as_name()
-                && record.plugin == target_name
-                && record.generation == old_generation
-        });
+        let cancel_state = Arc::clone(&state);
+        let cancel_instance = Arc::clone(&instance);
+        let cancel_target = target_name.clone();
         let kernel_outcome = match state
             .kernel
-            .reload_in(
+            .reload_in_with_commit_hook(
                 instance.scope.id(),
                 Arc::clone(&new_factory) as Arc<dyn PluginFactory>,
+                move |handle, _previous_generation| {
+                    let new_generation = handle.generation();
+                    let _cancelled = cancel_state.cancel_runs_where(|record| {
+                        record.instance == *cancel_instance.id.as_name()
+                            && record.plugin == cancel_target
+                            && record.generation != new_generation
+                    });
+                },
             )
             .await
         {
@@ -3350,11 +3610,22 @@ impl RuntimeHandle {
     /// abort, explicit unregistration and host capability revocation all
     /// revoke the registration and any handle already issued for it.
     ///
+    /// Registration is atomic with activation lifecycle validation: the
+    /// coordinator holds its asset lifecycle lock while it revalidates that the
+    /// exact plugin activation generation is still live and then inserts the
+    /// asset. A concurrent reload, unload, stop or capability revocation
+    /// therefore either fails this registration without inserting anything or
+    /// waits and revokes the inserted generation asset, so a stale generation
+    /// can never leave an unrevocable asset or leak the per-instance live
+    /// capacity.
+    ///
     /// # Errors
     ///
     /// Returns the lifecycle and activation errors of
-    /// [`RuntimeHandle::capability_subject`] and
-    /// [`RuntimeErrorCode::UiAssetInvalid`] for a rejected registration.
+    /// [`RuntimeHandle::capability_subject`],
+    /// [`RuntimeErrorCode::CapabilityDenied`] when the activation generation
+    /// changes while registering, and [`RuntimeErrorCode::UiAssetInvalid`] for
+    /// a rejected registration.
     pub fn register_local_ui_asset(
         &self,
         instance: &AppInstanceId,
@@ -3363,14 +3634,24 @@ impl RuntimeHandle {
         pixels: UiAssetPixels,
     ) -> Result<UiAssetId, RuntimeError> {
         let (instance, subject) = self.inner.state.resolve_plugin_subject(instance, plugin)?;
-        instance.ui.assets().register(
-            &instance.id,
-            subject.scope_id(),
-            subject.plugin_id(),
-            subject.generation(),
-            name,
-            pixels,
-        )
+        let state = Arc::clone(&self.inner.state);
+        let instance_id = instance.id.clone();
+        let expected_scope = subject.scope_id();
+        let expected_plugin = subject.plugin_id().clone();
+        let expected_generation = subject.generation();
+        instance.ui.register_asset(name, pixels, move || {
+            let (_live_instance, live) =
+                state.resolve_plugin_subject(&instance_id, expected_plugin.as_str())?;
+            if live.scope_id() != expected_scope
+                || live.plugin_id() != &expected_plugin
+                || live.generation() != expected_generation
+            {
+                return Err(capability_denied(format!(
+                    "plugin {expected_plugin} activation generation {expected_generation} changed while registering a local UI asset"
+                )));
+            }
+            Ok((live.scope_id(), live.plugin_id().clone(), live.generation()))
+        })
     }
 
     /// Removes one named local UI asset from a live plugin activation.
@@ -3417,6 +3698,32 @@ impl RuntimeHandle {
             return Err(instance_stopped(&instance));
         }
         Ok(instance.ui.snapshot())
+    }
+
+    /// Returns the recorded render-failure diagnostics of one live app instance.
+    ///
+    /// A failed view render keeps the last committed tree and does not advance
+    /// the snapshot revision, and a successful `dispatch_ui_action` still
+    /// returns `Ok(())` because its Lua effect committed. Frontends use this
+    /// method after an action to distinguish a committed re-render from a
+    /// failed render and release pending interaction guards instead of
+    /// stranding controls. Diagnostics stay recorded until a render succeeds,
+    /// the contribution is replaced or removed, or the instance stops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeErrorCode::InstanceNotFound`] when the instance is not
+    /// registered and [`RuntimeErrorCode::InstanceStopped`] when it still has a
+    /// record but has stopped.
+    pub fn ui_render_failures(
+        &self,
+        instance: &AppInstanceId,
+    ) -> Result<Vec<crate::ui::UiRenderFailure>, RuntimeError> {
+        let instance = self.instance(instance)?;
+        if instance.is_stopped() {
+            return Err(instance_stopped(&instance));
+        }
+        Ok(instance.ui.scheduler().render_failures())
     }
 
     /// Waits for a committed snapshot whose revision differs from
@@ -3479,13 +3786,17 @@ impl RuntimeHandle {
     /// the package runtime's exact active generation and the registered view
     /// action callback. Only after every check succeeds is the Lua action
     /// invoked on its realm owner thread with a [`CallContext`] carrying the
-    /// app, instance and plugin identity; the request payload becomes the
-    /// callback arguments.
+    /// app, instance, plugin and exact activation generation identity; the
+    /// request payload becomes the callback arguments.
     ///
     /// Forged, unknown, revoked, cross-instance, wrong-scope, stale-revision,
-    /// stopped-instance, inactive-plugin and missing-action tokens are rejected
-    /// with [`RuntimeErrorCode::UiActionRejected`] before any Lua callback runs.
-    /// A failure raised while invoking an authorized callback maps to
+    /// stopped-instance, inactive-plugin, missing-action and invalid-payload
+    /// tokens are rejected with [`RuntimeErrorCode::UiActionRejected`] before
+    /// any Lua callback runs. The action payload is validated iteratively
+    /// against the runtime [`ValueLimits`] depth, item, string, whole-value
+    /// and finiteness bounds before the realm is touched, so an oversized,
+    /// over-deep or non-finite payload can never reach Lua. A failure raised
+    /// while invoking an authorized callback maps to
     /// [`RuntimeErrorCode::UiActionFailed`]. After a successful action the
     /// target view is marked dirty, rendered on its realm owner thread and
     /// published as a new snapshot revision before this call returns; every
@@ -3496,11 +3807,11 @@ impl RuntimeHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeErrorCode::UiActionRejected`] for authorization
-    /// failures, [`RuntimeErrorCode::UiActionFailed`] when the authorized Lua
-    /// action callback fails, and [`RuntimeErrorCode::InstanceStopped`] when
-    /// the instance stops while the authorized callback or its re-render is
-    /// running.
+    /// Returns [`RuntimeErrorCode::UiActionRejected`] for authorization or
+    /// payload validation failures, [`RuntimeErrorCode::UiActionFailed`] when
+    /// the authorized Lua action callback fails, and
+    /// [`RuntimeErrorCode::InstanceStopped`] when the instance stops while the
+    /// authorized callback or its re-render is running.
     pub async fn dispatch_ui_action(&self, request: UiActionRequest) -> Result<(), RuntimeError> {
         let token = request.token();
         let instance = self
@@ -3576,8 +3887,16 @@ impl RuntimeHandle {
             .base_context
             .clone()
             .with_plugin(binding.plugin_id().as_str())
+            .with_activation_generation(activation_generation_token(binding.generation()))
             .with_cancellation(Cancellation::new());
         let values = request.into_values();
+        if let Err(error) = values.validate(&self.inner.state.value_limits) {
+            return Err(ui_action_rejected(format!(
+                "the UI action payload is invalid: [{}] {}",
+                error.code(),
+                error.message()
+            )));
+        }
         match runtime
             .invoke_ui_action(view_id, action, values, &context)
             .await
@@ -3661,6 +3980,24 @@ impl RuntimeHandle {
         command: impl Into<String>,
         input: HostValue,
     ) -> Result<RunHandle, RuntimeError> {
+        self.start_run_with_observation(instance, command, input, |_| {})
+    }
+
+    /// Starts one run and invokes `observe` after initial validation but before
+    /// the runs lock inserts the record.
+    ///
+    /// Production calls use a no-op observer. Unit tests use the seam to make
+    /// the stop-versus-start interleaving deterministic without polling.
+    fn start_run_with_observation<F>(
+        &self,
+        instance: &AppInstanceId,
+        command: impl Into<String>,
+        input: HostValue,
+        observe: F,
+    ) -> Result<RunHandle, RuntimeError>
+    where
+        F: FnOnce(&RunId),
+    {
         let instance = self.instance(instance)?;
         if instance.is_stopped() {
             return Err(RuntimeError::new(
@@ -3696,6 +4033,7 @@ impl RuntimeHandle {
         }
         let run_generation = app_runtime.generation();
         let run_id = self.inner.state.allocate_run();
+        observe(&run_id);
         let cancellation = Cancellation::new();
         let events = Arc::new(RunEventStream::new(
             run_id.clone(),
@@ -3704,6 +4042,16 @@ impl RuntimeHandle {
         ));
         {
             let mut runs = lock(&self.inner.state.runs);
+            // Revalidate the live instance and generation under the runs lock:
+            // a concurrent stop scan either observes the inserted record and
+            // cancels it or this fence sees the stopped instance first, and a
+            // successful reload commit rejects a stale old generation here.
+            self.inner.state.run_start_generation_live(
+                &instance,
+                &app_plugin,
+                run_generation,
+                &app_runtime,
+            )?;
             // Record the `Running` transition before the run becomes reachable
             // under the runs lock. A failed durable append rolls the run start
             // back cleanly: no active record and no handle exist, and the
@@ -3733,6 +4081,7 @@ impl RuntimeHandle {
             .clone()
             .with_run(run_id.as_str())
             .with_plugin(app_plugin.as_str())
+            .with_activation_generation(activation_generation_token(app_runtime.generation()))
             .with_cancellation(cancellation.clone());
         let command = command.into();
         let realm_future = app_runtime.invoke_command(&command, input, &context);
@@ -4010,15 +4359,15 @@ impl RuntimeHandle {
     /// Registers one generic pending interaction request for a live caller.
     ///
     /// The caller [`CallContext`] supplies the app package, app instance,
-    /// plugin and optional run identities. The runtime resolves the live app
-    /// instance, verifies that the caller's app package owns it, that the
-    /// plugin activation is currently `Active` in the instance scope and that
-    /// the package runtime's exact generation is active, and that any run
+    /// plugin, optional run identity and activation generation token. The
+    /// runtime resolves the live app instance, verifies that the caller's app
+    /// package owns it, that the plugin activation is currently `Active` in the
+    /// instance scope and that the package runtime's exact generation is active
+    /// and matches the context activation generation token, and that any run
     /// binding names an active `Running` run owned by that instance, either by
     /// the calling plugin or by the app package while the caller is an active
-    /// app-private plugin of the same instance. The activation generation and
-    /// kernel scope are assigned by the
-    /// runtime, never by the caller. The prompt's title and body are bounded by
+    /// app-private plugin of the same instance. The kernel scope is assigned by
+    /// the runtime, never by the caller. The prompt's title and body are bounded by
     /// [`InteractionPrompt`], its payload is validated against the runtime
     /// value limits, and the instance pending table enforces its bounded
     /// capacity (default [`Runtime::DEFAULT_INTERACTION_CAPACITY`], configurable
@@ -4374,6 +4723,24 @@ impl RuntimeHandle {
     }
 
     /// Calls a Lua service provided in one app instance's scope.
+    ///
+    /// This host entry point acts as the app package activation of `instance`:
+    /// the service callback executes with the provider's activation identity so
+    /// its UI view ownership, logging and job/interaction binding stay bound to
+    /// the provider generation, while host capability checks and rechecks
+    /// evaluate the app package activation's own host-approved grants through a
+    /// delegated [`CallPrincipal`]. The provider's broader grants are never
+    /// added implicitly, and the provider must declare the invoked service in
+    /// its kernel descriptor (the kernel scope resolves only published service
+    /// registrations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeErrorCode::InstanceNotFound`] or
+    /// [`RuntimeErrorCode::InstanceStopped`] when the instance is not live, the
+    /// kernel service-resolution errors when the service is absent or revoked,
+    /// [`RuntimeErrorCode::CapabilityDenied`] when the app package activation
+    /// is not live, and the callback's structured Lua failure when it fails.
     pub async fn call_service(
         &self,
         instance: &AppInstanceId,
@@ -4381,18 +4748,41 @@ impl RuntimeHandle {
         arguments: HostValue,
     ) -> Result<HostValue, RuntimeError> {
         let instance = self.instance(instance)?;
-        if instance.is_stopped() {
+        if instance.is_stopped() || instance.scope.is_closed() {
             return Err(RuntimeError::new(
                 RuntimeErrorCode::InstanceStopped,
                 format!("app instance {} has stopped", instance.id),
             ));
         }
+        let app_plugin_id = instance.app_factory().package().id().clone();
+        let (_instance, caller_subject) = self
+            .inner
+            .state
+            .resolve_plugin_subject(&instance.id, app_plugin_id.as_str())?;
+        let caller_context = instance
+            .base_context
+            .clone()
+            .with_plugin(app_plugin_id.as_str())
+            .with_activation_generation(activation_generation_token(caller_subject.generation()))
+            .with_cancellation(Cancellation::new());
         let key = ServiceKey::<dyn LuaService>::from_name(service.into());
         let resolved = instance.scope.resolve_leased(key)?;
-        let mut context = instance.base_context.clone();
-        if let Some(plugin_id) = instance.plugin_for_generation(resolved.lease().generation()) {
-            context = context.with_plugin(plugin_id.as_str());
-        }
+        let generation = resolved.lease().generation();
+        let provider = instance.plugin_for_generation(generation).ok_or_else(|| {
+            RuntimeError::new(
+                RuntimeErrorCode::LuaFailed,
+                format!(
+                    "[SERVICE_REJECTED] service generation {generation} has no active provider plugin"
+                ),
+            )
+        })?;
+        let context = service_callee_context(
+            &instance,
+            &provider,
+            generation,
+            &caller_subject,
+            &caller_context,
+        );
         Ok(resolved.call(arguments, &context).await?)
     }
 
@@ -4433,10 +4823,16 @@ impl RuntimeHandle {
                 format!("app instance {} has stopped", instance.id),
             ));
         }
+        let app_plugin_id = instance.app_factory().package().id().clone();
+        let (_instance, subject) = self
+            .inner
+            .state
+            .resolve_plugin_subject(&instance.id, app_plugin_id.as_str())?;
         let context = instance
             .base_context
             .clone()
-            .with_plugin(instance.app_factory().package().id().as_str())
+            .with_plugin(app_plugin_id.as_str())
+            .with_activation_generation(activation_generation_token(subject.generation()))
             .with_cancellation(Cancellation::new());
         self.dispatch_tool_call(instance, &context, name, arguments)
             .await
@@ -4446,11 +4842,12 @@ impl RuntimeHandle {
     /// caller context.
     ///
     /// The target `instance` must be the same app instance named by `context`.
-    /// The caller [`CallContext`] names the app package, app instance and
-    /// plugin activation whose runtime-resolved subject is checked for a
-    /// host-approved `ToolCall` grant. Generation and kernel scope are assigned
-    /// by the runtime from the live activation; a missing, foreign, stopped or
-    /// inactive identity fails closed with
+    /// The caller [`CallContext`] names the app package, app instance, plugin
+    /// activation and activation generation token whose runtime-resolved subject
+    /// is checked for a host-approved `ToolCall` grant. Kernel scope is assigned
+    /// by the runtime from the live activation; the activation generation token
+    /// must match the live published generation, and a missing, foreign, staged,
+    /// stale, stopped or inactive identity fails closed with
     /// [`RuntimeErrorCode::CapabilityDenied`] before any Lua callback runs.
     /// The context cancellation token is observed before dispatch and before a
     /// result is published.
@@ -5217,6 +5614,7 @@ async fn render_lua_view(
         .base_context
         .clone()
         .with_plugin(target.plugin_id().as_str())
+        .with_activation_generation(activation_generation_token(target.generation()))
         .with_cancellation(Cancellation::new());
     runtime
         .render_view(target.view_id(), context_values, &context)
@@ -5296,6 +5694,51 @@ fn required_capability_identity<'a>(
             "a capability check requires a caller {kind} identity"
         ))),
     }
+}
+
+/// Encodes one activation generation as the opaque text attached to a
+/// [`CallContext`]. The runtime owns and compares this spelling; Lua never
+/// sees or supplies it.
+pub(crate) fn activation_generation_token(generation: Generation) -> String {
+    generation.to_string()
+}
+
+/// Builds the delegated [`CallPrincipal`] the runtime attaches to a callee
+/// callback for one original caller subject.
+pub(crate) fn call_principal_from_subject(subject: &CapabilitySubject) -> CallPrincipal {
+    CallPrincipal::new(
+        subject.app_id().as_str(),
+        subject.instance_id().as_str(),
+        subject.plugin_id().as_str(),
+        activation_generation_token(subject.generation()),
+        subject.scope_id().to_string(),
+    )
+}
+
+/// Builds the Rust-owned callee context for one cross-realm Lua service call.
+///
+/// The context names the provider activation for lifecycle, UI ownership,
+/// logging, interaction and job binding, carries the caller run identity and
+/// cancellation token, and attaches the original caller subject as the
+/// delegated capability principal so the provider's own grants are never used
+/// for capability checks.
+pub(crate) fn service_callee_context(
+    instance: &AppInstance,
+    provider: &PluginId,
+    provider_generation: Generation,
+    delegation: &CapabilitySubject,
+    caller_context: &CallContext,
+) -> CallContext {
+    let mut context = instance
+        .base_context
+        .clone()
+        .with_plugin(provider.as_str())
+        .with_activation_generation(activation_generation_token(provider_generation))
+        .with_delegated_principal(call_principal_from_subject(delegation));
+    if let Some(run_id) = caller_context.run_id() {
+        context = context.with_run(run_id);
+    }
+    context.with_cancellation(caller_context.cancellation().clone())
 }
 
 #[cfg(test)]
@@ -6320,10 +6763,15 @@ end)
             "start_app",
         );
         let instance = registered_instance(&state, &instance_id);
+        let subject = expect_ok(
+            runtime.capability_subject(&instance_id, "lua.interaction-abort"),
+            "app subject",
+        );
         let context = CallContext::new()
             .with_app("lua.interaction-abort")
             .with_instance(instance_id.as_str())
-            .with_plugin("lua.interaction-abort");
+            .with_plugin("lua.interaction-abort")
+            .with_activation_generation(activation_generation_token(subject.generation()));
         let prompt = expect_ok(
             InteractionPrompt::new(InteractionKind::Approval, "Abort approval", HostValue::Null),
             "interaction prompt",
@@ -6514,6 +6962,60 @@ end)
             let runtime = Runtime::new(Provider::new(Arc::new(generator)));
             drop(runtime);
         });
+    }
+
+    #[test]
+    fn dropping_the_last_runtime_handle_on_the_host_executor_does_not_self_join() {
+        let runtime = Runtime::without_provider();
+        let handle = runtime.handle();
+        let session = current_thread_session();
+        let instance = match session
+            .block_on(handle.start_app(simple_app("lua.executor.self-drop"), Vec::new()))
+        {
+            Ok(instance) => instance,
+            Err(error) => panic!("the self-drop app did not start: {error}"),
+        };
+        let executor_finished = handle.inner.state.host.finished();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let job_handle = handle.clone();
+        let spec = match JobSpec::new("self-drop", HostValue::Null) {
+            Ok(spec) => spec,
+            Err(error) => panic!("the self-drop job spec must be valid: {error}"),
+        };
+        let _job = match handle.submit_job(
+            &instance,
+            "lua.executor.self-drop",
+            spec,
+            move |_context, _input| {
+                Box::pin(async move {
+                    let _released = release_rx.await;
+                    drop(job_handle);
+                    let _sent = done_tx.send(());
+                    Ok(HostValue::Null)
+                })
+            },
+        ) {
+            Ok(job) => job,
+            Err(error) => panic!("the self-drop job was not accepted: {error}"),
+        };
+        drop(handle);
+        drop(runtime);
+        let _released = release_tx.send(());
+        match done_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(error) => {
+                panic!("dropping the last runtime handle on the executor thread hung: {error}")
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !executor_finished.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the detached executor thread never finished teardown"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -8926,10 +9428,15 @@ end)
         );
         assert_eq!(error.code(), LuaHostErrorCode::UiAssetRejected);
 
+        let subject = expect_ok(
+            runtime.capability_subject(&first_id, "lua.ui.asset.first"),
+            "asset app subject",
+        );
         let valid = CallContext::new()
             .with_app("lua.ui.asset.first")
             .with_instance(first_id.as_str())
-            .with_plugin("lua.ui.asset.first");
+            .with_plugin("lua.ui.asset.first")
+            .with_activation_generation(activation_generation_token(subject.generation()));
         let undeclared = expect_err(
             dispatcher.resolve_ui_asset("logo", &valid),
             "asset lookup without a declared LocalAsset capability",
@@ -9266,5 +9773,62 @@ end)
         let second_run = state.allocate_run();
         assert_ne!(first_run, second_run);
         assert!(first_run.as_str().starts_with("freya.run."));
+    }
+
+    #[test]
+    fn stop_app_wins_a_race_with_an_in_flight_start_run_and_leaves_no_run_record() {
+        let runtime = test_runtime();
+        let session = current_thread_session();
+        let handle = runtime.handle();
+        let instance = match session
+            .block_on(handle.start_app(simple_app("lua.race.start-stop"), Vec::new()))
+        {
+            Ok(instance) => instance,
+            Err(error) => panic!("the race test app did not start: {error}"),
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let run_handle = handle.clone();
+        let run_instance = instance.clone();
+        let starter = std::thread::spawn(move || {
+            run_handle
+                .start_run_with_observation(&run_instance, "run", HostValue::Null, move |run_id| {
+                    let _sent = entered_tx.send(run_id.clone());
+                    let _resumed = resume_rx.recv_timeout(Duration::from_secs(10));
+                })
+                .map(|_handle| ())
+        });
+        let run_id = match entered_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(run_id) => run_id,
+            Err(error) => panic!("start_run never reached the interleaving seam: {error}"),
+        };
+        match session.block_on(handle.stop_app(&instance)) {
+            Ok(_report) => {}
+            Err(error) => panic!("stop_app failed: {error}"),
+        }
+        let _resumed = resume_tx.send(());
+        let start_result = match starter.join() {
+            Ok(result) => result,
+            Err(_) => panic!("the start_run thread panicked"),
+        };
+        let error = match start_result {
+            Err(error) => error,
+            Ok(()) => panic!("a start_run that lost the race must be rejected"),
+        };
+        assert_eq!(error.code(), RuntimeErrorCode::InstanceStopped);
+        assert!(!handle.is_run_active(&run_id));
+        let stream = match RuntimeHandle::run_event_stream(&run_id) {
+            Ok(stream) => stream,
+            Err(error) => panic!("the run stream identity must be valid: {error}"),
+        };
+        assert_eq!(
+            handle
+                .inner
+                .state
+                .event_log
+                .latest_sequence(&instance, &stream),
+            None,
+            "a stopped instance must have no durable Running fact for the rejected run"
+        );
     }
 }

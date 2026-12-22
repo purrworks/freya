@@ -159,6 +159,15 @@ impl UiAssetPixels {
         &self.rgba
     }
 
+    /// Returns a shared handle to the same bounded RGBA8 pixel buffer.
+    ///
+    /// Cloning the handle is constant-time and never copies pixel data, so a
+    /// frontend can map an asset into a GPU/display handle without reallocating
+    /// the buffer on every snapshot render.
+    pub fn shared_rgba(&self) -> Arc<[u8]> {
+        Arc::clone(&self.rgba)
+    }
+
     /// Returns the RGBA8 byte length.
     pub fn byte_len(&self) -> usize {
         self.rgba.len()
@@ -200,6 +209,12 @@ impl UiAsset {
     /// Returns the bounded row-major straight-alpha sRGB RGBA8 bytes.
     pub fn rgba(&self) -> &[u8] {
         self.pixels.rgba()
+    }
+
+    /// Returns a shared handle to this asset's RGBA8 pixel buffer without
+    /// copying its bytes.
+    pub fn shared_rgba(&self) -> Arc<[u8]> {
+        self.pixels.shared_rgba()
     }
 
     /// Returns the RGBA8 byte length.
@@ -501,6 +516,10 @@ mod tests {
         assert_eq!(valid.height(), 2);
         assert_eq!(valid.byte_len(), 16);
         assert_eq!(valid.rgba(), &[7; 16]);
+        let shared = valid.shared_rgba();
+        assert!(Arc::ptr_eq(&shared, &valid.clone().shared_rgba()));
+        let asset = UiAsset::from_pixels(UiAssetId::allocate(), valid);
+        assert!(Arc::ptr_eq(&shared, &asset.shared_rgba()));
         assert_eq!(MAX_UI_ASSET_RGBA_BYTES, 16 * 1024 * 1024);
     }
 

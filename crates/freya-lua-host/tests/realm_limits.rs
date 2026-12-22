@@ -6,8 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use freya_lua_host::{
-    CallContext, HostDispatcher, HostLlmRequest, HostLlmResponse, HostValue, LuaHost, LuaHostError,
-    LuaHostErrorCode, RealmLimits,
+    CallContext, HostContinuation, HostDispatcher, HostLlmRequest, HostLlmResponse, HostValue,
+    LuaHost, LuaHostError, LuaHostErrorCode, PackageSource, RealmLimits, ValueLimits,
 };
 
 use common::{block_on, expect_err, expect_ok, test_dispatcher};
@@ -40,8 +40,13 @@ fn a_realm_evaluates_a_chunk_in_its_owner_thread() {
     assert!(realm.is_closed());
 }
 
+// App Managed realms hide the ambient `coroutine` library, so this test
+// proves the hidden-library policy and realm availability. The global Lua
+// instruction hook over Lua-created coroutine threads is covered separately by
+// the raw-Lua unit test in `freya-lua-host/src/realm.rs` and by the Host
+// Trusted `RealmHandle` test in `tests/trust_modes.rs`.
 #[test]
-fn a_coroutine_cannot_bypass_the_instruction_hook_or_wedge_the_realm() {
+fn app_managed_realm_hides_the_ambient_coroutine_library_and_stays_available() {
     let host = host_with(RealmLimits::default());
     let realm = expect_ok(host.start_realm());
 
@@ -331,6 +336,46 @@ fn a_memory_limit_terminates_the_realm_and_another_realm_works() {
 }
 
 #[test]
+fn a_lua_memory_failure_during_value_conversion_reports_memory_limit() {
+    let limits = RealmLimits {
+        max_memory_bytes: 2 * 1024 * 1024,
+        max_instructions: 100_000_000,
+        value_limits: ValueLimits {
+            max_string_bytes: 4 * 1024 * 1024,
+            max_total_string_bytes: 8 * 1024 * 1024,
+            ..ValueLimits::default()
+        },
+        ..RealmLimits::default()
+    };
+    let host = host_with(limits);
+    let realm = expect_ok(host.start_realm());
+    let registrations = expect_ok(block_on(realm.load(
+        &PackageSource::inline(
+            "freya.app.command('echo', function(arguments) return { size = #arguments } end)",
+            "@test/memory-conversion.lua",
+        ),
+        CallContext::new(),
+    )));
+    let error = expect_err(block_on(realm.call_callback(
+        registrations.commands[0].callback,
+        HostValue::String("a".repeat(3 * 1024 * 1024)),
+        CallContext::new(),
+    )));
+    assert_eq!(error.code(), LuaHostErrorCode::MemoryLimit);
+    assert!(realm.is_failed());
+    realm.shutdown();
+
+    let other = expect_ok(host.start_realm());
+    let value = expect_ok(block_on(other.eval(
+        "return 3",
+        "@test/memory-conversion/other",
+        CallContext::new(),
+    )));
+    assert_eq!(value, HostValue::Integer(3));
+    other.shutdown();
+}
+
+#[test]
 fn app_managed_realms_hide_ambient_library_doors() {
     let host = LuaHost::new(test_dispatcher());
     let realm = expect_ok(host.start_realm());
@@ -394,5 +439,115 @@ fn app_managed_realms_keep_the_allowed_library_extensions() {
             HostValue::Integer(2),
         ])
     );
+    realm.shutdown();
+}
+
+struct WakeDispatcher {
+    gate: Arc<Gate>,
+    timer: Arc<Mutex<Option<HostContinuation>>>,
+}
+
+impl HostDispatcher for WakeDispatcher {
+    fn generate(
+        &self,
+        _request: HostLlmRequest,
+        _context: &CallContext,
+    ) -> Result<HostLlmResponse, LuaHostError> {
+        Err(LuaHostError::new(
+            LuaHostErrorCode::HostUnavailable,
+            "the wake test dispatcher has no model provider",
+        ))
+    }
+
+    fn invoke_tool(
+        &self,
+        _name: &str,
+        _arguments: &HostValue,
+        _context: &CallContext,
+    ) -> Result<HostValue, LuaHostError> {
+        self.gate.enter_and_wait();
+        Ok(HostValue::Null)
+    }
+
+    fn schedule_timer(
+        &self,
+        _delay_ms: u64,
+        continuation: HostContinuation,
+        _context: &CallContext,
+    ) -> Result<(), LuaHostError> {
+        *lock_gate(&self.timer) = Some(continuation);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_full_queue_wake_with_release_backlog_resumes_a_sleeping_task() {
+    let gate = Arc::new(Gate::new());
+    let timer = Arc::new(Mutex::new(None));
+    let dispatcher: Arc<dyn HostDispatcher> = Arc::new(WakeDispatcher {
+        gate: Arc::clone(&gate),
+        timer: Arc::clone(&timer),
+    });
+    let limits = RealmLimits {
+        queue_capacity: 2,
+        ..RealmLimits::default()
+    };
+    let host = expect_ok(LuaHost::with_limits(dispatcher, limits));
+    let realm = expect_ok(host.start_realm());
+    expect_ok(block_on(realm.eval(
+        r#"
+        woke = false
+        freya.async.spawn(function()
+            freya.async.sleep(5)
+            woke = true
+        end)
+        return true
+        "#,
+        "@test/wake-spawn",
+        CallContext::new(),
+    )));
+    let continuation = lock_gate(&timer)
+        .take()
+        .unwrap_or_else(|| panic!("the sleeping task never registered a timer"));
+
+    let blocked_realm = realm.clone();
+    let worker = std::thread::spawn(move || {
+        block_on(blocked_realm.eval(
+            "freya.tools.invoke('gate', {})",
+            "@test/wake-gate",
+            CallContext::new(),
+        ))
+    });
+    assert!(
+        gate.wait_until_entered(),
+        "the realm never entered the blocking host operation"
+    );
+    expect_ok(realm.release_callback(101));
+    expect_ok(realm.release_callback(102));
+    assert!(
+        continuation.complete(HostValue::Null),
+        "the timer completion must settle the sleeping task"
+    );
+
+    gate.release();
+    expect_ok(
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("gate worker panicked")),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match block_on(realm.eval("return woke", "@test/wake-check", CallContext::new())) {
+            Ok(HostValue::Bool(true)) => break,
+            Ok(_) => {}
+            Err(error) if error.code() == LuaHostErrorCode::QueueFull => {}
+            Err(error) => panic!("wake check failed: {error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the host completion wake was lost behind the release backlog"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     realm.shutdown();
 }

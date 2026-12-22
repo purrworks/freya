@@ -65,7 +65,7 @@ fn request(lua: &Lua, state: &Arc<SdkState>, args: MultiValue) -> Result<Value, 
     ensure_not_cancelled(&context, label)?;
     if response.len() > MAX_NETWORK_RESPONSE_BYTES {
         return Err(LuaHostError::new(
-            LuaHostErrorCode::HostFailed,
+            LuaHostErrorCode::NetworkRejected,
             format!("the network response exceeds the {MAX_NETWORK_RESPONSE_BYTES} byte limit"),
         ));
     }

@@ -290,10 +290,17 @@ impl TaskRuntime {
     }
 
     /// Requests cancellation of one task.
+    ///
+    /// Cancelling a task also cancels the cancellation token captured in its
+    /// [`CallContext`], so an in-flight host task (an approval interaction,
+    /// job wait or event emission) observes the cancellation and releases its
+    /// pending host resources instead of waiting for lifecycle revocation.
     pub(crate) fn cancel(&self, cell: &Arc<TaskCell>) -> bool {
         let task_id = cell.id;
         let mut wait_cleanup = None;
         let mut finish_pending = false;
+        let mut cancel_only = false;
+        let context;
         {
             let mut tasks = lock(&self.tasks);
             let Some(entry) = tasks.get_mut(&task_id) else {
@@ -306,12 +313,13 @@ impl TaskRuntime {
                 }
                 cell_state.cancel_requested = true;
             }
+            context = entry.context.clone();
             match std::mem::replace(&mut entry.state, TaskRunState::Running) {
                 TaskRunState::Pending => {
                     finish_pending = true;
                 }
                 TaskRunState::Running => {
-                    return true;
+                    cancel_only = true;
                 }
                 TaskRunState::Waiting => {
                     wait_cleanup = entry.wait.take();
@@ -326,6 +334,10 @@ impl TaskRuntime {
                     self.schedule(entry, task_id);
                 }
             }
+        }
+        context.cancellation().cancel();
+        if cancel_only {
+            return true;
         }
         if finish_pending {
             self.finish_task(task_id, TaskOutcome::Cancelled);
@@ -936,40 +948,54 @@ impl TaskRuntime {
 
     /// Cancels every task created at or after `mark` after a failed load.
     pub(crate) fn rollback_from(&self, mark: TaskId) {
-        let mut tasks = lock(&self.tasks);
-        let ids = tasks
-            .keys()
-            .copied()
-            .filter(|id| *id >= mark)
-            .collect::<Vec<_>>();
-        for id in ids {
-            if let Some(entry) = tasks.remove(&id) {
-                if let Some(TaskWait::Host { continuation, .. }) = &entry.wait {
-                    continuation.close_for_shutdown();
-                }
-                let mut cell_state = lock(&entry.cell.state);
-                if cell_state.outcome.is_none() {
-                    cell_state.status = TaskStatus::Cancelled;
-                    cell_state.outcome = Some(TaskOutcome::Cancelled);
+        let mut contexts = Vec::new();
+        {
+            let mut tasks = lock(&self.tasks);
+            let ids = tasks
+                .keys()
+                .copied()
+                .filter(|id| *id >= mark)
+                .collect::<Vec<_>>();
+            for id in ids {
+                if let Some(entry) = tasks.remove(&id) {
+                    if let Some(TaskWait::Host { continuation, .. }) = &entry.wait {
+                        continuation.close_for_shutdown();
+                    }
+                    contexts.push(entry.context);
+                    let mut cell_state = lock(&entry.cell.state);
+                    if cell_state.outcome.is_none() {
+                        cell_state.status = TaskStatus::Cancelled;
+                        cell_state.outcome = Some(TaskOutcome::Cancelled);
+                    }
                 }
             }
+            let mut ready = lock(&self.ready);
+            ready.retain(|id| *id < mark);
         }
-        let mut ready = lock(&self.ready);
-        ready.retain(|id| *id < mark);
+        for context in contexts {
+            context.cancellation().cancel();
+        }
     }
 
     /// Cancels every pending continuation and drops all task state.
     pub(crate) fn shutdown(&self) {
-        let mut tasks = lock(&self.tasks);
-        for entry in tasks.values() {
-            if let Some(TaskWait::Host { continuation, .. }) = &entry.wait {
-                continuation.close_for_shutdown();
+        let mut contexts = Vec::new();
+        {
+            let mut tasks = lock(&self.tasks);
+            for entry in tasks.values() {
+                if let Some(TaskWait::Host { continuation, .. }) = &entry.wait {
+                    continuation.close_for_shutdown();
+                }
+                contexts.push(entry.context.clone());
             }
+            tasks.clear();
+            lock(&self.ready).clear();
+            lock(&self.current).take();
+            self.wake.clear();
         }
-        tasks.clear();
-        lock(&self.ready).clear();
-        lock(&self.current).take();
-        self.wake.clear();
+        for context in contexts {
+            context.cancellation().cancel();
+        }
     }
 }
 

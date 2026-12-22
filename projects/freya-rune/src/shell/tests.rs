@@ -102,6 +102,7 @@ struct BackendState {
     stop_error: Option<RuntimeError>,
     start_gate: Option<Gate>,
     stop_gate: Option<Gate>,
+    action_gate: Option<Gate>,
     next_instance: u64,
     run_starts: Vec<(AppInstanceId, String, HostValue)>,
     run_steers: Vec<RunSteerRequest>,
@@ -131,6 +132,7 @@ impl Default for BackendState {
             stop_error: None,
             start_gate: None,
             stop_gate: None,
+            action_gate: None,
             next_instance: 1,
             run_starts: Vec::new(),
             run_steers: Vec::new(),
@@ -165,6 +167,10 @@ impl TestBackend {
 
     fn set_action_error(&self, error: Option<RuntimeError>) {
         lock(&self.state).action_error = error;
+    }
+
+    fn set_action_gate(&self, gate: Option<Gate>) {
+        lock(&self.state).action_gate = gate;
     }
 
     fn set_interaction_error(&self, error: Option<RuntimeError>) {
@@ -613,12 +619,15 @@ impl BridgeDriver for TestDriver {
         &self,
         request: UiActionRequest,
     ) -> BridgeFuture<Result<(), RuntimeError>> {
-        let error = {
+        let (error, gate) = {
             let mut state = lock(&self.backend.state);
             state.action_requests.push(request);
-            state.action_error.clone()
+            (state.action_error.clone(), state.action_gate.clone())
         };
         Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
             match error {
                 Some(error) => Err(error),
                 None => Ok(()),
@@ -781,6 +790,7 @@ fn button_view(
                     key: UiKey::new("send"),
                     label: button_label.to_owned(),
                     action: UiActionToken::for_test(token),
+                    draft_input: None,
                     style: UiStyle::default(),
                 },
             ],
@@ -1738,6 +1748,7 @@ fn controls_view(
                     key: UiKey::new("send"),
                     label: "Send".to_owned(),
                     action: UiActionToken::for_test(button_token),
+                    draft_input: None,
                     style: UiStyle::default(),
                 },
                 UiNode::Select {
@@ -2070,6 +2081,8 @@ fn shell_controls_reconcile_snapshots_guard_double_dispatch_and_release_on_diagn
     );
     click(&mut fixture.rune, &model_key);
     let _changed = fixture.rune.frame(0.0);
+    click(&mut fixture.rune, &format!("{model_key}:option:b"));
+    let _changed = fixture.rune.frame(0.0);
     let requests = wait_for_action_count(&fixture, 3);
     assert_eq!(requests[2].token(), UiActionToken::for_test(612));
     assert_eq!(
@@ -2228,6 +2241,7 @@ fn draft_view(
                     key: UiKey::new("send"),
                     label: "Send".to_owned(),
                     action: UiActionToken::for_test(button_token),
+                    draft_input: None,
                     style: UiStyle::default(),
                 },
             ],
@@ -2919,6 +2933,286 @@ fn pending_approval_views_render_host_dialog_and_buttons_submit_nonblocking_deci
 }
 
 #[test]
+fn approval_dialog_is_modal_traps_focus_and_guards_duplicate_resolutions() {
+    let app = ShellApp::new("Alpha", test_package("examples.modal"));
+    let config = launch_config("Modal Approval Shell", UiAppearance::Light, vec![app]);
+    let mut fixture = Fixture::new(config);
+    let instance = fixture.start();
+    let first = PendingInteraction::for_test(
+        &instance,
+        5,
+        51,
+        "Approve action",
+        Some("Run it?".to_owned()),
+    );
+    fixture
+        .backend
+        .publish_interactions(PendingInteractionSnapshot::for_test(
+            instance.clone(),
+            1,
+            vec![first],
+        ));
+    assert!(
+        wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
+            state.pending_interactions().len() == 1
+        }),
+        "the pending interaction did not reach the shell"
+    );
+    let rendered = fixture.render();
+    assert_eq!(
+        fixture.rune.presented_focus_key(),
+        Some("freya-shell:dialog:approve"),
+        "the modal dialog must take initial focus on its primary action button"
+    );
+    assert!(
+        rendered.keyed("freya-shell:stop").inert,
+        "background controls must be inert while the dialog is open"
+    );
+    let a11y = fixture.rune.accessibility_tree();
+    let dialog = a11y_node_with_role_and_label(&a11y.nodes, A11yRole::Dialog, "Approve action");
+    assert!(
+        dialog.is_modal(),
+        "the dialog must expose accessibility modal state"
+    );
+    assert!(
+        a11y.nodes.iter().all(|(_, node)| {
+            !(node.role() == A11yRole::Button && node.label() == Some("Stop application"))
+        }),
+        "background controls must leave the accessibility tree while the dialog is open"
+    );
+
+    // Tab stays trapped inside the dialog, and the background stop control
+    // cannot be activated while an approval is pending.
+    fixture.rune.key(KeyEvent::from(Key::Tab));
+    let _changed = fixture.rune.frame(0.0);
+    assert!(
+        fixture
+            .rune
+            .presented_focus_key()
+            .is_some_and(|key| key.starts_with("freya-shell:dialog:")),
+        "keyboard focus must stay inside the modal approval dialog"
+    );
+    let _click = fixture.rune.try_click("freya-shell:stop");
+    let _changed = fixture.rune.frame(0.0);
+    assert!(
+        fixture.backend.stop_requests().is_empty(),
+        "clicking background chrome must not dismiss or activate behind the modal dialog"
+    );
+    assert_eq!(
+        fixture.rune.state.status(),
+        &BridgeStatus::Running(instance.clone())
+    );
+
+    // Two rapid presses for the same token enqueue only one resolution.
+    click(&mut fixture.rune, "freya-shell:dialog:approve");
+    let _click = fixture.rune.try_click("freya-shell:dialog:approve");
+    let _changed = fixture.rune.frame(0.0);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            fixture.backend.interaction_responses().len() == 1
+        }),
+        "the first approve press did not reach the bridge"
+    );
+    assert_eq!(
+        fixture.backend.interaction_responses(),
+        vec![(InteractionToken::for_test(51), ApprovalDecision::Approve)]
+    );
+    let rendered = fixture.render();
+    assert!(rendered.keyed("freya-shell:dialog:approve").disabled);
+    assert!(fixture.rune.state.diagnostics().is_empty());
+
+    // A newer pending snapshot clears the resolution guard and resolves the
+    // next request normally.
+    let second = PendingInteraction::for_test(&instance, 6, 52, "Second approval", None);
+    fixture
+        .backend
+        .publish_interactions(PendingInteractionSnapshot::for_test(
+            instance.clone(),
+            2,
+            vec![second],
+        ));
+    assert!(
+        wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
+            state.pending_interactions().len() == 1
+                && state.presentation().interaction_revision() == 2
+                && !state
+                    .presentation()
+                    .interaction_resolution_pending(InteractionToken::for_test(51))
+        }),
+        "the next pending snapshot did not clear the previous resolution guard"
+    );
+    let rendered = fixture.render();
+    assert!(!rendered.keyed("freya-shell:dialog:approve").disabled);
+    click(&mut fixture.rune, "freya-shell:dialog:deny");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            fixture.backend.interaction_responses().len() == 2
+        }),
+        "the next pending request must remain resolvable"
+    );
+    assert_eq!(
+        fixture.backend.interaction_responses()[1],
+        (InteractionToken::for_test(52), ApprovalDecision::Deny)
+    );
+    fixture
+        .backend
+        .publish_interactions(PendingInteractionSnapshot::for_test(
+            instance.clone(),
+            3,
+            Vec::new(),
+        ));
+    assert!(
+        wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
+            state.pending_interactions().is_empty()
+        }),
+        "resolving the dialog did not clear it"
+    );
+    assert!(
+        fixture.render().maybe("freya-shell:dialog").is_none(),
+        "the modal dialog must disappear after resolution"
+    );
+    fixture.shutdown();
+}
+
+#[test]
+fn slow_ui_action_does_not_block_watches_commands_runs_or_interactions() {
+    let app = ShellApp::new("Alpha", test_package("examples.slow"));
+    let config = launch_config("Slow Action Shell", UiAppearance::Light, vec![app]);
+    let mut fixture = Fixture::new(config);
+    let instance = fixture.start();
+    fixture.publish(snapshot_for(
+        &instance,
+        2,
+        vec![button_view(
+            "test.app",
+            UiSlot::Main,
+            Some("Test App"),
+            "ready",
+            "Send",
+            701,
+        )],
+    ));
+    let _rendered = fixture.render();
+    let action_gate = Gate::default();
+    fixture.backend.set_action_gate(Some(action_gate.clone()));
+    click(&mut fixture.rune, MAIN_BUTTON_KEY);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            fixture.backend.action_requests().len() == 1
+        }),
+        "the slow action did not start"
+    );
+
+    // Snapshot watch updates still apply while the action is in flight.
+    fixture.publish(snapshot_for(
+        &instance,
+        3,
+        vec![button_view(
+            "test.app",
+            UiSlot::Main,
+            Some("Test App"),
+            "watched",
+            "Send",
+            702,
+        )],
+    ));
+    let rendered = fixture.render();
+    assert_eq!(
+        rendered.keyed(MAIN_TEXT_KEY).text.as_deref(),
+        Some("watched")
+    );
+
+    // Run commands are forwarded while the action is still gated.
+    expect_shell_ok(fixture.rune.state.start_run("shared", HostValue::Null));
+    assert!(
+        wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
+            state.run().is_some() && fixture.backend.run_starts().len() == 1
+        }),
+        "starting a run did not complete while a UI action was in flight"
+    );
+    expect_shell_ok(
+        fixture
+            .rune
+            .state
+            .steer_run(HostValue::String("steer".to_owned())),
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            fixture.backend.run_steers().len() == 1
+        }),
+        "steering a run did not complete while a UI action was in flight"
+    );
+    expect_shell_ok(fixture.rune.state.cancel_run());
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            fixture.backend.run_cancels().len() == 1
+        }),
+        "cancelling a run did not complete while a UI action was in flight"
+    );
+
+    // Pending interactions are observed and resolved through the modal dialog
+    // while the same action remains gated.
+    let pending = PendingInteraction::for_test(&instance, 3, 801, "Resolve while slow", None);
+    fixture
+        .backend
+        .publish_interactions(PendingInteractionSnapshot::for_test(
+            instance.clone(),
+            1,
+            vec![pending],
+        ));
+    assert!(
+        wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
+            state.pending_interactions().len() == 1
+        }),
+        "the pending interaction did not reach the shell during a slow action"
+    );
+    let _rendered = fixture.render();
+    click(&mut fixture.rune, "freya-shell:dialog:approve");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            fixture.backend.interaction_responses().len() == 1
+        }),
+        "resolve_interaction did not complete while a UI action was in flight"
+    );
+    assert_eq!(
+        fixture.backend.action_requests().len(),
+        1,
+        "only one action may be in flight and no duplicate action executes"
+    );
+
+    // Stop reaches the bridge and returns to idle even while the action future
+    // is still pending; opening the gate later must not resurrect the stopped
+    // instance or publish a stale diagnostic.
+    expect_shell_ok(fixture.rune.state.stop_app());
+    assert!(
+        wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
+            state.status() == &BridgeStatus::Idle
+                && state.presentation().snapshot().is_none()
+                && state.run().is_none()
+        }),
+        "stop did not complete while a UI action was in flight"
+    );
+    action_gate.open();
+    for _ in 0..10 {
+        let _changed = fixture.rune.frame(0.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        fixture.rune.state.status(),
+        &BridgeStatus::Idle,
+        "a late action completion after stop must be fenced"
+    );
+    assert!(fixture.rune.state.diagnostics().is_empty());
+    fixture.shutdown();
+}
+
+fn expect_shell_ok<T>(result: Result<T, ShellRequestError>) {
+    if let Err(error) = result {
+        panic!("shell request failed: {error}");
+    }
+}
+
+#[test]
 fn rejected_approval_resolution_records_a_diagnostic_and_keeps_the_dialog() {
     let app = ShellApp::new("Alpha", test_package("examples.rejected"));
     let config = launch_config("Rejected Approval", UiAppearance::Dark, vec![app]);
@@ -3269,7 +3563,7 @@ fn shell_run_steer_input_submits_bounded_drafts_and_clears_on_submit_and_stop() 
     );
 
     // A rejected runtime steer keeps the run active and records a diagnostic;
-    // the draft was already cleared by the accepted submission.
+    // the typed draft stays in the editor so it can be corrected and retried.
     fixture.backend.set_run_steer_error(Some(RuntimeError::new(
         RuntimeErrorCode::RunInputRejected,
         "the steer input queue is full",
@@ -3278,13 +3572,13 @@ fn shell_run_steer_input_submits_bounded_drafts_and_clears_on_submit_and_stop() 
     click(&mut fixture.rune, "freya-shell:run:steer-send");
     assert!(
         wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
-            state.run_steer_draft().is_empty()
+            state.run_steer_draft() == "queued"
                 && state.diagnostics().last().is_some_and(|diagnostic| {
                     diagnostic.kind() == BridgeDiagnosticKind::RunSteerFailed
                         && diagnostic.runtime_code() == Some(RuntimeErrorCode::RunInputRejected)
                 })
         }),
-        "the runtime steer rejection did not surface as a diagnostic"
+        "the runtime steer rejection did not surface as a diagnostic or lost the draft"
     );
     assert_eq!(
         fixture.rune.state.run().map(|run| run.run_id().clone()),
@@ -3292,8 +3586,7 @@ fn shell_run_steer_input_submits_bounded_drafts_and_clears_on_submit_and_stop() 
     );
 
     // Stopping clears the retained run, draft text and focused run editor.
-    type_into(&mut fixture.rune, "freya-shell:run:steer-input", "draft");
-    assert_eq!(fixture.rune.state.run_steer_draft(), "draft");
+    assert_eq!(fixture.rune.state.run_steer_draft(), "queued");
     match fixture.rune.state.stop_app() {
         Ok(()) => {}
         Err(error) => panic!("stop submission failed: {error}"),
@@ -3310,6 +3603,91 @@ fn shell_run_steer_input_submits_bounded_drafts_and_clears_on_submit_and_stop() 
     assert_ne!(
         fixture.rune.presented_focus_key(),
         Some("freya-shell:run:steer-input")
+    );
+    fixture.shutdown();
+}
+
+#[test]
+fn run_drafts_are_bounded_retained_on_rejection_and_cleared_on_acceptance() {
+    use crate::run::{MAX_RUN_COMMAND_NAME_BYTES, MAX_RUN_STEER_INPUT_BYTES};
+
+    let app = ShellApp::new("Alpha", test_package("test.app"));
+    let config = launch_config("Run Drafts Shell", UiAppearance::Light, vec![app]);
+    let mut fixture = Fixture::new(config);
+    let instance = fixture.start();
+    // Typing past the command byte cap is prevented by the host editor.
+    type_into(
+        &mut fixture.rune,
+        "freya-shell:run:command-input",
+        &"x".repeat(MAX_RUN_COMMAND_NAME_BYTES + 16),
+    );
+    assert_eq!(
+        fixture.rune.state.run_command_draft().len(),
+        MAX_RUN_COMMAND_NAME_BYTES,
+        "the run command editor must cap typed input at the host byte bound"
+    );
+    let edit = fixture.rune.state.run_command_edit_mut();
+    edit.replace_text("chat");
+    let _changed = fixture.rune.frame(0.0);
+
+    fixture.backend.set_run_start_error(Some(RuntimeError::new(
+        RuntimeErrorCode::InvalidArgument,
+        "the app command is not registered",
+    )));
+    click(&mut fixture.rune, "freya-shell:run:start");
+    assert!(
+        wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
+            state.run_command_draft() == "chat"
+                && state.diagnostics().last().is_some_and(|diagnostic| {
+                    diagnostic.kind() == BridgeDiagnosticKind::RunStartFailed
+                })
+        }),
+        "a rejected run start must keep the typed command draft"
+    );
+    fixture.backend.set_run_start_error(None);
+    click(&mut fixture.rune, "freya-shell:run:start");
+    assert!(
+        wait_for_state(&mut fixture.rune, Duration::from_secs(10), |state| {
+            state.run_command_draft().is_empty() && state.run().is_some()
+        }),
+        "an accepted run start must clear the command draft"
+    );
+    assert_eq!(
+        fixture.backend.run_starts(),
+        vec![(instance, "chat".to_owned(), HostValue::Null)]
+    );
+
+    // Steer drafts are capped on UTF-8 byte boundaries while typing.
+    type_into(
+        &mut fixture.rune,
+        "freya-shell:run:steer-input",
+        &"\u{00e9}".repeat(MAX_RUN_STEER_INPUT_BYTES / 2 + 8),
+    );
+    let steered = fixture.rune.state.run_steer_draft().to_owned();
+    assert!(
+        steered.len() <= MAX_RUN_STEER_INPUT_BYTES && steered.is_char_boundary(steered.len()),
+        "the steer editor must truncate oversized multi-byte typing to a UTF-8 byte boundary"
+    );
+    assert_eq!(
+        steered.len() % 2,
+        0,
+        "two-byte characters remain on a character boundary"
+    );
+
+    // A programmatic oversized draft is rejected locally without enqueuing a
+    // command and stays in the editor for correction.
+    let oversized = "y".repeat(MAX_RUN_STEER_INPUT_BYTES + 4);
+    let edit = fixture.rune.state.run_steer_edit_mut();
+    edit.replace_text(oversized.clone());
+    let _changed = fixture.rune.frame(0.0);
+    assert_eq!(
+        fixture.rune.state.submit_run_steer(),
+        Err(ShellRequestError::InvalidRunRequest)
+    );
+    assert_eq!(fixture.rune.state.run_steer_draft(), oversized);
+    assert!(
+        fixture.backend.run_steers().is_empty(),
+        "an oversized steer draft must not enqueue a command"
     );
     fixture.shutdown();
 }

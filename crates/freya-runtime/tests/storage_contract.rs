@@ -758,10 +758,32 @@ fn plugin_reload_and_host_capability_revocation_revoke_storage_access() {
     let instance = expect_ok(block_on(
         runtime.start_app(app_package, vec![plugin_package.clone()]),
     ));
+    // The caller app is the capability principal. A grant on the provider
+    // plugin alone must not authorize the delegated service callback.
     grant_storage(
         &runtime.handle(),
         &instance,
         PLUGIN_ID,
+        &[StorageScope::App],
+    );
+    let undeclared = lua_call(
+        &runtime.handle(),
+        &instance,
+        "plugin_op",
+        string_input(&[("op", "set"), ("key", "shared"), ("value", "one")]),
+    );
+    assert!(!undeclared.ok);
+    assert!(
+        undeclared.error.contains("CAPABILITY_UNDECLARED"),
+        "the provider grant must not authorize the caller: {}",
+        undeclared.error
+    );
+    assert_eq!(spy.count(&spy.issue_calls), 0);
+
+    grant_storage(
+        &runtime.handle(),
+        &instance,
+        "storage.plugin.app",
         &[StorageScope::App],
     );
     let wrote = lua_call(
@@ -780,46 +802,24 @@ fn plugin_reload_and_host_capability_revocation_revoke_storage_access() {
     assert_eq!(read.value, Some(HostValue::String("one".to_owned())));
     assert_eq!(spy.count(&spy.issue_calls), 1);
 
+    // Revoking the provider's own capability subject never revokes the callers
+    // authority, and a provider reload keeps serving the caller's grant.
     let revoked = expect_ok(runtime.revoke_plugin_capabilities(&instance, PLUGIN_ID));
     assert!(revoked >= 1);
-    assert!(spy.count(&spy.revoke_access_calls) >= 1);
-    let read_calls_before = spy.count(&spy.read_calls);
-    let denied = lua_call(
+    let still_caller = lua_call(
         &runtime.handle(),
         &instance,
         "plugin_op",
         string_input(&[("op", "get"), ("key", "shared")]),
     );
-    assert!(!denied.ok);
-    assert!(
-        denied.error.contains("CAPABILITY_REVOKED"),
-        "unexpected revoked error: {}",
-        denied.error
+    assert_eq!(
+        still_caller.value,
+        Some(HostValue::String("one".to_owned()))
     );
-    assert_eq!(spy.count(&spy.read_calls), read_calls_before);
-
     let reloaded = expect_ok(block_on(
         runtime.reload_plugin(&instance, plugin_package.clone()),
     ));
     assert!(reloaded.previous_generation() != reloaded.generation());
-    let undeclared = lua_call(
-        &runtime.handle(),
-        &instance,
-        "plugin_op",
-        string_input(&[("op", "get"), ("key", "shared")]),
-    );
-    assert!(!undeclared.ok);
-    assert!(
-        undeclared.error.contains("CAPABILITY_UNDECLARED"),
-        "a reloaded generation must declare and be approved again: {}",
-        undeclared.error
-    );
-    grant_storage(
-        &runtime.handle(),
-        &instance,
-        PLUGIN_ID,
-        &[StorageScope::App],
-    );
     let persisted = lua_call(
         &runtime.handle(),
         &instance,
@@ -827,8 +827,10 @@ fn plugin_reload_and_host_capability_revocation_revoke_storage_access() {
         string_input(&[("op", "get"), ("key", "shared")]),
     );
     assert_eq!(persisted.value, Some(HostValue::String("one".to_owned())));
+    assert_eq!(spy.count(&spy.issue_calls), 1);
 
     let revoke_before = spy.count(&spy.revoke_access_calls);
+    let read_calls_before = spy.count(&spy.read_calls);
     let _revoked = expect_ok(runtime.revoke_instance_capabilities(&instance));
     assert!(spy.count(&spy.revoke_access_calls) > revoke_before);
     let denied = lua_call(
@@ -843,6 +845,7 @@ fn plugin_reload_and_host_capability_revocation_revoke_storage_access() {
         "unexpected instance-revoked error: {}",
         denied.error
     );
+    assert_eq!(spy.count(&spy.read_calls), read_calls_before);
     expect_ok(block_on(runtime.stop_app(&instance)));
 }
 

@@ -27,7 +27,10 @@
 //! - tracked `freya.async` tasks, cancellation, host timer continuations and
 //!   bounded streams with backpressure under the shared realm budget;
 //! - [`HostValue`] conversion that rejects cycles, mixed or sparse tables,
-//!   non-finite numbers, functions and userdata;
+//!   non-finite numbers, functions and userdata, and enforces per-container
+//!   depth, item and string bounds plus whole-value total value and string
+//!   budgets so shared acyclic Lua tables and strings cannot expand without
+//!   bound;
 //! - [`RealmHandle::load`], which evaluates an entry source and returns the raw
 //!   callback registrations without interpreting them as kernel plugins;
 //! - host-controlled package-local `require` for App Managed realms, bounded
@@ -114,14 +117,15 @@ mod trust;
 mod value;
 
 pub use bridge::{
-    CallContext, HostDispatcher, HostEventEmission, HostInteractionRequest, HostJobRequest,
-    HostLlmRequest, HostLlmResponse, HostLogLevel, HostLogRecord, HostNetworkRequest,
-    HostProcessOutput, HostProcessRequest, HostProcessSandbox, HostStorageEntry, HostStorageScope,
-    HostToolCall, MAX_NETWORK_HOST_BYTES, MAX_NETWORK_PAYLOAD_BYTES, MAX_NETWORK_RESPONSE_BYTES,
-    MAX_NETWORK_TIMEOUT_MS, MAX_PROCESS_ARGUMENTS, MAX_PROCESS_ARGUMENT_BYTES,
-    MAX_PROCESS_PROGRAM_BYTES, MAX_PROCESS_STDERR_BYTES, MAX_PROCESS_STDOUT_BYTES,
-    MAX_PROCESS_TIMEOUT_MS, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_LIST_ENTRIES,
-    MAX_STORAGE_PREFIX_BYTES, MAX_STORAGE_VALUE_BYTES,
+    CallContext, CallPrincipal, HostDispatcher, HostEventEmission, HostInteractionRequest,
+    HostJobRequest, HostLlmRequest, HostLlmResponse, HostLogLevel, HostLogRecord,
+    HostNetworkRequest, HostProcessOutput, HostProcessRequest, HostProcessSandbox,
+    HostStorageEntry, HostStorageScope, HostToolCall, MAX_NETWORK_HOST_BYTES,
+    MAX_NETWORK_PAYLOAD_BYTES, MAX_NETWORK_RESPONSE_BYTES, MAX_NETWORK_TIMEOUT_MS,
+    MAX_PROCESS_ARGUMENTS, MAX_PROCESS_ARGUMENT_BYTES, MAX_PROCESS_PROGRAM_BYTES,
+    MAX_PROCESS_STDERR_BYTES, MAX_PROCESS_STDOUT_BYTES, MAX_PROCESS_TIMEOUT_MS,
+    MAX_STORAGE_KEY_BYTES, MAX_STORAGE_LIST_ENTRIES, MAX_STORAGE_PREFIX_BYTES,
+    MAX_STORAGE_VALUE_BYTES,
 };
 pub use cancel::{Cancellation, CancellationWait};
 pub use continuation::HostContinuation;
@@ -133,7 +137,7 @@ pub use registration::{
     CallbackId, LuaBackendHookMode, LuaBackendHookRegistration, LuaCallbackRegistration,
     LuaEventMode, LuaEventRegistration, LuaEventScope, LuaPromptSectionRegistration,
     LuaRegistrations, LuaToolRegistration, LuaUiActionRegistration, LuaViewRegistration,
-    MAX_REGISTRATION_PRIORITY,
+    MAX_REGISTRATIONS_PER_LOAD, MAX_REGISTRATION_PRIORITY,
 };
 pub use trust::RealmTrustMode;
 pub use value::{HostValue, ValueLimits};

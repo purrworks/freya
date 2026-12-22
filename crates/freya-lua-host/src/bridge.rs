@@ -8,8 +8,11 @@
 //! `freya.storage.instance.*`, `freya.network.request`, `freya.process.run`,
 //! awaitable `freya.events.emit` or `freya.async.sleep`, but it never supplies
 //! the caller identity: the realm attaches the [`CallContext`] that the Rust
-//! caller created for the invocation. Host async work settles a
-//! [`HostContinuation`] instead of blocking the realm owner thread.
+//! caller created for the invocation. A context carries the execution
+//! identity, activation generation token and, for a delegated service
+//! callback, the original caller's [`CallPrincipal`]; all of them are owned by
+//! Rust and opaque to Lua. Host async work settles a [`HostContinuation`]
+//! instead of blocking the realm owner thread.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -20,18 +23,91 @@ use crate::error::{LuaHostError, LuaHostErrorCode};
 use crate::registration::{CallbackId, LuaBackendHookMode, LuaEventMode, LuaEventScope};
 use crate::value::HostValue;
 
+/// The original capability principal a delegated Lua callback acts for.
+///
+/// Rust constructs this value when one live Lua activation invokes another
+/// activation's service on its behalf. It is opaque to the Lua host: only the
+/// runtime layer interprets the identity strings, and Lua cannot read or
+/// modify them. Capability authorization checks use the principal's app,
+/// instance, plugin, activation generation and kernel scope, while the
+/// callback's own [`CallContext`] identities still name the executing
+/// activation for lifecycle, UI, interaction and job binding. A callee's own
+/// grants are never added to a delegated principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallPrincipal {
+    app: String,
+    instance: String,
+    plugin: String,
+    generation: String,
+    scope: String,
+}
+
+impl CallPrincipal {
+    /// Creates a principal from Rust-owned opaque identity strings.
+    pub fn new(
+        app: impl Into<String>,
+        instance: impl Into<String>,
+        plugin: impl Into<String>,
+        generation: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Self {
+        Self {
+            app: app.into(),
+            instance: instance.into(),
+            plugin: plugin.into(),
+            generation: generation.into(),
+            scope: scope.into(),
+        }
+    }
+
+    /// Returns the application identity that owns the original caller.
+    pub fn app_id(&self) -> &str {
+        &self.app
+    }
+
+    /// Returns the app-instance identity that owns the original caller.
+    pub fn instance_id(&self) -> &str {
+        &self.instance
+    }
+
+    /// Returns the plugin identity of the original caller activation.
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin
+    }
+
+    /// Returns the opaque activation generation of the original caller.
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    /// Returns the opaque kernel scope identity of the original caller.
+    pub fn scope_id(&self) -> &str {
+        &self.scope
+    }
+}
+
 /// The Rust-owned identity attached to one Lua invocation.
 ///
 /// Lua cannot construct or modify this value. It is formed by the host before
 /// a callback runs and is used for every host request made by that callback.
 /// The identities are opaque text owned by the runtime layer; the Lua host
 /// does not interpret them.
+///
+/// The `app_id`, `instance_id`, `plugin_id` and `activation_generation` fields
+/// name the executing activation. A delegated service callback additionally
+/// carries the original caller's [`CallPrincipal`] so host capability checks
+/// and rechecks evaluate the original caller instead of borrowing the
+/// callee's own grants. The runtime verifies the activation generation against
+/// the live published activation and rejects staged, stale or revoked
+/// generation bindings before any host operation runs.
 #[derive(Clone, Debug, Default)]
 pub struct CallContext {
     app: Option<String>,
     instance: Option<String>,
     run: Option<String>,
     plugin: Option<String>,
+    activation_generation: Option<String>,
+    delegated_principal: Option<CallPrincipal>,
     cancellation: Cancellation,
 }
 
@@ -59,6 +135,20 @@ impl CallContext {
     /// Returns the plugin identity that owns the Lua callback.
     pub fn plugin_id(&self) -> Option<&str> {
         self.plugin.as_deref()
+    }
+
+    /// Returns the opaque activation generation token of the executing plugin.
+    ///
+    /// The runtime attaches the token when it builds the activation context;
+    /// Lua cannot set or read it.
+    pub fn activation_generation(&self) -> Option<&str> {
+        self.activation_generation.as_deref()
+    }
+
+    /// Returns the original caller principal when this callback executes a
+    /// delegated service call.
+    pub fn delegated_principal(&self) -> Option<&CallPrincipal> {
+        self.delegated_principal.as_ref()
     }
 
     /// Returns the cancellation token shared with the Rust caller.
@@ -92,6 +182,18 @@ impl CallContext {
     /// Sets the plugin identity that owns the callback.
     pub fn with_plugin(mut self, plugin: impl Into<String>) -> Self {
         self.plugin = Some(plugin.into());
+        self
+    }
+
+    /// Sets the opaque activation generation token of the executing plugin.
+    pub fn with_activation_generation(mut self, generation: impl Into<String>) -> Self {
+        self.activation_generation = Some(generation.into());
+        self
+    }
+
+    /// Sets the original caller principal of a delegated service callback.
+    pub fn with_delegated_principal(mut self, principal: CallPrincipal) -> Self {
+        self.delegated_principal = Some(principal);
         self
     }
 
@@ -1191,13 +1293,45 @@ mod tests {
             .with_instance("instance")
             .with_run("run")
             .with_plugin("plugin")
+            .with_activation_generation("generation:7")
             .with_cancellation(cancellation.clone());
         assert_eq!(context.app_id(), Some("app"));
         assert_eq!(context.instance_id(), Some("instance"));
         assert_eq!(context.run_id(), Some("run"));
         assert_eq!(context.plugin_id(), Some("plugin"));
+        assert_eq!(context.activation_generation(), Some("generation:7"));
+        assert!(context.delegated_principal().is_none());
         assert!(!context.is_cancelled());
         cancellation.cancel();
         assert!(context.is_cancelled());
+    }
+
+    #[test]
+    fn a_delegated_principal_is_distinct_from_the_executing_activation() {
+        let principal = CallPrincipal::new(
+            "app",
+            "instance",
+            "caller.plugin",
+            "generation:3",
+            "scope:9",
+        );
+        let context = CallContext::new()
+            .with_app("app")
+            .with_instance("instance")
+            .with_plugin("provider.plugin")
+            .with_activation_generation("generation:4")
+            .with_delegated_principal(principal.clone());
+        assert_eq!(context.plugin_id(), Some("provider.plugin"));
+        assert_eq!(context.activation_generation(), Some("generation:4"));
+        let carried = match context.delegated_principal() {
+            Some(carried) => carried,
+            None => panic!("the delegated principal must be carried"),
+        };
+        assert_eq!(carried, &principal);
+        assert_eq!(carried.app_id(), "app");
+        assert_eq!(carried.instance_id(), "instance");
+        assert_eq!(carried.plugin_id(), "caller.plugin");
+        assert_eq!(carried.generation(), "generation:3");
+        assert_eq!(carried.scope_id(), "scope:9");
     }
 }

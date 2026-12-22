@@ -661,11 +661,27 @@ fn ensure_source_outside_store(source_root: &Path, store_root: &Path) -> Result<
     Ok(())
 }
 
-fn validate_package_tree(
+/// One package tree walked and validated under the shared installation bounds.
+///
+/// Discovery and local installation both consume this result so they enforce
+/// the same hidden-entry, entry-name, symlink, strict-entry, Lua-syntax and
+/// file, directory, byte, path and depth limits.
+pub(super) struct WalkedPackageTree {
+    pub(super) canonical_root: PathBuf,
+    pub(super) directories: Vec<PathBuf>,
+    pub(super) files: Vec<PathBuf>,
+    pub(super) manifest_source: String,
+}
+
+/// Walks and validates one package tree without executing package code.
+///
+/// `code` classifies every structural failure so discovery reports
+/// `PACKAGE_LAYOUT_INVALID` while installation reports `PACKAGE_INSTALL_INVALID`.
+pub(super) fn walk_package_tree(
     root: &Path,
     limits: &PackageInstallLimits,
     code: RuntimeErrorCode,
-) -> Result<ValidatedPackage, RuntimeError> {
+) -> Result<WalkedPackageTree, RuntimeError> {
     let metadata = fs::symlink_metadata(root).map_err(|error| {
         runtime_error(
             code,
@@ -845,7 +861,7 @@ fn validate_package_tree(
                 return Err(runtime_error(
                     code,
                     format!(
-                        "package entry `{relative_text}` is not supported; installation accepts only `{PACKAGE_MANIFEST_FILE}` at the package root and `.lua` Lua 5.4 sources (native modules, bytecode files and rockspecs are rejected)"
+                        "package entry `{relative_text}` is not supported; packages accept only `{PACKAGE_MANIFEST_FILE}` at the package root and `.lua` Lua 5.4 sources (native modules, bytecode files and rockspecs are rejected)"
                     ),
                 ));
             }
@@ -868,7 +884,7 @@ fn validate_package_tree(
             pending.push(child);
         }
     }
-    let manifest_content = match manifest_source {
+    let manifest_source = match manifest_source {
         Some(content) => content,
         None => {
             return Err(runtime_error(
@@ -880,12 +896,33 @@ fn validate_package_tree(
             ))
         }
     };
-    let manifest = PackageManifest::parse_str(&manifest_content).map_err(|error| {
+    directories.sort_by(|left, right| {
+        left.components()
+            .count()
+            .cmp(&right.components().count())
+            .then_with(|| left.cmp(right))
+    });
+    files.sort();
+    Ok(WalkedPackageTree {
+        canonical_root,
+        directories,
+        files,
+        manifest_source,
+    })
+}
+
+fn validate_package_tree(
+    root: &Path,
+    limits: &PackageInstallLimits,
+    code: RuntimeErrorCode,
+) -> Result<ValidatedPackage, RuntimeError> {
+    let tree = walk_package_tree(root, limits, code)?;
+    let manifest = PackageManifest::parse_str(&tree.manifest_source).map_err(|error| {
         runtime_error(
             code,
             format!(
                 "package `{}` manifest `{PACKAGE_MANIFEST_FILE}` failed manifest/v1 parsing: [{}] {}",
-                canonical_root.display(),
+                tree.canonical_root.display(),
                 error.code(),
                 error.message()
             ),
@@ -896,65 +933,63 @@ fn validate_package_tree(
             code,
             format!(
                 "package `{}` manifest `{PACKAGE_MANIFEST_FILE}` failed validation: [{}] {}",
-                canonical_root.display(),
+                tree.canonical_root.display(),
                 error.code(),
                 error.message()
             ),
         )
     })?;
-    let entry = manifest.resolve_entry(&canonical_root).map_err(|error| {
-        runtime_error(
-            code,
-            format!(
-                "package `{}` entry `{}` is not confined: [{}] {}",
-                canonical_root.display(),
-                manifest.entry().as_str(),
-                error.code(),
-                error.message()
-            ),
-        )
-    })?;
+    let entry = manifest
+        .resolve_entry(&tree.canonical_root)
+        .map_err(|error| {
+            runtime_error(
+                code,
+                format!(
+                    "package `{}` entry `{}` is not confined: [{}] {}",
+                    tree.canonical_root.display(),
+                    manifest.entry().as_str(),
+                    error.code(),
+                    error.message()
+                ),
+            )
+        })?;
     if entry.as_path().extension().and_then(|value| value.to_str()) != Some("lua") {
         return Err(runtime_error(
             code,
             format!(
                 "package `{}` entry `{}` must name a `.lua` source file",
-                canonical_root.display(),
+                tree.canonical_root.display(),
                 manifest.entry().as_str()
             ),
         ));
     }
-    let entry_relative = entry.as_path().strip_prefix(&canonical_root).map_err(|_| {
-        runtime_error(
-            code,
-            format!(
-                "package entry `{}` resolves outside package root `{}`",
-                manifest.entry().as_str(),
-                canonical_root.display()
-            ),
-        )
-    })?;
-    if !files.iter().any(|file| file == entry_relative) {
+    let entry_relative = entry
+        .as_path()
+        .strip_prefix(&tree.canonical_root)
+        .map_err(|_| {
+            runtime_error(
+                code,
+                format!(
+                    "package entry `{}` resolves outside package root `{}`",
+                    manifest.entry().as_str(),
+                    tree.canonical_root.display()
+                ),
+            )
+        })?;
+    if !tree.files.iter().any(|file| file == entry_relative) {
         return Err(runtime_error(
             code,
             format!(
                 "package entry `{}` is not a supported Lua source under package root `{}`",
                 manifest.entry().as_str(),
-                canonical_root.display()
+                tree.canonical_root.display()
             ),
         ));
     }
-    directories.sort_by(|left, right| {
-        left.components()
-            .count()
-            .cmp(&right.components().count())
-            .then_with(|| left.cmp(right))
-    });
-    files.sort();
     Ok(ValidatedPackage {
         manifest,
-        directories,
-        files,
+        directories: tree.directories,
+        files: tree.files,
     })
 }
 

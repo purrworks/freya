@@ -57,11 +57,27 @@
 //! releases them so the user may retry. The optimistic checkbox value is
 //! discarded as soon as the snapshot or a diagnostic supersedes it, keeping
 //! rendered control state reconciled with the committed snapshot.
+//!
+//! # Select popups, submitted drafts and image handles
+//!
+//! Each controlled `select` keeps only its local popup open flag and
+//! highlighted option index in [`PresentationState`]. Reconciliation prunes
+//! removed selects and clamps a highlight past the current option list; the
+//! visible selected option always comes from the committed snapshot. Buttons
+//! or inputs with a declared draft record their submitted draft keyed by the
+//! settling action token: an accepted snapshot whose semantic value no longer
+//! matches the draft clears an unchanged local editor, while a rejection or a
+//! newer local draft is preserved. Each live [`UiAssetId`] caches one Rune
+//! `Pixels` handle built from the asset's shared RGBA buffer; reconciliation
+//! drops handles for removed or revoked assets and `clear` drops every cached
+//! handle on stop or instance switch.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
-use freya_runtime::{AppInstanceId, UiActionToken, UiNode, UiSnapshot};
-use rune::TextEdit;
+use freya_runtime::{AppInstanceId, UiActionToken, UiAsset, UiAssetId, UiNode, UiSnapshot};
+use rune::{Pixels, TextEdit};
 
 use super::{escape_scope, scoped_key};
 
@@ -137,6 +153,15 @@ impl TextInputState {
         }
     }
 
+    fn replace_local_text(&mut self, text: &str) {
+        if self.edit.text == text {
+            return;
+        }
+        self.edit.replace_text(text);
+        let end = self.edit.text.len();
+        self.edit.set_selection(end, end);
+    }
+
     fn reconcile_value(&mut self, incoming: &Option<String>) {
         if self.semantic_value == *incoming {
             return;
@@ -169,6 +194,37 @@ struct PendingAction {
     checkbox_checked: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SelectState {
+    open: bool,
+    highlighted: usize,
+}
+
+#[derive(Debug)]
+struct SubmittedDraft {
+    input_key: String,
+    draft: String,
+}
+
+struct CachedImage {
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
+    pixels: Pixels,
+}
+
+impl std::fmt::Debug for CachedImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CachedImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("byte_len", &self.rgba.len())
+            .field("pixels", &self.pixels)
+            .finish()
+    }
+}
+
 /// Local presentation state for controlled inputs, focus and transient controls.
 ///
 /// The value is keyed by contribution-scoped Rune node keys and lives on the
@@ -180,8 +236,11 @@ pub struct PresentationState {
     instance_id: Option<AppInstanceId>,
     revision: Option<u64>,
     text_inputs: BTreeMap<String, TextInputState>,
+    selects: BTreeMap<String, SelectState>,
     active_actions: BTreeMap<String, UiActionToken>,
     pending_actions: BTreeMap<String, PendingAction>,
+    submitted_drafts: HashMap<UiActionToken, SubmittedDraft>,
+    images: RefCell<BTreeMap<UiAssetId, CachedImage>>,
     focus_lost: bool,
 }
 
@@ -240,16 +299,79 @@ impl PresentationState {
         self.pending_actions.clear();
     }
 
-    /// Clears every editor, active action token and pending guard.
+    /// Returns whether the select field at `scoped_key` has its local popup
+    /// open.
+    pub fn select_open(&self, scoped_key: &str) -> bool {
+        self.selects
+            .get(scoped_key)
+            .is_some_and(|select| select.open)
+    }
+
+    /// Returns the highlighted option index of the select field at
+    /// `scoped_key`.
+    pub fn select_highlighted(&self, scoped_key: &str) -> Option<usize> {
+        self.selects
+            .get(scoped_key)
+            .map(|select| select.highlighted)
+    }
+
+    /// Clears every editor, select popup, active action token, pending guard
+    /// and cached image handle.
     ///
     /// Called when the bridge stops, clears the snapshot or switches app
-    /// instances so no stale draft, focus or action authority remains.
+    /// instances so no stale draft, focus, popup, image or action authority
+    /// remains.
     pub fn clear(&mut self) {
         self.instance_id = None;
         self.revision = None;
         self.text_inputs.clear();
+        self.selects.clear();
         self.active_actions.clear();
         self.pending_actions.clear();
+        self.submitted_drafts.clear();
+        self.images.borrow_mut().clear();
+    }
+
+    /// Returns a Rune pixel handle for `asset`, reusing one cached handle for
+    /// the same live asset identity and pixel buffer.
+    ///
+    /// The pixel bytes are shared through [`UiAsset::shared_rgba`] and
+    /// [`Pixels::from_shared`], so repeated snapshot mapping never copies the
+    /// RGBA buffer or allocates a new pixel identity while the asset remains
+    /// live. Reconciliation drops cached handles for assets that disappear from
+    /// the snapshot, and [`PresentationState::clear`] drops every cached handle.
+    pub(super) fn cached_pixels(&self, asset: &UiAsset) -> Pixels {
+        let shared = asset.shared_rgba();
+        let mut images = self.images.borrow_mut();
+        if let Some(cached) = images.get(&asset.id()) {
+            if cached.width == asset.width()
+                && cached.height == asset.height()
+                && Arc::ptr_eq(&cached.rgba, &shared)
+            {
+                return cached.pixels.clone();
+            }
+        }
+        let pixels = Pixels::from_shared(asset.width(), asset.height(), Arc::clone(&shared));
+        let _previous = images.insert(
+            asset.id(),
+            CachedImage {
+                width: asset.width(),
+                height: asset.height(),
+                rgba: shared,
+                pixels: pixels.clone(),
+            },
+        );
+        pixels
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_image_ids(&self) -> Vec<UiAssetId> {
+        self.images.borrow().keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_pixels_debug(&self, asset: &UiAsset) -> String {
+        format!("{:?}", self.cached_pixels(asset))
     }
 
     /// Reconciles local presentation state with a committed snapshot.
@@ -283,6 +405,7 @@ impl PresentationState {
 
         let mut active = BTreeMap::new();
         let mut text_keys = BTreeSet::new();
+        let mut next_selects = BTreeMap::new();
         for entry in entries {
             match entry {
                 SnapshotAction::TextInput { key, action, value } => {
@@ -297,11 +420,37 @@ impl PresentationState {
                         }
                     }
                 }
+                SnapshotAction::Select {
+                    key,
+                    action,
+                    selected_index,
+                    option_count,
+                } => {
+                    active.insert(key.clone(), action);
+                    let mut select = self.selects.remove(&key).unwrap_or_default();
+                    if option_count == 0 {
+                        select.open = false;
+                        select.highlighted = 0;
+                    } else if select.highlighted >= option_count {
+                        select.highlighted = selected_index.unwrap_or(0).min(option_count - 1);
+                    }
+                    let _previous = next_selects.insert(key, select);
+                }
                 SnapshotAction::Control { key, action } => {
                     active.insert(key, action);
                 }
             }
         }
+        self.selects = next_selects;
+        self.submitted_drafts
+            .retain(|_, submitted| text_keys.contains(&submitted.input_key));
+        let mut asset_ids = BTreeSet::new();
+        for view in snapshot.views() {
+            asset_ids.extend(view.tree().assets().keys().copied());
+        }
+        self.images
+            .borrow_mut()
+            .retain(|asset_id, _| asset_ids.contains(asset_id));
 
         let removed_focused = self
             .text_inputs
@@ -385,6 +534,70 @@ impl PresentationState {
             None => snapshot_checked,
         }
     }
+
+    pub(super) fn begin_select(
+        &mut self,
+        scoped_key: &str,
+        token: UiActionToken,
+        selected_index: usize,
+    ) -> bool {
+        if self.active_actions.get(scoped_key).copied() != Some(token) {
+            return false;
+        }
+        let select = self.selects.entry(scoped_key.to_owned()).or_default();
+        select.open = true;
+        select.highlighted = selected_index;
+        true
+    }
+
+    pub(super) fn close_select(&mut self, scoped_key: &str) {
+        if let Some(select) = self.selects.get_mut(scoped_key) {
+            select.open = false;
+        }
+    }
+
+    pub(super) fn highlight_select(&mut self, scoped_key: &str, index: usize) {
+        if let Some(select) = self.selects.get_mut(scoped_key) {
+            select.highlighted = index;
+        }
+    }
+
+    pub(super) fn select_state(&self, scoped_key: &str) -> Option<(bool, usize)> {
+        self.selects
+            .get(scoped_key)
+            .map(|select| (select.open, select.highlighted))
+    }
+
+    pub(super) fn mark_submitted_draft(
+        &mut self,
+        token: UiActionToken,
+        input_key: String,
+        draft: String,
+    ) {
+        let _previous = self
+            .submitted_drafts
+            .insert(token, SubmittedDraft { input_key, draft });
+    }
+
+    pub(crate) fn discard_submitted_draft(&mut self, token: UiActionToken) {
+        let _removed = self.submitted_drafts.remove(&token);
+    }
+
+    pub(crate) fn settle_submitted_draft(&mut self, token: UiActionToken) {
+        let Some(submitted) = self.submitted_drafts.remove(&token) else {
+            return;
+        };
+        let Some(input) = self.text_inputs.get_mut(&submitted.input_key) else {
+            return;
+        };
+        if input.edit.text != submitted.draft {
+            return;
+        }
+        let semantic = input.semantic_value.clone().unwrap_or_default();
+        if semantic != submitted.draft {
+            input.replace_local_text(&semantic);
+        }
+    }
 }
 
 enum SnapshotAction<'a> {
@@ -392,6 +605,12 @@ enum SnapshotAction<'a> {
         key: String,
         action: UiActionToken,
         value: &'a Option<String>,
+    },
+    Select {
+        key: String,
+        action: UiActionToken,
+        selected_index: Option<usize>,
+        option_count: usize,
     },
     Control {
         key: String,
@@ -409,12 +628,29 @@ fn collect_actions<'a>(node: &'a UiNode, scope: &str, out: &mut Vec<SnapshotActi
                 collect_actions(child, scope, out);
             }
         }
-        UiNode::Button { key, action, .. }
-        | UiNode::Select { key, action, .. }
-        | UiNode::Checkbox { key, action, .. } => out.push(SnapshotAction::Control {
-            key: scoped_key(scope, key),
-            action: *action,
-        }),
+        UiNode::Select {
+            key,
+            options,
+            selected,
+            action,
+            ..
+        } => {
+            let selected_index = selected
+                .as_deref()
+                .and_then(|selected| options.iter().position(|option| option.value == selected));
+            out.push(SnapshotAction::Select {
+                key: scoped_key(scope, key),
+                action: *action,
+                selected_index,
+                option_count: options.len(),
+            });
+        }
+        UiNode::Button { key, action, .. } | UiNode::Checkbox { key, action, .. } => {
+            out.push(SnapshotAction::Control {
+                key: scoped_key(scope, key),
+                action: *action,
+            });
+        }
         UiNode::TextInput {
             key, value, action, ..
         } => out.push(SnapshotAction::TextInput {

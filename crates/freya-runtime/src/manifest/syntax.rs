@@ -2,15 +2,24 @@
 //!
 //! This module parses only the documented `app.toml` subset: root key-value
 //! pairs before single-level table headers, basic double-quoted strings,
-//! decimal integers, booleans, arrays and single-line inline tables. It builds
-//! a generic [`Document`] without interpreting manifest fields; the parser in
-//! [`super::parse`] applies the closed `manifest/v1` schema and reports
-//! field-level diagnostics.
+//! decimal integers, booleans, arrays and single-line inline tables. Array and
+//! inline-table value nesting is bounded to a closed depth limit with a source
+//! position diagnostic, so malformed input cannot overflow the parser stack.
+//! It builds a generic [`Document`] without interpreting manifest fields; the
+//! parser in [`super::parse`] applies the closed `manifest/v1` schema and
+//! reports field-level diagnostics.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::error::{RuntimeError, RuntimeErrorCode};
+
+/// Maximum nesting depth of arrays and inline tables in one manifest value.
+///
+/// The root value has depth zero; each enclosing array or inline table adds one
+/// level. Bounding the depth keeps parser recursion small even for a manifest
+/// within the 64 KiB text limit.
+pub(crate) const MAX_VALUE_NESTING: usize = 16;
 
 /// One-based line and column of a manifest token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,7 +186,7 @@ pub(crate) fn parse_document(source: &str) -> Result<Document, RuntimeError> {
             skip_horizontal_ws(&mut scanner);
             expect_char(&mut scanner, '=', "expected `=` after a key")?;
             skip_horizontal_ws(&mut scanner);
-            let value = parse_value(&mut scanner)?;
+            let value = parse_value(&mut scanner, 0)?;
             expect_line_end(&mut scanner)?;
             let section_name = current_section.as_ref().map(|section| section.name.clone());
             if !keys.insert((section_name, key.clone())) {
@@ -300,14 +309,30 @@ fn expect_line_end(scanner: &mut Scanner) -> Result<(), RuntimeError> {
     }
 }
 
-fn parse_value(scanner: &mut Scanner) -> Result<SpannedValue, RuntimeError> {
+fn parse_value(scanner: &mut Scanner, depth: usize) -> Result<SpannedValue, RuntimeError> {
     let position = scanner.position();
     match scanner.peek() {
         Some('"') => parse_string(scanner),
         Some('-') | Some('0'..='9') => parse_integer(scanner),
         Some('t') | Some('f') => parse_boolean(scanner),
-        Some('[') => parse_array(scanner),
-        Some('{') => parse_inline_table(scanner),
+        Some('[') => {
+            if depth >= MAX_VALUE_NESTING {
+                return Err(invalid(
+                    position,
+                    format!("value nesting exceeded {MAX_VALUE_NESTING} levels"),
+                ));
+            }
+            parse_array(scanner, depth + 1)
+        }
+        Some('{') => {
+            if depth >= MAX_VALUE_NESTING {
+                return Err(invalid(
+                    position,
+                    format!("value nesting exceeded {MAX_VALUE_NESTING} levels"),
+                ));
+            }
+            parse_inline_table(scanner, depth + 1)
+        }
         Some('\'') => Err(invalid(
             position,
             "literal strings are not supported; use a double-quoted basic string",
@@ -458,7 +483,7 @@ fn parse_boolean(scanner: &mut Scanner) -> Result<SpannedValue, RuntimeError> {
     }
 }
 
-fn parse_array(scanner: &mut Scanner) -> Result<SpannedValue, RuntimeError> {
+fn parse_array(scanner: &mut Scanner, depth: usize) -> Result<SpannedValue, RuntimeError> {
     let position = scanner.position();
     scanner.bump();
     let mut values = Vec::new();
@@ -475,7 +500,7 @@ fn parse_array(scanner: &mut Scanner) -> Result<SpannedValue, RuntimeError> {
             }
             Some(_) => {}
         }
-        values.push(parse_value(scanner)?);
+        values.push(parse_value(scanner, depth)?);
         skip_trivia(scanner)?;
         match scanner.peek() {
             Some(',') => scanner.bump(),
@@ -497,7 +522,7 @@ fn parse_array(scanner: &mut Scanner) -> Result<SpannedValue, RuntimeError> {
     }
 }
 
-fn parse_inline_table(scanner: &mut Scanner) -> Result<SpannedValue, RuntimeError> {
+fn parse_inline_table(scanner: &mut Scanner, depth: usize) -> Result<SpannedValue, RuntimeError> {
     let position = scanner.position();
     let start_line = scanner.line;
     scanner.bump();
@@ -527,7 +552,7 @@ fn parse_inline_table(scanner: &mut Scanner) -> Result<SpannedValue, RuntimeErro
         skip_horizontal_ws(scanner);
         expect_char(scanner, '=', "expected `=` after a key")?;
         skip_horizontal_ws(scanner);
-        let value = parse_value(scanner)?;
+        let value = parse_value(scanner, depth)?;
         if scanner.line != start_line {
             return Err(invalid(position, "inline tables must stay on one line"));
         }

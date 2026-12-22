@@ -19,9 +19,8 @@ use std::time::{Duration, Instant};
 use freya_rune::desktop::{compose_desktop, DesktopConfig};
 use freya_rune::{BridgeStatus, ShellState};
 use freya_runtime::{
-    AppConfigSchemas, HostValue, PackageId, Profile, ProfileConfigAdapter, ProfileFileAdapter,
-    ProfileId, ProfileName, ProfileStore, UiActionRequest, UiActionToken, UiNode, UiSlot,
-    UiSnapshot,
+    AppConfigSchemas, PackageId, Profile, ProfileConfigAdapter, ProfileFileAdapter, ProfileId,
+    ProfileName, ProfileStore, UiNode, UiSlot, UiSnapshot,
 };
 use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime as RuneRuntime};
 
@@ -143,10 +142,6 @@ fn focus_and_type(rune: &mut RuneRuntime<ShellState>, key: &str, text: &str) {
     let _changed = rune.frame(0.0);
 }
 
-fn press_enter(rune: &mut RuneRuntime<ShellState>) {
-    rune.key(KeyEvent::from(Key::Enter));
-}
-
 fn snapshot(rune: &RuneRuntime<ShellState>) -> UiSnapshot {
     match rune.state.presentation().snapshot() {
         Some(snapshot) => snapshot.clone(),
@@ -265,22 +260,6 @@ fn checkbox_checked(snapshot: &UiSnapshot, key: &str) -> Option<bool> {
         })
 }
 
-fn snapshot_action_token(snapshot: &UiSnapshot, node_key: &str) -> Option<UiActionToken> {
-    snapshot
-        .views()
-        .iter()
-        .filter(|view| view.contribution_id().as_str() == AUTOMATION_VIEW_ID)
-        .find_map(|view| match node_by_key(view.tree().root(), node_key) {
-            Some(
-                UiNode::Button { action, .. }
-                | UiNode::TextInput { action, .. }
-                | UiNode::Select { action, .. }
-                | UiNode::Checkbox { action, .. },
-            ) => Some(*action),
-            _ => None,
-        })
-}
-
 #[test]
 fn desktop_composes_automation_default_app_and_headless_shell_round_trips_jobs_and_cleanup() {
     let directory = TestDirectory::new("desktop-compose");
@@ -384,8 +363,8 @@ fn desktop_composes_automation_default_app_and_headless_shell_round_trips_jobs_a
         "the inactive Chat app must render no elements in the host slots"
     );
 
-    // Controlled typing stays local on the UI thread and dispatches no action
-    // until Return submits the composed draft.
+    // Controlled typing stays local on the UI thread; clicking the primary
+    // submit button sends the current editor draft without a prior Return.
     let initial_revision = snapshot(&rune).revision();
     focus_and_type(
         &mut rune,
@@ -398,19 +377,6 @@ fn desktop_composes_automation_default_app_and_headless_shell_round_trips_jobs_a
         "local typing on the UI thread must not call the runtime or Lua"
     );
     assert!(rune.state.run().is_none(), "UI interaction is not a run");
-    press_enter(&mut rune);
-    assert!(
-        wait_for_state(&mut rune, LAUNCH_TIMEOUT, |state| {
-            state.presentation().snapshot().is_some_and(|snapshot| {
-                snapshot.revision() > initial_revision
-                    && text_input_value(snapshot, "task-input").as_deref()
-                        == Some("hello automation")
-                    && text_by_key(snapshot, "automation-status").as_deref()
-                        == Some("Status: Ready")
-            })
-        }),
-        "the composed task input action did not commit the controlled draft"
-    );
 
     // Checkbox clicks toggle the host-owned controlled state and dispatch the
     // declared boolean action payload.
@@ -441,44 +407,50 @@ fn desktop_composes_automation_default_app_and_headless_shell_round_trips_jobs_a
         "clicking the hide-finished checkbox again did not restore the filter"
     );
 
-    // Clicking the rendered select dispatches its current selected option; the
-    // app action accepts it and publishes a newer revision. A later action from
-    // the bounded frontend queue selects the words operation with the fresh
-    // token without calling Lua or the runtime on the UI thread.
+    // The rendered select opens a real host-owned listbox popup; choosing a
+    // non-current option dispatches the declared action through the UI and
+    // reflects the controlled selection from the next snapshot.
     let before_select_click = snapshot(&rune).revision();
     click(&mut rune, "freya:automation.main:operation-select");
+    let _changed = rune.frame(0.0);
+    let elements = rune.elements();
+    assert!(
+        element_with_key(
+            &elements,
+            "freya:automation.main:operation-select:option:words"
+        )
+        .is_some(),
+        "opening the operation select must render its option listbox"
+    );
+    assert_eq!(
+        snapshot(&rune).revision(),
+        before_select_click,
+        "opening a select popup must not dispatch an action"
+    );
+    click(
+        &mut rune,
+        "freya:automation.main:operation-select:option:words",
+    );
     assert!(
         wait_for_state(&mut rune, LAUNCH_TIMEOUT, |state| {
             state.presentation().snapshot().is_some_and(|snapshot| {
                 snapshot.revision() > before_select_click
-                    && select_value(snapshot, "operation-select").as_deref() == Some("checksum")
+                    && select_value(snapshot, "operation-select").as_deref() == Some("words")
             })
         }),
-        "clicking the operation select did not round-trip through its action"
+        "selecting the words option through the popup did not update the controlled snapshot"
     );
-    let select_token = match snapshot_action_token(&snapshot(&rune), "operation-select") {
-        Some(token) => token,
-        None => panic!("the operation select action token is missing from the snapshot"),
-    };
-    let select_request = UiActionRequest::new(
-        select_token,
-        HostValue::map([("selected".to_owned(), HostValue::String("words".to_owned()))]),
-    );
-    expect_ok(
-        controller.action_queue().try_submit(select_request),
-        "submit select action",
-    );
+    let _changed = rune.frame(0.0);
+    let elements = rune.elements();
     assert!(
-        wait_for_state(&mut rune, LAUNCH_TIMEOUT, |state| {
-            state.presentation().snapshot().is_some_and(|snapshot| {
-                select_value(snapshot, "operation-select").as_deref() == Some("words")
-            })
-        }),
-        "the queued operation select action did not update the snapshot"
+        element_with_key(&elements, "freya:automation.main:operation-select:listbox")
+            .is_none_or(|element| element.exiting),
+        "choosing an option must close the select listbox"
     );
 
-    // Submitting through the rendered primary button runs the Lua job callback
-    // off the UI thread and publishes the bounded result into the snapshot.
+    // Submitting through the rendered primary button sends the current local
+    // draft without requiring a prior Return, and the accepted snapshot clears
+    // the controlled input.
     click(&mut rune, "freya:automation.main:submit-button");
     assert!(
         wait_for_state(&mut rune, LAUNCH_TIMEOUT, |state| {
@@ -521,19 +493,14 @@ fn desktop_composes_automation_default_app_and_headless_shell_round_trips_jobs_a
         "the refresh button did not reconcile and re-render the job summary"
     );
 
-    // Select the pairs operation, compose malformed input and submit it; the
-    // job failure is rendered as a bounded error line while history remains.
-    let pairs_token = match snapshot_action_token(&snapshot(&rune), "operation-select") {
-        Some(token) => token,
-        None => panic!("the operation select token is missing before selecting pairs"),
-    };
-    let pairs_request = UiActionRequest::new(
-        pairs_token,
-        HostValue::map([("selected".to_owned(), HostValue::String("pairs".to_owned()))]),
-    );
-    expect_ok(
-        controller.action_queue().try_submit(pairs_request),
-        "submit pairs select action",
+    // Select the pairs operation through the UI, type malformed input without
+    // pressing Return, and submit it; the job failure is rendered as a bounded
+    // error line while history remains.
+    click(&mut rune, "freya:automation.main:operation-select");
+    let _changed = rune.frame(0.0);
+    click(
+        &mut rune,
+        "freya:automation.main:operation-select:option:pairs",
     );
     assert!(
         wait_for_state(&mut rune, LAUNCH_TIMEOUT, |state| {
@@ -544,15 +511,6 @@ fn desktop_composes_automation_default_app_and_headless_shell_round_trips_jobs_a
         "the pairs operation did not become selected"
     );
     focus_and_type(&mut rune, "freya:automation.main:task-input", "not a pair");
-    press_enter(&mut rune);
-    assert!(
-        wait_for_state(&mut rune, LAUNCH_TIMEOUT, |state| {
-            state.presentation().snapshot().is_some_and(|snapshot| {
-                text_input_value(snapshot, "task-input").as_deref() == Some("not a pair")
-            })
-        }),
-        "the malformed pairs input draft did not commit"
-    );
     click(&mut rune, "freya:automation.main:submit-button");
     assert!(
         wait_for_state(&mut rune, LAUNCH_TIMEOUT, |state| {

@@ -716,3 +716,98 @@ fn oversized_inputs_and_invalid_specs_are_rejected_before_acceptance() {
             == JobState::Queued
     );
 }
+
+#[test]
+fn revoking_a_staged_newer_generation_keeps_the_older_generation_serving() {
+    let limits = match JobLimits::new(8, 1, 8) {
+        Ok(limits) => limits,
+        Err(error) => panic!("the test limits must be valid: {error}"),
+    };
+    let (coordinator, _event_log) = test_coordinator(limits);
+    let plugin = test_plugin("plugin.staged-reload");
+    let serving_generation = Generation::allocate();
+    let staged_generation = Generation::allocate();
+    assert!(staged_generation > serving_generation);
+    let (running_id, running_handle) =
+        submit(&coordinator, &plugin, serving_generation, "serving-running");
+    let (queued_id, _queued_handle) =
+        submit(&coordinator, &plugin, serving_generation, "serving-queued");
+    let started = coordinator.start_ready();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].job_id, running_id);
+    let cancellation = started[0].context.cancellation().clone();
+
+    // A failed staged activation rolls back its own generation only.
+    coordinator.revoke_plugin_generation(
+        &plugin,
+        staged_generation,
+        "the staged activation rollback ended before the job completed",
+    );
+
+    assert!(
+        !cancellation.is_cancelled(),
+        "a staged rollback must not cancel the still-serving generation's running job"
+    );
+    assert_eq!(
+        coordinator
+            .record_for_binding(&plugin, serving_generation, running_id)
+            .map(|record| record.state()),
+        Ok(JobState::Running),
+        "the serving generation's job stays readable"
+    );
+    let summaries = match coordinator.list_for_binding(&plugin, serving_generation) {
+        Ok(summaries) => summaries,
+        Err(error) => panic!("listing the serving generation failed: {error}"),
+    };
+    assert_eq!(summaries.len(), 2);
+    let (late_id, _late_handle) = submit(&coordinator, &plugin, serving_generation, "serving-late");
+    assert_eq!(
+        coordinator
+            .record_for_binding(&plugin, serving_generation, late_id)
+            .map(|record| record.state()),
+        Ok(JobState::Queued)
+    );
+    assert!(
+        coordinator
+            .cancel_for_binding(
+                &plugin,
+                serving_generation,
+                queued_id,
+                "cancelled by caller"
+            )
+            .is_ok_and(|cancelled| cancelled),
+        "the serving generation can still cancel its own queued job"
+    );
+    match coordinator.subscribe_for_binding(&plugin, serving_generation, running_id) {
+        Ok(JobWaitStart::Waiting(_)) => {}
+        other => panic!("the serving generation must still subscribe to its job: {other:?}"),
+    }
+    coordinator.finish(
+        running_id,
+        JobExecutionOutcome::Succeeded(HostValue::Bool(true)),
+    );
+    let record = match futures_block_on(running_handle.wait()) {
+        Ok(record) => record,
+        Err(error) => panic!("the serving generation waiter failed: {error}"),
+    };
+    assert_eq!(record.state(), JobState::Succeeded);
+    let started = coordinator.start_ready();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].job_id, late_id);
+
+    expect_code(
+        coordinator.submit(
+            plugin.clone(),
+            staged_generation,
+            spec("staged-late"),
+            job_noop_work(),
+        ),
+        RuntimeErrorCode::JobRejected,
+        "the rolled-back staged generation stays tombstoned",
+    );
+    expect_code(
+        coordinator.record_for_binding(&plugin, staged_generation, running_id),
+        RuntimeErrorCode::JobRejected,
+        "the rolled-back staged generation stays rejected",
+    );
+}

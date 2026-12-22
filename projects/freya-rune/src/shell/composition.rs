@@ -165,10 +165,13 @@ fn compose_dialog(state: &ShellState, theme: &PresentationTheme) -> Option<El> {
         .map(str::to_owned)
         .filter(|body| !body.is_empty());
     let pending_count = state.presentation().pending_interactions().len();
+    let resolution_pending = state.presentation().interaction_resolution_pending(token);
     let mut dialog = col()
         .key(host_key("dialog"))
         .role("dialog")
         .label(title.clone())
+        .modal_trap()
+        .a11y_modal()
         .gap(tok::space::S2)
         .padding(tok::space::S3)
         .w(420.0)
@@ -201,26 +204,32 @@ fn compose_dialog(state: &ShellState, theme: &PresentationTheme) -> Option<El> {
         .key(host_key("dialog:actions"))
         .items_center()
         .gap(tok::space::S1)
-        .child(host_button(
-            host_key("dialog:approve"),
-            "Approve".to_owned(),
-            primary_style(),
-            theme,
-            interaction_handler(token, ApprovalDecision::Approve),
-        ))
-        .child(host_button(
+        .child(
+            host_action_button(
+                host_key("dialog:approve"),
+                "Approve".to_owned(),
+                primary_style(),
+                theme,
+                interaction_handler(token, ApprovalDecision::Approve),
+                resolution_pending,
+            )
+            .autofocus(),
+        )
+        .child(host_action_button(
             host_key("dialog:deny"),
             "Deny".to_owned(),
             secondary_style(Some(UiTone::Danger)),
             theme,
             interaction_handler(token, ApprovalDecision::Deny),
+            resolution_pending,
         ))
-        .child(host_button(
+        .child(host_action_button(
             host_key("dialog:cancel"),
             "Cancel".to_owned(),
             secondary_style(None),
             theme,
             interaction_handler(token, ApprovalDecision::Cancel),
+            resolution_pending,
         ));
     dialog = dialog.child(actions);
     let overlay = el()
@@ -397,17 +406,18 @@ fn compose_run_bar(state: &ShellState, theme: &PresentationTheme) -> El {
         .key(host_key("run:controls"))
         .items_center()
         .gap(tok::space::S1)
-        .child(host_text_input(
-            host_key("run:command-input"),
-            "Run command",
-            state.presentation().run_command_draft(),
+        .child(host_text_input(HostTextInput {
+            key: host_key("run:command-input"),
+            label: "Run command",
+            edit: state.presentation().run_command_draft(),
             theme,
-            ShellState::run_command_edit_mut,
-            !can_start,
-            |state: &mut ShellState, _tx: &mut Tx| {
+            lens: ShellState::run_command_edit_mut,
+            max_bytes: MAX_RUN_COMMAND_NAME_BYTES,
+            disabled: !can_start,
+            submit: |state: &mut ShellState, _tx: &mut Tx| {
                 let _ignored = state.submit_run_command();
             },
-        ))
+        }))
         .child(host_action_button(
             host_key("run:start"),
             "Start run".to_owned(),
@@ -418,17 +428,18 @@ fn compose_run_bar(state: &ShellState, theme: &PresentationTheme) -> El {
             }),
             !command_ready,
         ))
-        .child(host_text_input(
-            host_key("run:steer-input"),
-            "Steer input",
-            state.presentation().run_steer_draft(),
+        .child(host_text_input(HostTextInput {
+            key: host_key("run:steer-input"),
+            label: "Steer input",
+            edit: state.presentation().run_steer_draft(),
             theme,
-            ShellState::run_steer_edit_mut,
-            !can_steer,
-            |state: &mut ShellState, _tx: &mut Tx| {
+            lens: ShellState::run_steer_edit_mut,
+            max_bytes: MAX_RUN_STEER_INPUT_BYTES,
+            disabled: !can_steer,
+            submit: |state: &mut ShellState, _tx: &mut Tx| {
                 let _ignored = state.submit_run_steer();
             },
-        ))
+        }))
         .child(host_action_button(
             host_key("run:steer-send"),
             "Send steer".to_owned(),
@@ -479,15 +490,31 @@ fn compose_run_bar(state: &ShellState, theme: &PresentationTheme) -> El {
         .child(controls)
 }
 
-fn host_text_input(
+struct HostTextInput<'a, Submit> {
     key: String,
-    label: &str,
-    edit: &TextEdit,
-    theme: &PresentationTheme,
-    lens: for<'a> fn(&'a mut ShellState) -> &'a mut TextEdit,
+    label: &'a str,
+    edit: &'a TextEdit,
+    theme: &'a PresentationTheme,
+    lens: for<'b> fn(&'b mut ShellState) -> &'b mut TextEdit,
+    max_bytes: usize,
     disabled: bool,
-    submit: impl Fn(&mut ShellState, &mut Tx) + 'static,
-) -> El {
+    submit: Submit,
+}
+
+fn host_text_input<Submit>(input: HostTextInput<'_, Submit>) -> El
+where
+    Submit: Fn(&mut ShellState, &mut Tx) + 'static,
+{
+    let HostTextInput {
+        key,
+        label,
+        edit,
+        theme,
+        lens,
+        max_bytes,
+        disabled,
+        submit,
+    } = input;
     let palette = theme.field_palette(UiStyle::default());
     let mut field = rune_text_input(edit, tok::type_::BODY)
         .key(key)
@@ -495,7 +522,8 @@ fn host_text_input(
         .single_line()
         .focusable(!disabled)
         .disabled(disabled)
-        .color(palette.text);
+        .color(palette.text)
+        .max_len(max_bytes);
     if let Some(fill) = palette.fill {
         field = field.fill(fill);
     }
@@ -509,9 +537,35 @@ fn host_text_input(
         .on_edit_opt(rune::edit_access_opt(move |state: &mut ShellState| {
             Some(lens(state))
         }))
+        .on_input_change(move |state: &mut ShellState, _tx: &mut Tx| {
+            truncate_text_edit_bytes(lens(state), max_bytes);
+        })
         .on_submit(move |state: &mut ShellState, tx: &mut Tx| {
             submit(state, tx);
         })
+}
+
+fn truncate_text_edit_bytes(edit: &mut TextEdit, max_bytes: usize) {
+    if edit.text.len() <= max_bytes {
+        return;
+    }
+    let mut boundary = max_bytes;
+    while boundary > 0 && !edit.text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let text = edit.text[..boundary].to_owned();
+    let anchor = clamp_text_offset(&text, edit.anchor);
+    let focus = clamp_text_offset(&text, edit.focus);
+    edit.replace_text(text);
+    edit.set_selection(anchor, focus);
+}
+
+fn clamp_text_offset(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 fn slot_region(slot: UiSlot, theme: &PresentationTheme, content: &SlotContent<'_>) -> El {

@@ -4,9 +4,11 @@
 mod common;
 mod support;
 
+use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use freya_capabilities::{ScriptedGate, ScriptedGenerator};
 use freya_kernel::{Kernel, PluginFactory, PluginId, ScopeVisibility};
 use freya_lua_host::{HostValue, LuaHostErrorCode};
 use freya_runtime::{
@@ -14,6 +16,7 @@ use freya_runtime::{
     LuaPluginFactory, PackageSource, PromptSectionRequest, Runtime, RuntimeErrorCode,
     MAX_PROMPT_SECTION_BYTES,
 };
+use purr_kit::inference::Provider;
 
 use common::{block_on, expect_ok};
 use support::{expect_err, test_dispatcher};
@@ -504,7 +507,8 @@ fn scoped_events_dispatch_transform_and_intercept_with_instance_and_local_scopes
     let context = CallContext::new()
         .with_app("ext.events.app")
         .with_instance(instance.as_str())
-        .with_plugin("ext.events.app");
+        .with_plugin("ext.events.app")
+        .with_activation_generation(app_runtime.generation().to_string());
 
     let _ = block_on(app_runtime.invoke_command("emit_transform", HostValue::Null, &context));
     let transformed = wait_for_non_null(&app_runtime, &context);
@@ -565,11 +569,13 @@ fn scoped_events_reject_spoofed_instance_identity_and_stay_isolated() {
     let first_context = CallContext::new()
         .with_app("ext.events.iso")
         .with_instance(first.as_str())
-        .with_plugin("ext.events.iso");
+        .with_plugin("ext.events.iso")
+        .with_activation_generation(first_runtime.generation().to_string());
     let second_context = CallContext::new()
         .with_app("ext.events.iso")
         .with_instance(second.as_str())
-        .with_plugin("ext.events.iso");
+        .with_plugin("ext.events.iso")
+        .with_activation_generation(second_runtime.generation().to_string());
 
     let _ = block_on(first_runtime.invoke_command("emit_ping", HostValue::Null, &first_context));
     let _ = wait_for_non_null(&first_runtime, &first_context);
@@ -664,4 +670,187 @@ fn prompt_sections_are_not_hardcoded_and_section_text_is_bounded() {
     )));
     assert_eq!(error.code(), RuntimeErrorCode::ExtensionRejected);
     assert!(error.to_string().contains("must not exceed"));
+}
+
+const CROSS_REALM_APP: &str = r#"
+freya.events.on("test.deadlock.event", function() end)
+freya.context.register_service("test.deadlock.a", function(input)
+    local ok, report = pcall(function()
+        return freya.hooks.invoke("test.deadlock", "observe", { mode = input.mode })
+    end)
+    if not ok then
+        return { ok = false, error = tostring(report) }
+    end
+    local failures = {}
+    for index, failure in ipairs(report.failures) do
+        failures[index] = failure
+    end
+    return { ok = true, invoked = report.invoked, failures = failures }
+end)
+"#;
+
+const CROSS_REALM_HOOK_PLUGIN: &str = r#"
+freya.hooks.register({ name = "test.deadlock", mode = "observe" }, function(event)
+    local mode = event.payload.mode
+    if mode == "reject" then
+        local ok, err = pcall(function()
+            return freya.services.call("test.deadlock.a", { mode = "nested" })
+        end)
+        if ok then
+            error("EXPECTED_REJECTION: nested call unexpectedly succeeded")
+        end
+        error("REJECTION:" .. tostring(err))
+    elseif mode == "gate" then
+        local ok, err = pcall(function()
+            return freya.services.call("test.deadlock.c", {})
+        end)
+        if not ok then
+            error("GATE_FAILED:" .. tostring(err))
+        end
+    else
+        error("UNEXPECTED_MODE:" .. tostring(mode))
+    end
+end)
+"#;
+
+const CROSS_REALM_GATE_PLUGIN: &str = r#"
+freya.context.register_service("test.deadlock.c", function()
+    local reply = freya.llm.generate({ prompt = "deadlock gate", model = "scripted/model" })
+    return { text = reply.text }
+end)
+"#;
+
+fn gated_extension_runtime() -> (Runtime, ScriptedGate, std::sync::mpsc::Receiver<()>) {
+    let gate = ScriptedGate::new();
+    let (entered_tx, entered_rx) = channel();
+    let generator = match ScriptedGenerator::with_text("scripted/model", "answer") {
+        Ok(generator) => generator
+            .with_gate(gate.clone())
+            .with_entry_signal(entered_tx),
+        Err(error) => panic!("scripted generator: {error}"),
+    };
+    let runtime = Runtime::new(Provider::new(Arc::new(generator)));
+    (runtime, gate, entered_rx)
+}
+
+#[test]
+fn cross_realm_hook_service_and_event_dispatch_reject_blocked_realms_without_deadlock() {
+    let (runtime, gate, entered_rx) = gated_extension_runtime();
+    let app = LuaPackage::new("ext.deadlock.app", "1.0.0")
+        .provide("test.deadlock.a")
+        .with_source(PackageSource::inline(
+            CROSS_REALM_APP,
+            "@ext.deadlock.app/init.lua",
+        ));
+    let hook_plugin = LuaPackage::new("ext.deadlock.hook", "1.0.0")
+        .require("test.deadlock.a")
+        .require("test.deadlock.c")
+        .with_source(PackageSource::inline(
+            CROSS_REALM_HOOK_PLUGIN,
+            "@ext.deadlock.hook/init.lua",
+        ));
+    let gate_plugin = LuaPackage::new("ext.deadlock.gate", "1.0.0")
+        .provide("test.deadlock.c")
+        .with_source(PackageSource::inline(
+            CROSS_REALM_GATE_PLUGIN,
+            "@ext.deadlock.gate/init.lua",
+        ));
+    let instance = expect_ok(block_on(
+        runtime.start_app(app, vec![hook_plugin, gate_plugin]),
+    ));
+    let handle = runtime.handle();
+
+    // Plugin B's hook callback calls back into plugin A's service while A is
+    // parked waiting for the hook chain. The call must fail fast with a
+    // structured SERVICE_REJECTED instead of deadlocking both realms.
+    let (reject_tx, reject_rx) = channel();
+    let reject_handle = handle.clone();
+    let reject_instance = instance.clone();
+    let reject_worker = std::thread::spawn(move || {
+        let result = block_on(reject_handle.call_service(
+            &reject_instance,
+            "test.deadlock.a",
+            HostValue::map([("mode".to_owned(), HostValue::String("reject".to_owned()))]),
+        ));
+        let _sent = reject_tx.send(result);
+    });
+    let rejected = match reject_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(error) => panic!("the cross-realm hook call did not fail fast: {error}"),
+    };
+    let rejected = expect_ok(rejected);
+    assert_eq!(
+        rejected.get("ok"),
+        Some(&HostValue::Bool(true)),
+        "{rejected:?}"
+    );
+    let failures = match rejected.get("failures") {
+        Some(HostValue::Array(failures)) => failures.clone(),
+        other => panic!("expected hook failures array, got {other:?}"),
+    };
+    assert_eq!(failures.len(), 1, "{rejected:?}");
+    let failure = failures[0].as_str().unwrap_or("");
+    assert!(
+        failure.contains("SERVICE_REJECTED") && failure.contains("blocked realm"),
+        "the hook callback must observe the structured blocked-realm rejection: {failure}"
+    );
+    reject_worker
+        .join()
+        .unwrap_or_else(|_| panic!("reject worker panicked"));
+
+    // While A is blocked waiting for a hook whose callback waits on a gated
+    // model call, an event dispatched into A must fail fast as well.
+    let (gate_tx, gate_rx) = channel();
+    let gate_handle = handle.clone();
+    let gate_instance = instance.clone();
+    let gate_worker = std::thread::spawn(move || {
+        let result = block_on(gate_handle.call_service(
+            &gate_instance,
+            "test.deadlock.a",
+            HostValue::map([("mode".to_owned(), HostValue::String("gate".to_owned()))]),
+        ));
+        let _sent = gate_tx.send(result);
+    });
+    match entered_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(()) => {}
+        Err(error) => panic!("the gated model call was not entered: {error}"),
+    }
+
+    let (emit_tx, emit_rx) = channel();
+    let emit_handle = handle.clone();
+    let emit_instance = instance.clone();
+    let started = Instant::now();
+    let emit_worker = std::thread::spawn(move || {
+        let result =
+            block_on(emit_handle.emit(&emit_instance, "test.deadlock.event", HostValue::Null));
+        let _sent = emit_tx.send(result);
+    });
+    let emitted = match emit_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(error) => panic!("event dispatch into a blocked realm did not fail fast: {error}"),
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the blocked-realm event dispatch did not fail fast"
+    );
+    let _ = emitted;
+    emit_worker
+        .join()
+        .unwrap_or_else(|_| panic!("emit worker panicked"));
+
+    gate.open();
+    let gate_result = match gate_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(error) => panic!("the gated service call did not complete: {error}"),
+    };
+    let gate_result = expect_ok(gate_result);
+    assert_eq!(
+        gate_result.get("ok"),
+        Some(&HostValue::Bool(true)),
+        "{gate_result:?}"
+    );
+    gate_worker
+        .join()
+        .unwrap_or_else(|_| panic!("gate worker panicked"));
+    expect_ok(block_on(runtime.stop_app(&instance)));
 }

@@ -567,9 +567,27 @@ local function handle_select_job_action(arguments)
 end
 
 local function handle_submit_action(arguments)
-    local valid, code, detail = validate_empty_input(arguments, "submit")
-    if not valid then
-        return fail_status(code, detail, false)
+    if arguments == nil then
+        return perform_submit(state.input, state.operation, true, false)
+    end
+    if type(arguments) ~= "table" then
+        return fail_status("AUTOMATION_INVALID_REQUEST", "submit expects null or a table", false)
+    end
+    if arguments.value ~= nil then
+        if not has_only_fields(arguments, { value = true }) then
+            return fail_status("AUTOMATION_INVALID_REQUEST", "submit contains an unknown field", false)
+        end
+        local raw = arguments.value
+        if type(raw) ~= "string" then
+            return fail_status("AUTOMATION_INVALID_REQUEST", "submit expects a value string", false)
+        end
+        -- A declared draft-input button sends the current controlled draft as
+        -- `value`; preserve it on rejection and consume it when accepted.
+        state.input = raw
+        return perform_submit(raw, state.operation, true, false)
+    end
+    if not has_only_fields(arguments, {}) then
+        return fail_status("AUTOMATION_INVALID_REQUEST", "submit contains an unknown field", false)
     end
     return perform_submit(state.input, state.operation, true, false)
 end
@@ -914,6 +932,7 @@ local function render_tree()
                                 key = "submit-button",
                                 label = "Submit job",
                                 action = "submit",
+                                draft_input = "task-input",
                                 style = { variant = "primary" },
                             },
                             {
