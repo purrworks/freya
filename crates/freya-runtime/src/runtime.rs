@@ -6279,12 +6279,12 @@ end)
         };
         let runtime = Runtime::new(Provider::new(Arc::new(generator)));
         let state = Arc::clone(&runtime.handle.inner.state);
-        let app = LuaPackage::new("lua.dropped", "1.0.0").with_source(
-            freya_lua_host::PackageSource::inline(
+        let app = LuaPackage::new("lua.dropped", "1.0.0")
+            .require("missing.drop.service")
+            .with_source(freya_lua_host::PackageSource::inline(
                 r#"freya.app.command("run", function() return { ready = true } end)"#,
                 "@lua.dropped/init.lua",
-            ),
-        );
+            ));
 
         let handle = runtime.handle();
         let mut start = Box::pin(handle.start_app(app, Vec::new()));
@@ -6640,12 +6640,12 @@ end)
         );
         let state = Arc::clone(&runtime.handle.inner.state);
         let handle = runtime.handle();
-        let app = LuaPackage::new("lua.storage.drop-start", "1.0.0").with_source(
-            freya_lua_host::PackageSource::inline(
+        let app = LuaPackage::new("lua.storage.drop-start", "1.0.0")
+            .require("missing.drop.service")
+            .with_source(freya_lua_host::PackageSource::inline(
                 r#"freya.app.command("run", function() return { ready = true } end)"#,
                 "@lua.storage.drop-start/init.lua",
-            ),
-        );
+            ));
         let mut start = Box::pin(handle.start_app(app, Vec::new()));
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
@@ -6752,12 +6752,12 @@ end)
     fn dropping_the_start_future_mid_mount_revokes_pending_interactions() {
         let runtime = test_runtime();
         let state = Arc::clone(&runtime.handle.inner.state);
-        let app = LuaPackage::new("lua.interaction.drop-start", "1.0.0").with_source(
-            freya_lua_host::PackageSource::inline(
+        let app = LuaPackage::new("lua.interaction.drop-start", "1.0.0")
+            .require("missing.drop.service")
+            .with_source(freya_lua_host::PackageSource::inline(
                 r#"freya.app.command("run", function() return { ready = true } end)"#,
                 "@lua.interaction.drop-start/init.lua",
-            ),
-        );
+            ));
         let handle = runtime.handle();
         let mut start = Box::pin(handle.start_app(app, Vec::new()));
         let waker = Waker::noop();
@@ -8087,12 +8087,12 @@ end)
         let runtime = test_runtime();
         let state = Arc::clone(&runtime.handle.inner.state);
         let session = current_thread_session();
-        let app = LuaPackage::new("lua.ui.dropped-waiter", "1.0.0").with_source(
-            freya_lua_host::PackageSource::inline(
+        let app = LuaPackage::new("lua.ui.dropped-waiter", "1.0.0")
+            .require("missing.drop.service")
+            .with_source(freya_lua_host::PackageSource::inline(
                 r#"freya.app.command("run", function() return { ready = true } end)"#,
                 "@lua.ui.dropped-waiter/init.lua",
-            ),
-        );
+            ));
         let handle = runtime.handle();
         let mut start = Box::pin(handle.start_app(app, Vec::new()));
         let waker = Waker::noop();
