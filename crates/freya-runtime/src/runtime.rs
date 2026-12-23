@@ -2234,6 +2234,7 @@ impl AppInstance {
     /// enqueued onto that same blocked realm: that would deadlock both owner
     /// threads. The returned guard clears the mark on drop, including the
     /// error, cancellation and panic paths.
+    ///
     /// Atomically rejects a cross-realm wait whose target is blocked and
     /// marks `executing` as blocked when no target conflicts.
     ///
@@ -3917,17 +3918,15 @@ impl RuntimeHandle {
                 error.message()
             )));
         }
-        instance.ui.begin_ui_action();
+        let action_guard = instance.ui.begin_ui_action();
         let outcome = runtime
             .invoke_ui_action(view_id, action, values, &context)
             .await;
-        let suppressed = instance.ui.finish_ui_action();
+        action_guard.finish();
         match outcome {
             Ok(_value) => {
                 if instance.is_stopped() {
-                    if suppressed {
-                        instance.ui.request_drain();
-                    }
+                    instance.ui.request_drain();
                     return Err(RuntimeError::new(
                         RuntimeErrorCode::InstanceStopped,
                         format!(
@@ -3952,15 +3951,16 @@ impl RuntimeHandle {
                         })
                         .is_some_and(|runtime| runtime.plugin_id() == binding.plugin_id());
                 if !still_active {
-                    if suppressed {
-                        instance.ui.request_drain();
-                    }
+                    instance.ui.request_drain();
                     return Err(ui_action_rejected(format!(
                         "the plugin {} generation is no longer active",
                         binding.plugin_id()
                     )));
                 }
                 let rendered = instance.ui.mark_dirty_and_notify(binding.contribution_id());
+                if rendered.is_none() {
+                    instance.ui.request_drain();
+                }
                 if let Some(epoch) = rendered {
                     instance.ui.wait_settled(epoch).await?;
                 }
@@ -3976,9 +3976,7 @@ impl RuntimeHandle {
                 Ok(())
             }
             Err(error) => {
-                if suppressed {
-                    instance.ui.request_drain();
-                }
+                instance.ui.request_drain();
                 if instance.is_stopped() {
                     return Err(RuntimeError::new(
                         RuntimeErrorCode::InstanceStopped,

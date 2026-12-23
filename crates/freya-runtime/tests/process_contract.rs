@@ -1168,10 +1168,11 @@ fn process_runtime_drop_and_dropped_start_cleanup_revoke_access() {
     let dropped_runner = FakeRunner::new(default_output());
     let dropped_runtime = build_spy_runtime("drop-start", ProcessLimits::default(), dropped_runner);
     let dropped_spy = dropped_runtime.spy;
+    let waiting_package = app_package(APP_ID).require("missing.drop.service");
     let mut start = Box::pin(
         dropped_runtime
             .runtime
-            .start_app(app_package(APP_ID), Vec::new()),
+            .start_app(waiting_package, Vec::new()),
     );
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);

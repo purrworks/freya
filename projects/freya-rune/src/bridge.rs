@@ -1239,6 +1239,7 @@ impl BridgePresentation {
             self.clear_run_pending_submissions();
         }
         for settlement in update.settled_actions {
+            changed |= self.inputs.settle_action(settlement.token);
             if settlement.succeeded {
                 self.inputs.settle_submitted_draft(settlement.token);
             } else {

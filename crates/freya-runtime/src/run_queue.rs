@@ -172,7 +172,12 @@ fn validate_run_input(input: &HostValue, limits: &ValueLimits) -> Result<(), Run
             }
         }
     }
-    Ok(())
+    input.validate(limits).map_err(|error| {
+        run_input_rejected(format!(
+            "a run input exceeded the configured value limits: {}",
+            error.message()
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -313,6 +318,37 @@ mod tests {
             "valid input after rejected values",
         );
         assert_eq!(first, RunInputSequence::FIRST);
+    }
+
+    #[test]
+    fn whole_value_budgets_reject_run_inputs() {
+        let limits = ValueLimits {
+            max_total_values: 2,
+            ..ValueLimits::default()
+        };
+        let error = match validate_run_input(
+            &HostValue::Array(vec![HostValue::Null, HostValue::Null]),
+            &limits,
+        ) {
+            Ok(()) => panic!("array exceeding the total value budget was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), RuntimeErrorCode::RunInputRejected);
+        let limits = ValueLimits {
+            max_total_string_bytes: 4,
+            ..ValueLimits::default()
+        };
+        let error = match validate_run_input(
+            &HostValue::Array(vec![
+                HostValue::String("abc".to_owned()),
+                HostValue::String("de".to_owned()),
+            ]),
+            &limits,
+        ) {
+            Ok(()) => panic!("strings exceeding the total byte budget were accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), RuntimeErrorCode::RunInputRejected);
     }
 
     #[test]

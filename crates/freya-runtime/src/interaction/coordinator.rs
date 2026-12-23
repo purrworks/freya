@@ -488,11 +488,14 @@ impl InteractionCoordinator {
     ) -> usize {
         let removed = {
             let mut state = lock(&self.state);
-            let _inserted = state
+            let revoked = state
                 .revoked_generations
                 .entry(plugin_id.clone())
-                .or_default()
-                .insert(generation);
+                .or_default();
+            let _inserted = revoked.insert(generation);
+            while revoked.len() > 16 {
+                let _evicted = revoked.pop_first();
+            }
             let removed = take_matching(&mut state, |entry| {
                 entry.request.plugin_id() == plugin_id && entry.request.generation() == generation
             });

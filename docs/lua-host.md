@@ -563,16 +563,18 @@ full app reload UI, per-module hot replacement, durable app state migration acro
 package skill runtime, a persistent or network-backed search driver and a network vendor driver
 remain later milestones. The Rune desktop composition root discovers repository packages from
 explicit package roots (or the `FREYA_PACKAGE_ROOTS` environment variable used by `run_desktop`) or
-existing default roots under the current directory, feeds discovered manifest `ConfigSchema`s into
-`AppConfigSchemas`, loads an optional profile document from an explicit `DesktopConfig` path (or the
-`FREYA_PROFILE_PATH` environment variable used by `run_desktop`), resolves the active profile over
-`ProfileDefaults`, composes launcher entries from assembled app bundles and submits the resolved
-default app bundle launch through the bounded shell bridge; an unknown, non-app or broken default
-app fails startup with a structured `DesktopError` and no packaged app keeps the built-in demo
-fallback. It maps a configured provider/model reference through the `freya-capabilities` provider
-catalog into a real purr-kit `Provider` for `Runtime::new`. With no model selection it keeps the
-documented provider-less fallback; an unregistered provider or invalid selection fails startup with
-a structured error instead of falling back. The catalog registers the deterministic
+the default candidate roots (current-directory then executable-adjacent roots, preferring the first
+launchable app, propagating malformed default-root discovery errors and retaining the first valid
+non-empty root set), feeds discovered manifest `ConfigSchema`s into `AppConfigSchemas`, loads an
+optional profile document from an explicit `DesktopConfig` path (or the `FREYA_PROFILE_PATH`
+environment variable used by `run_desktop`), resolves the active profile over `ProfileDefaults`,
+composes launcher entries from assembled app bundles and submits the resolved default app bundle
+launch through the bounded shell bridge; an unknown, non-app or broken default app fails startup
+with a structured `DesktopError` and no packaged app keeps the built-in demo fallback. It maps a
+configured provider/model reference through the `freya-capabilities` provider catalog into a real
+purr-kit `Provider` for `Runtime::new`. With no model selection it keeps the documented
+provider-less fallback; an unregistered provider or invalid selection fails startup with a
+structured error instead of falling back. The catalog registers the deterministic
 `ScriptedProviderAdapter` under the explicit `scripted` provider id, and the discovered catalog,
 bundles and default bundle stay exposed on the composed desktop context as owned data.
 
@@ -791,12 +793,12 @@ Runtime resolution validates that the activation generation token matches the li
 generation and that the exact package runtime generation is active. A staged reload entry load
 carries the new generation token while the serving published generation is still old, and an
 in-flight old-generation callback keeps its old token after publication; capability-bearing host
-operations (storage, network, process, tools, UI actions and local assets) fail closed with
-`CAPABILITY_DENIED` before any broker check or backend operation, and interaction/job resolution
-rejects them with their structured rejection codes. Model generation calls and UI invalidation
-without an explicit capability broker still follow their documented broker-enforcement status rather
-than being rejected solely by the generation token. Missing caller identity or a generation token
-mismatch on a capability-bearing call fails closed with `CAPABILITY_DENIED`.
+operations (storage, network, process, tools and local assets) fail closed with `CAPABILITY_DENIED`
+before any broker check or backend operation, and interaction/job resolution rejects them with their
+structured rejection codes. Model generation calls and UI invalidation without an explicit
+capability broker still follow their documented broker-enforcement status rather than being rejected
+solely by the generation token. Missing caller identity or a generation token mismatch on a
+capability-bearing call fails closed with `CAPABILITY_DENIED`.
 
 Consider a low-privilege app calling a high-privilege host plugin:
 

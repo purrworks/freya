@@ -19,6 +19,7 @@
 //! arguments, tool execution error) with stable [`RuntimeErrorCode`] and
 //! [`LuaHostErrorCode`] spellings.
 
+use freya_kernel::PluginId;
 use freya_lua_host::{CallContext, HostValue, LuaHostError, LuaHostErrorCode, ValueLimits};
 use purr_kit::message::{Content, ToolArguments, ToolDefinition, ToolName};
 use purr_kit::tool::CapSet;
@@ -35,6 +36,7 @@ pub(crate) struct PreparedToolCall {
     pub(crate) instance: std::sync::Arc<AppInstance>,
     pub(crate) tool: ToolName,
     pub(crate) arguments: ToolArguments,
+    pub(crate) owner_plugin: Option<PluginId>,
 }
 
 /// Why a tool call was rejected before any Lua callback ran.
@@ -104,10 +106,12 @@ pub(crate) fn prepare_tool_call(
             "tool arguments for `{tool}` are invalid: {error}; recovery: pass a JSON object matching the tool input_schema"
         ))
     })?;
+    let owner_plugin = instance.tool_source.owner_plugin(&tool);
     Ok(PreparedToolCall {
         instance: std::sync::Arc::clone(instance),
         tool,
         arguments,
+        owner_plugin,
     })
 }
 

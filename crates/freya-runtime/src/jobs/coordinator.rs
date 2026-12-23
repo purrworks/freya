@@ -882,11 +882,14 @@ impl JobCoordinator {
         reason: &str,
     ) {
         let mut state = lock(&self.state);
-        let _inserted = state
-            .revoked_generations
-            .entry(plugin.clone())
-            .or_default()
-            .insert(generation);
+        let revoked = state.revoked_generations.entry(plugin.clone()).or_default();
+        let _inserted = revoked.insert(generation);
+        // Keep a bounded recent history even for a package that reloads
+        // repeatedly without ever submitting a job; older generations are
+        // fenced by the runtime activation and the live-generation watermark.
+        while revoked.len() > 16 {
+            let _evicted = revoked.pop_first();
+        }
         let affected: Vec<JobId> = state
             .active
             .iter()

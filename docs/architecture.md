@@ -83,8 +83,10 @@ isolated collections, deterministic BM25 ranking and paging, cancellation and po
 revocation and stable `SEARCH_*` errors bound to host-issued `SearchAccess`); no network vendor
 driver is enabled under the current feature contract. The `freya` executable exists as the first
 desktop smoke slice: it discovers repository Lua packages from explicit package roots or the default
-`bundles/`, `plugins/` and `skills/` roots, binds `manifest/v1` manifests and builds launchable app
-bundles with private plugins, loads an optional `profile/v1` profile document, validates app
+candidate roots (current-directory and executable-adjacent `bundles/`, `plugins/` and `skills/`,
+choosing the first candidate with a launchable app, propagating malformed discovery errors and
+retaining the first valid non-empty root set), binds `manifest/v1` manifests and builds launchable
+app bundles with private plugins, loads an optional `profile/v1` profile document, validates app
 settings against discovered manifest config schemas, resolves a configured provider/model selection
 through the `freya-capabilities` provider catalog into `Runtime::new` (with the documented
 provider-less fallback when no model selection is configured and a structured startup error for
@@ -1035,25 +1037,25 @@ manifests. The schema is closed for `manifest/v1` and contains no chat, persona,
 or subagent fields. Manifest parsing and path confinement are implemented in
 `freya-runtime::manifest`; repository discovery, layout validation, manifest-to-`LuaPackage` binding
 and app bundle assembly are implemented in `freya-runtime::package`. `discover_packages` scans
-configured package roots deterministically, ignores hidden entries at a package root and an optional
-non-empty `README.md`, requires real package directories with regular `app.toml`, confines each
-entry under the canonical package root, validates every package tree with the shared bounded walker
-that installation also uses (hidden entries inside a package, non-`app.toml` files other than `.lua`
-sources, symlinks, special files, invalid Lua sources and the `PackageInstallLimits` file count,
-directory count, per-file byte, total byte, relative path length and depth bounds all fail closed;
-defaults are 256 files, 64 directories, 1 MiB per file, 4 MiB total, 16 nested directories and
-512-byte relative paths), rejects duplicate ids across roots, and returns owned descriptors with
-manifest, canonical root, resolved entry and manifest-bound `LuaPackage`. The binding preserves
-package id, version, provided/required/optional service names, metadata, UI declaration and config
-schema, uses the canonical package root as the package-local `require` root and keeps
-`RealmTrustMode::AppManaged`; capability declarations stay requests. The repository package roots
-`bundles/`, `plugins/` and `skills/` exist with tracked `README.md` convention documents, and a
-repository package is one directory with `app.toml` at its package root, a confined `host/init.lua`
-entry and optional package-local Lua modules under `host/`. The built-in `bundles/default-loop`
-package (`freya.default-loop`, `kind = "plugin"`) ships under `bundles/` and is discovered by
-repository discovery, the conformance harness and bundle assembly. The reusable conformance harness
-in `crates/freya-runtime/tests/support/package_conformance.rs` (driven by
-`tests/package_conformance.rs`) remains an independent layout oracle.
+configured package roots deterministically, ignores hidden entries at a package root, permits an
+optional non-empty `README.md` read under the shared per-file byte bound, requires real package
+directories with regular `app.toml`, confines each entry under the canonical package root, validates
+every package tree with the shared bounded walker that installation also uses (hidden entries inside
+a package, non-`app.toml` files other than `.lua` sources, symlinks, special files, invalid Lua
+sources and the `PackageInstallLimits` file count, directory count, per-file byte, total byte,
+relative path length and depth bounds all fail closed; defaults are 256 files, 64 directories, 1 MiB
+per file, 4 MiB total, 16 nested directories and 512-byte relative paths), rejects duplicate ids
+across roots, and returns owned descriptors with manifest, canonical root, resolved entry and
+manifest-bound `LuaPackage`. The binding preserves package id, version, provided/required/optional
+service names, metadata, UI declaration and config schema, uses the canonical package root as the
+package-local `require` root and keeps `RealmTrustMode::AppManaged`; capability declarations stay
+requests. The repository package roots `bundles/`, `plugins/` and `skills/` exist with tracked
+`README.md` convention documents, and a repository package is one directory with `app.toml` at its
+package root, a confined `host/init.lua` entry and optional package-local Lua modules under `host/`.
+The built-in `bundles/default-loop` package (`freya.default-loop`, `kind = "plugin"`) ships under
+`bundles/` and is discovered by repository discovery, the conformance harness and bundle assembly.
+The reusable conformance harness in `crates/freya-runtime/tests/support/package_conformance.rs`
+(driven by `tests/package_conformance.rs`) remains an independent layout oracle.
 `DiscoveredPackages::assemble_bundle` and `app_bundles` build one launchable bundle per discovered
 `app` package: exactly one app plus the private `plugin` packages its required service graph needs
 in deterministic provider-before-dependent order; optional requirements never pull packages,
@@ -1169,10 +1171,10 @@ interactions, and rollback releases staged UI claims without touching committed 
 activation context carries its own activation generation token while the live published generation
 is still the old one, so capability-bearing host calls made by a reloaded entry chunk fail closed
 with `CAPABILITY_DENIED` (or their structured interaction/job rejection) before any broker check or
-backend operation for storage, network, process, tools, UI actions and local assets; model
-generation calls still follow their documented unenforced-broker status. A failed reload's rejected
-package cannot use the old generation's grants, and the old generation keeps its approved authority
-and serving surfaces.
+backend operation for storage, network, process, tools and local assets (stale UI action tokens are
+rejected separately with `UI_ACTION_REJECTED`); model generation calls still follow their documented
+unenforced-broker status. A failed reload's rejected package cannot use the old generation's grants,
+and the old generation keeps its approved authority and serving surfaces.
 
 On success the kernel publishes the new generation atomically and drains the old activation: the
 tool registry refresh removes old definitions, events, prompt sections, hooks and services switch to
@@ -1251,10 +1253,12 @@ explicit `DesktopConfig` path (or the `FREYA_PROFILE_PATH` environment variable 
 before resolution, resolves the active profile layered over host defaults, composes launcher entries
 from the assembled app bundles and launches the resolved default app bundle through the bounded
 shell bridge; an unknown, non-app or broken default app fails startup with a structured error, while
-no packaged app keeps the built-in demo fallback. It maps a configured provider/model selection
-through the `freya-capabilities` provider catalog into `Runtime::new`; with no model selection it
-keeps the explicit provider-less fallback, and an unresolved or invalid selection fails startup with
-a structured error rather than falling back.
+no valid discovered roots or packaged app keeps the built-in demo fallback (default candidate roots
+are evaluated current-directory first, then executable-adjacent, with malformed default-root
+discovery errors propagating). It maps a configured provider/model selection through the
+`freya-capabilities` provider catalog into `Runtime::new`; with no model selection it keeps the
+explicit provider-less fallback, and an unresolved or invalid selection fails startup with a
+structured error rather than falling back.
 
 ### Inference provider adapter seam
 
@@ -1671,12 +1675,14 @@ The desktop adapter implements the following layers and behaviors:
   repository packages, an optional `profile/v1` profile document, the provider catalog and a
   `Runtime`, then wires the trusted shell and either the discovered app launcher entries or the
   embedded fallback Lua demo app. `compose_desktop` discovers packages from explicit `DesktopConfig`
-  package roots (or all existing `FREYA_PACKAGE_ROOTS` entries via `from_env`) or the existing
-  default `bundles/`, `plugins/` and `skills/` roots under the current directory, feeds discovered
-  manifest `ConfigSchema`s into `AppConfigSchemas`, loads an explicit profile path (with
-  `run_desktop` reading `FREYA_PROFILE_PATH`), resolves the active profile over `ProfileDefaults`
-  into a `ResolvedProfile`, assembles app bundles with private plugins, composes launcher entries
-  titled from manifest metadata and exposes the owned catalog, bundles, default bundle and shell
+  package roots (or all existing `FREYA_PACKAGE_ROOTS` entries via `from_env`) or the default
+  candidate roots (current-directory then executable-adjacent `bundles/`, `plugins/` and `skills/`,
+  preferring the first with a launchable app, propagating malformed default-root discovery errors
+  and retaining the first valid non-empty root set), feeds discovered manifest `ConfigSchema`s into
+  `AppConfigSchemas`, loads an explicit profile path (with `run_desktop` reading
+  `FREYA_PROFILE_PATH`), resolves the active profile over `ProfileDefaults` into a
+  `ResolvedProfile`, assembles app bundles with private plugins, composes launcher entries titled
+  from manifest metadata and exposes the owned catalog, bundles, default bundle and shell
   configuration on `DesktopComposition`. It maps a configured provider/model selection into
   `ProviderSelection`/`ProviderConfig` for resolution through a `ProviderCatalog` into
   `Runtime::new`. A configured default app must match a discovered launchable bundle; unknown,
@@ -1962,12 +1968,14 @@ material is removed after each job. Tool paths may be overridden for host runner
 
 `projects/freya-rune` keeps the packaged resource lookup generic and app-agnostic. Explicit
 `DesktopConfig` roots and `FREYA_PACKAGE_ROOTS` remain highest precedence; otherwise the composition
-root scans existing `bundles/`, `plugins/` and `skills/` roots in the current working directory,
-then falls back to executable-adjacent roots: the executable directory itself, and the sibling
-`Contents/Resources` directory when the executable lives in a macOS app bundle's `Contents/MacOS`
-directory. When no candidate contains package roots the embedded demo fallback is unchanged. Unit
-tests in `projects/freya-rune/src/desktop.rs` cover this pure resolution helper without mutating
-process environment.
+root evaluates existing `bundles/`, `plugins/` and `skills/` roots in the current working directory
+and executable-adjacent roots (the executable directory itself, and the sibling `Contents/Resources`
+directory when the executable lives in a macOS app bundle's `Contents/MacOS` directory): the first
+candidate with a launchable app wins, malformed default-root discovery errors propagate, and the
+first valid non-empty root set is retained when no candidate has a launchable app. When no candidate
+contains package roots the embedded demo fallback is unchanged. Unit tests in
+`projects/freya-rune/src/desktop.rs` cover this pure resolution helper without mutating process
+environment.
 
 `.github/workflows/release.yml` runs on `v*` tag pushes and manual `workflow_dispatch` with a
 required `version` input and `allow_unsigned` defaulting to `false`. Manual dispatch is guarded to

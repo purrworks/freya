@@ -55,6 +55,26 @@ fn snapshot_for(instance: &AppInstanceId, revision: u64, content: &str) -> UiSna
     UiSnapshot::new(instance.clone(), revision, vec![view])
 }
 
+fn snapshot_with_button(
+    instance: &AppInstanceId,
+    revision: u64,
+    token: UiActionToken,
+) -> UiSnapshot {
+    let view = UiViewSnapshot::new(
+        UiContributionId::from("test.main"),
+        UiSlot::Main,
+        Some("Test".to_owned()),
+        UiTree::new(UiNode::Button {
+            key: UiKey::new("root"),
+            label: "Go".to_owned(),
+            action: token,
+            draft_input: None,
+            style: UiStyle::default(),
+        }),
+    );
+    UiSnapshot::new(instance.clone(), revision, vec![view])
+}
+
 fn snapshot_text(snapshot: &UiSnapshot) -> &str {
     let Some(view) = snapshot.views().first() else {
         return "";
@@ -1718,27 +1738,56 @@ fn action_that_commits_with_an_unchanged_revision_and_no_render_failure_settles_
         .bridge
         .start_app(test_package("unchanged-ok.app"), Vec::new())
         .is_ok());
-    let (_instance, seen) = fixture.harness.wait_for_wait_armed();
+    let (instance, seen) = fixture.harness.wait_for_wait_armed();
     assert_eq!(seen, 1);
-    fixture.rune.frame(0.0);
-    assert!(fixture
-        .bridge
-        .action_queue()
-        .try_submit(action_request(UiActionToken::for_test(44)))
-        .is_ok());
-    let driver = Arc::clone(&fixture.harness.driver);
+    let token = UiActionToken::for_test(44);
+    fixture
+        .harness
+        .backend()
+        .publish_snapshot(snapshot_with_button(&instance, 2, token));
     wait_for_presentation(&mut fixture, |state| {
-        state.presentation.diagnostics().is_empty() && driver.backend.completed_actions() >= 1
+        state.presentation.snapshot().map(UiSnapshot::revision) == Some(2)
     });
-    assert!(
+    let scoped_key = "freya:test.main:root";
+    assert!(fixture
+        .rune
+        .state
+        .presentation
+        .presentation_state_mut()
+        .claim_action_for_test(scoped_key, token));
+    assert_eq!(
         fixture
             .rune
             .state
             .presentation
             .presentation_state()
-            .pending_action("test.main:root")
-            .is_none(),
-        "a clean settled action must not leave a pending guard"
+            .pending_action(scoped_key),
+        Some(token)
+    );
+    assert!(fixture
+        .bridge
+        .action_queue()
+        .try_submit(action_request(token))
+        .is_ok());
+    let driver = Arc::clone(&fixture.harness.driver);
+    wait_for_presentation(&mut fixture, |state| {
+        state.presentation.diagnostics().is_empty()
+            && driver.backend.completed_actions() >= 1
+            && state
+                .presentation
+                .presentation_state()
+                .pending_action(scoped_key)
+                .is_none()
+    });
+    assert_eq!(
+        fixture
+            .rune
+            .state
+            .presentation
+            .snapshot()
+            .map(UiSnapshot::revision),
+        Some(2),
+        "a clean unchanged-revision settlement must not alter the snapshot"
     );
     assert!(
         fixture.rune.state.presentation.diagnostics().is_empty(),
@@ -1747,7 +1796,7 @@ fn action_that_commits_with_an_unchanged_revision_and_no_render_failure_settles_
 }
 
 #[test]
-fn action_render_failure_emits_bounded_diagnostic_and_failed_settlement() {
+fn action_render_failure_emits_bounded_diagnostic_and_releases_the_pending_guard() {
     let mut fixture = setup(BridgeConfig::default());
     assert!(fixture
         .bridge
@@ -1755,7 +1804,21 @@ fn action_render_failure_emits_bounded_diagnostic_and_failed_settlement() {
         .is_ok());
     let (instance, seen) = fixture.harness.wait_for_wait_armed();
     assert_eq!(seen, 1);
-    fixture.rune.frame(0.0);
+    let token = UiActionToken::for_test(45);
+    fixture
+        .harness
+        .backend()
+        .publish_snapshot(snapshot_with_button(&instance, 2, token));
+    wait_for_presentation(&mut fixture, |state| {
+        state.presentation.snapshot().map(UiSnapshot::revision) == Some(2)
+    });
+    let scoped_key = "freya:test.main:root";
+    assert!(fixture
+        .rune
+        .state
+        .presentation
+        .presentation_state_mut()
+        .claim_action_for_test(scoped_key, token));
     let failure = UiRenderFailure::for_test(
         UiContributionId::from("test.main"),
         UiRenderGeneration::for_test(1),
@@ -1771,7 +1834,7 @@ fn action_render_failure_emits_bounded_diagnostic_and_failed_settlement() {
     assert!(fixture
         .bridge
         .action_queue()
-        .try_submit(action_request(UiActionToken::for_test(45)))
+        .try_submit(action_request(token))
         .is_ok());
     wait_for_presentation(&mut fixture, |state| {
         state
@@ -1793,6 +1856,16 @@ fn action_render_failure_emits_bounded_diagnostic_and_failed_settlement() {
             && diagnostics[0].message().contains("invalid"),
         "the render failure diagnostic must preserve the view error: {}",
         diagnostics[0].message()
+    );
+    assert!(
+        fixture
+            .rune
+            .state
+            .presentation
+            .presentation_state()
+            .pending_action(scoped_key)
+            .is_none(),
+        "a failed action settlement must release the pending control guard"
     );
 }
 
@@ -2062,14 +2135,12 @@ fn external_instance_stop_discards_pending_actions_and_records_its_diagnostic() 
     wait_for_presentation(&mut fixture, |state| {
         state.presentation.status() == &BridgeStatus::Idle
             && state.presentation.snapshot().is_none()
-            && state
-                .presentation
-                .diagnostics()
-                .last()
-                .is_some_and(|diagnostic| {
-                    diagnostic.kind() == BridgeDiagnosticKind::SnapshotFailed
-                        && diagnostic.runtime_code() == Some(RuntimeErrorCode::InstanceStopped)
-                })
+            && state.presentation.diagnostics().iter().any(|diagnostic| {
+                matches!(
+                    diagnostic.kind(),
+                    BridgeDiagnosticKind::SnapshotFailed | BridgeDiagnosticKind::ActionFailed
+                ) && diagnostic.runtime_code() == Some(RuntimeErrorCode::InstanceStopped)
+            })
     });
     assert_eq!(queue.pending_len(), 0);
     assert_eq!(

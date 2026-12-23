@@ -113,11 +113,13 @@ and absence of traversal names, links, special device/FIFO members, duplicates o
 corrupt or truncated archives fail with structured `ARCHIVE_INVALID` errors.
 
 At startup the `freya` executable resolves explicit `DesktopConfig` package roots or
-`FREYA_PACKAGE_ROOTS` first, then existing `bundles/`, `plugins/` and `skills/` roots under the
-current working directory, and finally executable-adjacent roots when the current directory has
-none: next to the executable for the Linux and Windows archive layouts, or under the sibling
-`Contents/Resources` directory when the executable is inside `Contents/MacOS` of a macOS `Freya.app`
-bundle. When no candidate has roots, the embedded demo remains the fallback.
+`FREYA_PACKAGE_ROOTS` first. Otherwise it evaluates existing `bundles/`, `plugins/` and `skills/`
+roots under the current working directory and executable-adjacent roots (next to the executable for
+the Linux and Windows archive layouts, or under the sibling `Contents/Resources` directory when the
+executable is inside `Contents/MacOS` of a macOS `Freya.app` bundle), selecting the first candidate
+with a launchable app and propagating malformed default-root discovery errors; if no candidate has a
+launchable app the first valid non-empty root set is retained. When no candidate has package roots,
+the embedded demo remains the fallback.
 
 Signing credentials come from environment variables rather than repository files, and
 command-failure diagnostics redact configured secret values. Child `cargo`, `rustc` and helper

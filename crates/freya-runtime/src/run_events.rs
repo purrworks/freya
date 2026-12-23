@@ -1065,5 +1065,43 @@ mod tests {
             };
             assert_eq!(error.code(), RuntimeErrorCode::InvalidArgument);
         }
+
+        let total_values = ValueLimits {
+            max_total_values: 2,
+            ..ValueLimits::default()
+        };
+        let value_error = match validate_public_run_event(
+            &RunEventKind::StreamChunk(
+                match RunStreamChunk::new(
+                    "answer",
+                    HostValue::array([HostValue::Null, HostValue::Null]),
+                ) {
+                    Ok(chunk) => chunk,
+                    Err(error) => panic!("the test chunk must build: {error}"),
+                },
+            ),
+            &total_values,
+        ) {
+            Ok(()) => panic!("stream payload exceeding total values must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(value_error.code(), RuntimeErrorCode::InvalidArgument);
+        let total_bytes = ValueLimits {
+            max_total_string_bytes: 2,
+            ..ValueLimits::default()
+        };
+        let bytes_error = match validate_public_run_event(
+            &RunEventKind::StreamChunk(
+                match RunStreamChunk::new("answer", HostValue::String("abc".to_owned())) {
+                    Ok(chunk) => chunk,
+                    Err(error) => panic!("the test chunk must build: {error}"),
+                },
+            ),
+            &total_bytes,
+        ) {
+            Ok(()) => panic!("stream payload exceeding total string bytes must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(bytes_error.code(), RuntimeErrorCode::InvalidArgument);
     }
 }

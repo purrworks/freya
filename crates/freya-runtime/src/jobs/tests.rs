@@ -811,3 +811,34 @@ fn revoking_a_staged_newer_generation_keeps_the_older_generation_serving() {
         "the rolled-back staged generation stays rejected",
     );
 }
+
+#[test]
+fn stale_generation_after_newer_live_generation_remains_rejected_by_watermark() {
+    let (coordinator, _event_log) = test_coordinator(JobLimits::default());
+    let plugin = test_plugin("lua.jobs.watermark");
+    let old_generation = Generation::allocate();
+    let new_generation = Generation::allocate();
+    let (_old_id, _old_handle) = submit(&coordinator, &plugin, old_generation, "old");
+    coordinator.revoke_plugin_generation(&plugin, old_generation, "activation reloaded");
+    expect_code(
+        coordinator.submit(
+            plugin.clone(),
+            old_generation,
+            spec("late-old"),
+            job_noop_work(),
+        ),
+        RuntimeErrorCode::JobRejected,
+        "the exact revoked generation is rejected",
+    );
+    let (_new_id, _new_handle) = submit(&coordinator, &plugin, new_generation, "new");
+    expect_code(
+        coordinator.submit(
+            plugin.clone(),
+            old_generation,
+            spec("stale-old"),
+            job_noop_work(),
+        ),
+        RuntimeErrorCode::JobRejected,
+        "a generation older than the observed live generation is rejected after prune",
+    );
+}

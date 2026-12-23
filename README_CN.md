@@ -100,11 +100,12 @@ Notarization 会加入时间戳和签名材料，因此已签名产物在两次�
 特殊设备/FIFO 成员、重复条目或缺失二进制；损坏或截断的归档会以结构化 `ARCHIVE_INVALID` 错误
 失败。
 
-启动时 `freya` 可执行文件优先使用显式 `DesktopConfig` Package 根或 `FREYA_PACKAGE_ROOTS`，其次
-扫描当前工作目录下已存在的 `bundles/`、`plugins/` 与 `skills/` 根；当前目录没有这些根时，最后回退到
-可执行文件相邻根：Linux 与 Windows 归档布局中位于可执行文件旁边，而 macOS `Freya.app` Bundle 中
-可执行文件位于 `Contents/MacOS` 时使用同级的 `Contents/Resources` 目录。所有候选都没有根时，保留
-内嵌 Demo 回退。
+启动时 `freya` 可执行文件优先使用显式 `DesktopConfig` Package 根或 `FREYA_PACKAGE_ROOTS`。否则
+依次评估当前工作目录下已存在的 `bundles/`、`plugins/` 与 `skills/` 根以及可执行文件相邻根
+（Linux 与 Windows 归档布局中位于可执行文件旁边，macOS `Freya.app` Bundle 中可执行文件位于
+`Contents/MacOS` 时使用同级 `Contents/Resources` 目录），选择首个能发现可启动 App 的候选；默认根中的
+损坏发现错误会向上传播，若所有候选都没有可启动 App，则保留首个有效非空根集合。所有候选都没有 Package
+根时，保留内嵌 Demo 回退。
 
 签名凭据来自环境变量而不是仓库文件，命令失败诊断会脱敏已知签名密钥。子进程 `cargo`、`rustc`
 与辅助工具使用过滤后的环境运行，排除全部 `FREYA_*` 签名凭据与无关秘密，同时保留 `PATH`、`HOME`、

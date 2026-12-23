@@ -444,5 +444,33 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), LuaHostErrorCode::ValueLimitExceeded);
+
+        let total_values = ValueLimits {
+            max_total_values: 2,
+            ..ValueLimits::default()
+        };
+        let many_values = BTreeMap::from([(
+            "items".to_owned(),
+            HostValue::Array(vec![HostValue::Null, HostValue::Null]),
+        )]);
+        let error = match validate_log_fields(&many_values, &total_values) {
+            Ok(()) => panic!("fields exceeding the total value budget must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), LuaHostErrorCode::ValueLimitExceeded);
+
+        let total_bytes = ValueLimits {
+            max_total_string_bytes: 4,
+            ..ValueLimits::default()
+        };
+        let many_bytes = BTreeMap::from([
+            ("a".to_owned(), HostValue::String("xy".to_owned())),
+            ("b".to_owned(), HostValue::String("zw".to_owned())),
+        ]);
+        let error = match validate_log_fields(&many_bytes, &total_bytes) {
+            Ok(()) => panic!("fields exceeding the total string budget must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), LuaHostErrorCode::ValueLimitExceeded);
     }
 }

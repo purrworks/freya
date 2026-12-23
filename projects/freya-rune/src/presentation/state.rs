@@ -579,6 +579,20 @@ impl PresentationState {
             .insert(token, SubmittedDraft { input_key, draft });
     }
 
+    /// Releases the pending guard whose action token was settled by the bridge
+    /// on any path (success, rejection, cancellation or render failure).
+    pub(crate) fn settle_action(&mut self, token: UiActionToken) -> bool {
+        let before = self.pending_actions.len();
+        self.pending_actions
+            .retain(|_, pending| pending.token != token);
+        self.pending_actions.len() != before
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claim_action_for_test(&mut self, scoped_key: &str, token: UiActionToken) -> bool {
+        self.claim_action(scoped_key, token)
+    }
+
     pub(crate) fn discard_submitted_draft(&mut self, token: UiActionToken) {
         let _removed = self.submitted_drafts.remove(&token);
     }

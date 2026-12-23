@@ -2026,6 +2026,8 @@ fn shell_controls_reconcile_snapshots_guard_double_dispatch_and_release_on_diagn
     let model_key = scoped("test.app", "model");
     let flag_key = scoped("test.app", "flag");
 
+    let action_gate = Gate::default();
+    fixture.backend.set_action_gate(Some(action_gate.clone()));
     click(&mut fixture.rune, &flag_key);
     let _changed = fixture.rune.frame(0.0);
     let requests = wait_for_action_count(&fixture, 1);
@@ -2052,6 +2054,8 @@ fn shell_controls_reconcile_snapshots_guard_double_dispatch_and_release_on_diagn
         1,
         "a pending checkbox action must not double-dispatch"
     );
+    action_gate.open();
+    fixture.backend.set_action_gate(None);
 
     fixture.publish(snapshot_for(
         &instance,

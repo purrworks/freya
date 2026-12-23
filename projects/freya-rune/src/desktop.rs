@@ -15,12 +15,14 @@
 //! [`DesktopConfig`] (or [`PACKAGE_ROOTS_ENV`] when
 //! [`DesktopConfig::from_env`] is used) or the existing default `bundles/`,
 //! `plugins/` and `skills/` package roots under the current working directory.
-//! When the current working directory has no existing default package roots,
-//! startup falls back to executable-adjacent package roots: next to the
-//! `freya` executable (the Linux and Windows archive layout) or under the
-//! sibling `Resources` directory when the executable lives in a macOS app
-//! bundle's `Contents/MacOS` directory. Explicit roots and
-//! [`PACKAGE_ROOTS_ENV`] keep the highest precedence.
+//! Default candidate bases are evaluated in order (current directory, then
+//! executable-adjacent package roots: next to the `freya` executable for the
+//! Linux and Windows archive layout, or under the sibling `Resources`
+//! directory when the executable lives in a macOS app bundle's `Contents/MacOS`
+//! directory): the first candidate with a launchable app wins, malformed
+//! discovered packages propagate a structured error, and when no candidate has
+//! a launchable app the first valid non-empty root set stays active. Explicit
+//! roots and [`PACKAGE_ROOTS_ENV`] keep the highest precedence.
 //! Discovery parses and validates `manifest/v1` manifests, confines entries and
 //! Lua sources and executes no package code. Every discovered `app` package is
 //! assembled into a launchable [`AppBundle`] with its private plugins,
@@ -118,12 +120,14 @@ pub const PROFILE_PATH_ENV: &str = "FREYA_PROFILE_PATH";
 /// The value is a platform-separated list of package root directories, the
 /// directories that directly contain package directories (for example the
 /// repository `bundles/`, `plugins/` or `skills/` roots). When unset or empty,
-/// [`DesktopConfig::from_env`] scans the existing default `bundles/`,
-/// `plugins/` and `skills/` package roots under the current working directory,
-/// then falls back to executable-adjacent roots (next to the executable, or
-/// under `Contents/Resources` for a macOS app bundle layout) when the current
-/// working directory has none. When no candidate has package roots, no
-/// packaged app is discovered and the built-in demo fallback remains active.
+/// [`DesktopConfig::from_env`] evaluates the existing default `bundles/`,
+/// `plugins/` and `skills/` package roots under the current working directory
+/// and executable-adjacent roots (next to the executable, or under
+/// `Contents/Resources` for a macOS app bundle layout), choosing the first
+/// candidate that discovers a launchable app, propagating malformed discovery
+/// errors, and retaining the first valid non-empty root set when no candidate
+/// has a launchable app. When no candidate has package roots, no packaged app
+/// is discovered and the built-in demo fallback remains active.
 /// An explicit configured root must exist as a real directory or startup fails
 /// with a structured [`DesktopError`].
 pub const PACKAGE_ROOTS_ENV: &str = "FREYA_PACKAGE_ROOTS";
@@ -259,12 +263,14 @@ pub fn start_builtin_demo(shell: &RuneShell) -> Result<(), BridgeSubmitError> {
 /// layered beneath the active profile.
 ///
 /// `package_roots` is an explicit list of package root directories scanned by
-/// [`compose_desktop`]. When it is `None`, startup scans the existing default
-/// `bundles/`, `plugins/` and `skills/` package roots under the current
-/// working directory, then executable-adjacent roots (next to the executable
-/// or under `Contents/Resources` for a macOS app bundle layout), and falls back
-/// to the embedded built-in demo when no candidate has roots. When it is
-/// `Some`, every configured root must exist as a real
+/// [`compose_desktop`]. When it is `None`, startup evaluates the existing
+/// default `bundles/`, `plugins/` and `skills/` package roots under the current
+/// working directory and executable-adjacent roots (next to the executable or
+/// under `Contents/Resources` for a macOS app bundle layout), preferring the
+/// first candidate with a launchable app, propagating malformed default-root
+/// discovery errors, and retaining the first valid non-empty root set when no
+/// candidate has a launchable app. When it is `Some`, every configured root
+/// must exist as a real
 /// package root directory; a missing, malformed or invalid root fails startup
 /// instead of silently falling back. Package roots carry manifests, confined
 /// entry paths and Lua sources only; discovery executes no package code.

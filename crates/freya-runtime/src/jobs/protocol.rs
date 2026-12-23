@@ -665,5 +665,28 @@ mod tests {
             nested = HostValue::Array(vec![nested]);
         }
         assert!(validate_job_value(&nested, &limits, "input").is_err());
+        let total_values = ValueLimits {
+            max_total_values: 2,
+            ..ValueLimits::default()
+        };
+        assert!(validate_job_value(
+            &HostValue::array([HostValue::Null, HostValue::Null]),
+            &total_values,
+            "input"
+        )
+        .is_err());
+        let total_bytes = ValueLimits {
+            max_total_string_bytes: 4,
+            ..ValueLimits::default()
+        };
+        assert!(validate_job_value(
+            &HostValue::array([
+                HostValue::String("abc".to_owned()),
+                HostValue::String("de".to_owned()),
+            ]),
+            &total_bytes,
+            "input"
+        )
+        .is_err());
     }
 }

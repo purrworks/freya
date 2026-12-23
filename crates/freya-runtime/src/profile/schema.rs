@@ -20,8 +20,9 @@ use super::protocol::ProfileVersion;
 /// never grants capabilities and imposes no application-specific fields.
 ///
 /// Structural value bounds mirror the runtime value model: depth, entry count,
-/// string and key byte length follow [`ValueLimits::default`], and non-finite
-/// floats are rejected. The runtime reapplies its configured value limits
+/// string and key byte length, whole-value count and total string bytes follow
+/// [`ValueLimits::default`], and non-finite floats are rejected. The runtime
+/// reapplies its configured value limits
 /// whenever profile data later crosses the Lua boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileAppSettings {

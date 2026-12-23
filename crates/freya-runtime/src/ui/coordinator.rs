@@ -171,6 +171,32 @@ struct ClaimState {
     staged_generations: BTreeMap<PluginId, StagedGeneration>,
 }
 
+/// Decrements the coordinator active-action count when an action future ends,
+/// including cancellation or future drop while the Lua callback continues.
+pub(crate) struct UiActionGuard {
+    coordinator: Arc<UiCoordinator>,
+    finished: bool,
+}
+
+impl UiActionGuard {
+    /// Finishes the action scope on the normal path without waking the render
+    /// actor; the caller owns the explicit post-action render trigger.
+    pub(crate) fn finish(mut self) {
+        self.coordinator.finish_ui_action();
+        self.finished = true;
+    }
+}
+
+impl Drop for UiActionGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.coordinator.finish_ui_action();
+        self.coordinator.request_drain();
+    }
+}
+
 /// Per-instance coordinator over one [`UiRenderScheduler`], contribution claims
 /// and the asynchronous render drain signals.
 pub(crate) struct UiCoordinator {
@@ -185,9 +211,6 @@ pub(crate) struct UiCoordinator {
     asset_lifecycle: Mutex<()>,
     /// Number of UI action callbacks currently executing on realm threads.
     active_actions: AtomicUsize,
-    /// Whether a Lua invalidation happened while an action was executing and
-    /// therefore suppressed its render wake until the action settles.
-    suppressed_action_wakes: AtomicBool,
     render_notify: Arc<Notify>,
     render_settled: watch::Sender<u64>,
     render_shutdown: watch::Sender<bool>,
@@ -209,7 +232,6 @@ impl UiCoordinator {
             closed: AtomicBool::new(false),
             asset_lifecycle: Mutex::new(()),
             active_actions: AtomicUsize::new(0),
-            suppressed_action_wakes: AtomicBool::new(false),
             render_notify: Arc::new(Notify::new()),
             render_settled,
             render_shutdown,
@@ -686,32 +708,30 @@ impl UiCoordinator {
                 ),
             ));
         }
-        if self.active_actions.load(Ordering::Acquire) > 0 {
-            self.suppressed_action_wakes.store(true, Ordering::Release);
-        } else {
+        if self.active_actions.load(Ordering::Acquire) == 0 {
             self.render_notify.notify_one();
         }
         Ok(())
     }
 
-    /// Marks the start of one authorized UI action callback.
+    /// Marks the start of one authorized UI action callback and returns a
+    /// drop guard that restores the active count even when the action future
+    /// is cancelled or dropped.
     ///
     /// While an action runs, Lua invalidations still mark the view dirty but
     /// defer their render wake so the action's own post-callback trigger
     /// coalesces with them into a single publish instead of racing a render
     /// between the invalidation and the action completion.
-    pub(crate) fn begin_ui_action(&self) {
+    pub(crate) fn begin_ui_action(self: &Arc<Self>) -> UiActionGuard {
         let _previous = self.active_actions.fetch_add(1, Ordering::AcqRel);
+        UiActionGuard {
+            coordinator: Arc::clone(self),
+            finished: false,
+        }
     }
 
-    /// Marks the end of one UI action callback and reports whether an
-    /// invalidation wake was suppressed while actions were active.
-    pub(crate) fn finish_ui_action(&self) -> bool {
-        if self.active_actions.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.suppressed_action_wakes.swap(false, Ordering::AcqRel)
-        } else {
-            false
-        }
+    fn finish_ui_action(&self) {
+        let _previous = self.active_actions.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Marks one view dirty for an internal trigger and wakes the render task.
@@ -1231,21 +1251,15 @@ mod tests {
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap_or_else(|error| panic!("registration did not reach validation: {error}"));
-        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        assert!(
+            coordinator.asset_lifecycle.try_lock().is_err(),
+            "registration must hold the lifecycle lock while revalidating"
+        );
         let releasing = {
             let coordinator = Arc::clone(&coordinator);
             let plugin = plugin.clone();
-            std::thread::spawn(move || {
-                coordinator.release_activation(&plugin, generation);
-                let _sent = released_tx.send(());
-            })
+            std::thread::spawn(move || coordinator.release_activation(&plugin, generation))
         };
-        assert!(
-            released_rx
-                .recv_timeout(std::time::Duration::from_millis(50))
-                .is_err(),
-            "release must wait for the in-flight asset registration lifecycle lock"
-        );
         let _sent = proceed_tx.send(());
         match registering.join() {
             Ok(Ok(_id)) => {}
@@ -1255,9 +1269,6 @@ mod tests {
         if releasing.join().is_err() {
             panic!("release thread panicked");
         }
-        released_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap_or_else(|error| panic!("release did not finish after registration: {error}"));
         assert!(
             coordinator
                 .assets()
@@ -1265,6 +1276,27 @@ mod tests {
                 .is_none(),
             "a release that races registration must revoke the inserted generation asset"
         );
+    }
+
+    #[test]
+    fn dropping_a_ui_action_guard_restores_the_active_action_count() {
+        let coordinator = Arc::new(UiCoordinator::new(AppInstanceId::from_name(
+            freya_kernel::KernelName::from_string(
+                "freya.instance.coordinator.action-guard".to_owned(),
+            ),
+        )));
+        assert_eq!(coordinator.active_actions.load(Ordering::Acquire), 0);
+        let guard = coordinator.begin_ui_action();
+        assert_eq!(coordinator.active_actions.load(Ordering::Acquire), 1);
+        drop(guard);
+        assert_eq!(
+            coordinator.active_actions.load(Ordering::Acquire),
+            0,
+            "a dropped action future must not leak the active-action count"
+        );
+        let guard = coordinator.begin_ui_action();
+        guard.finish();
+        assert_eq!(coordinator.active_actions.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -1298,7 +1330,10 @@ mod tests {
             entered_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap_or_else(|error| panic!("registration did not reach validation: {error}"));
-            let (revoked_tx, revoked_rx) = std::sync::mpsc::channel();
+            assert!(
+                coordinator.asset_lifecycle.try_lock().is_err(),
+                "registration must hold the lifecycle lock while revalidating"
+            );
             let revoking = {
                 let coordinator = Arc::clone(&coordinator);
                 let plugin = plugin.clone();
@@ -1308,15 +1343,8 @@ mod tests {
                     } else {
                         coordinator.revoke_plugin_assets(&plugin);
                     }
-                    let _sent = revoked_tx.send(());
                 })
             };
-            assert!(
-                revoked_rx
-                    .recv_timeout(std::time::Duration::from_millis(50))
-                    .is_err(),
-                "capability asset revocation must wait for the in-flight registration lock"
-            );
             let _sent = proceed_tx.send(());
             match registering.join() {
                 Ok(Ok(_id)) => {}
@@ -1326,9 +1354,6 @@ mod tests {
             if revoking.join().is_err() {
                 panic!("revocation thread panicked");
             }
-            revoked_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap_or_else(|error| panic!("revocation did not finish: {error}"));
             assert!(
                 coordinator
                     .assets()

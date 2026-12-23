@@ -92,7 +92,9 @@ use freya_capabilities::{
     NetworkError, NetworkErrorCode, NetworkHost as BackendNetworkHost, NetworkRequest,
     ProcessError, ProcessErrorCode, ProcessRequest, ProcessSandbox,
 };
-use freya_kernel::{Cancellation as KernelCancellation, EventKey, KernelName, ServiceKey};
+use freya_kernel::{
+    Cancellation as KernelCancellation, EventKey, KernelName, PluginId, ServiceKey,
+};
 use freya_lua_host::{
     CallContext, Cancellation, HostContinuation, HostDispatcher, HostEventEmission,
     HostInteractionRequest, HostJobRequest, HostLlmRequest, HostLlmResponse, HostLogRecord,
@@ -232,6 +234,25 @@ impl HostDispatcher for RuntimeDispatcher {
         // Only an authorized, schema-validated, active and non-reentrant call
         // reaches this point; record the durable call fact before execution
         // begins and refuse to execute when it cannot be persisted.
+        let executing_plugin = context
+            .plugin_id()
+            .map(|plugin| PluginId::from_string(plugin.to_owned()))
+            .unwrap_or_else(|| subject.plugin_id().clone());
+        let _blocked = match prepared.owner_plugin.as_ref() {
+            Some(owner) => Some(
+                instance
+                    .try_block_realm(&executing_plugin, std::slice::from_ref(owner))
+                    .map_err(|blocked| {
+                        LuaHostError::new(
+                            LuaHostErrorCode::ToolDenied,
+                            format!(
+                                "tool `{name}` belongs to blocked realm {blocked} and cannot be called synchronously"
+                            ),
+                        )
+                    })?,
+            ),
+            None => None,
+        };
         let call_id = append_tool_call(
             &state.event_log,
             &instance.id,

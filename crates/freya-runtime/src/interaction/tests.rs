@@ -1215,3 +1215,51 @@ fn revoking_a_staged_newer_generation_keeps_the_older_generation_serving() {
         "the rolled-back staged generation stays rejected",
     );
 }
+
+#[test]
+fn stale_generation_after_newer_live_generation_remains_rejected_by_watermark() {
+    let scope_id = test_scope();
+    let instance = test_instance(13);
+    let coordinator = test_coordinator(&instance, scope_id, 4);
+    let plugin = test_plugin("lua.interaction.watermark");
+    let old_generation = Generation::allocate();
+    let new_generation = Generation::allocate();
+    let old_subject = test_subject(&instance, &plugin, old_generation, scope_id);
+    let new_subject = test_subject(&instance, &plugin, new_generation, scope_id);
+    let old_handle = open_request(
+        &coordinator,
+        old_subject.clone(),
+        None,
+        prompt("Old generation request", HostValue::Null),
+    );
+    drop(old_handle);
+    let _revoked =
+        coordinator.revoke_plugin_generation(&plugin, old_generation, "activation reloaded");
+    expect_code(
+        open_request_result(
+            &coordinator,
+            old_subject.clone(),
+            None,
+            prompt("Late old generation request", HostValue::Null),
+        ),
+        RuntimeErrorCode::InteractionRejected,
+        "the exact revoked generation is rejected",
+    );
+    let new_handle = open_request(
+        &coordinator,
+        new_subject,
+        None,
+        prompt("New generation request", HostValue::Null),
+    );
+    drop(new_handle);
+    expect_code(
+        open_request_result(
+            &coordinator,
+            old_subject,
+            None,
+            prompt("Stale old generation request", HostValue::Null),
+        ),
+        RuntimeErrorCode::InteractionRejected,
+        "a generation older than the observed live generation is rejected after prune",
+    );
+}

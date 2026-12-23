@@ -731,5 +731,29 @@ mod tests {
         assert!(validate_host_value(&HostValue::String("fives".to_owned()), &limits, 0).is_err());
         let deep = HostValue::array([HostValue::array([HostValue::Null])]);
         assert!(validate_host_value(&deep, &limits, 0).is_err());
+
+        let total_values = ValueLimits {
+            max_total_values: 2,
+            ..ValueLimits::default()
+        };
+        assert!(validate_host_value(
+            &HostValue::array([HostValue::Null, HostValue::Null]),
+            &total_values,
+            0
+        )
+        .is_err());
+        let total_bytes = ValueLimits {
+            max_total_string_bytes: 4,
+            ..ValueLimits::default()
+        };
+        assert!(validate_host_value(
+            &HostValue::array([
+                HostValue::String("abc".to_owned()),
+                HostValue::String("de".to_owned()),
+            ]),
+            &total_bytes,
+            0
+        )
+        .is_err());
     }
 }

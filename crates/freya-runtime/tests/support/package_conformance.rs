@@ -279,10 +279,11 @@ pub fn validate_package_directory(
 /// Scans one package root directory and validates every package directory in
 /// it.
 ///
-/// The root must exist and be a directory. Hidden entries and `README.md` are
-/// ignored; every other entry must be a real package directory, so stray files
-/// and symlinked directories are rejected. Package ids must be unique within
-/// the scan.
+/// The root must exist and be a directory. Hidden entries are ignored and an
+/// optional non-empty `README.md` is allowed and read under the shared
+/// per-file byte bound; every other entry must be a real package directory, so
+/// stray files and symlinked directories are rejected. Package ids must be
+/// unique within the scan.
 ///
 /// # Errors
 ///

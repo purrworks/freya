@@ -502,8 +502,9 @@ Store 签名/校验、Rune 完整 App 重载 UI、按模块热替换、跨重载
 包 Skill
 Runtime、持久或网络后端搜索 Driver 以及网络厂商 Driver 仍是后续里程碑。Rune 桌面组合根从显式 Package 根（或
 `run_desktop` 使用的
-`FREYA_PACKAGE_ROOTS` 环境变量）或当前工作目录下已存在的默认根发现仓库 Package，把发现的
-Manifest `ConfigSchema` 传入 `AppConfigSchemas`，从显式 `DesktopConfig` 路径（或 `run_desktop` 使用
+`FREYA_PACKAGE_ROOTS` 环境变量）或默认候选根（先当前目录、后可执行文件相邻根，优先首个可启动
+App，传播默认根发现错误并保留首个有效非空根集合）发现仓库 Package，把发现的 Manifest `ConfigSchema`
+传入 `AppConfigSchemas`，从显式 `DesktopConfig` 路径（或 `run_desktop` 使用
 的 `FREYA_PROFILE_PATH` 环境变量）加载可选 Profile 文档，把活动 Profile 叠加到 `ProfileDefaults` 上
 解析，从组装的 App Bundle 组合 Launcher 条目，并通过有界 Shell 桥提交解析出的默认 App Bundle
 启动；未知、非 App 或损坏的默认 App 会以结构化 `DesktopError` 拒绝启动，未发现 Packaged App 时
@@ -700,7 +701,7 @@ Kernel Scope）；`effective_capabilities`、`tool_call_id` 与 `deadline` 是�
 Runtime 解析会校验激活 Generation Token 与当前已发布 Kernel Generation 一致，且精确包 Runtime
 Generation 仍活跃。暂存重载入口加载携带新 Generation Token 而已发布服务 Generation 仍是旧值；
 发布后在途旧 Generation 回调保留旧 Token；两者对携带 Capability 的宿主操作（存储、网络、进程、
-工具、UI Action 与本地资源）都会在任何 Broker 检查或后端操作之前以 `CAPABILITY_DENIED` Fail
+工具与本地资源）都会在任何 Broker 检查或后端操作之前以 `CAPABILITY_DENIED` Fail
 Closed，Interaction/Job 解析则以各自结构化拒绝 Code 拒绝。尚未接入模型 Broker 执行的模型生成
 调用与不经过显式 Capability Broker 的 UI 失效操作仍遵循各自已记录的 Broker 执行状态，不会仅因
 Generation Token 被拒绝。携带 Capability 的调用缺少调用者身份或 Generation Token 不匹配以

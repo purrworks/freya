@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use freya_kernel::Generation;
+use freya_kernel::{Generation, PluginId};
 use purr_kit::message::{Content, ToolArguments, ToolDefinition, ToolName};
 use purr_kit::tool::{Binding, Source, Tool};
 use purr_kit::{Error, ErrorKind};
@@ -197,6 +197,18 @@ impl LuaToolSource {
             .into_iter()
             .map(|tool| tool.definition.clone())
             .collect()
+    }
+
+    /// Returns the plugin that owns the currently listed tool definition.
+    ///
+    /// The guarded dispatcher uses this identity to mark the calling realm
+    /// blocked against the tool owner's realm before a synchronous cross-realm
+    /// tool callback wait begins.
+    pub(crate) fn owner_plugin(&self, tool: &ToolName) -> Option<PluginId> {
+        self.listed()
+            .into_iter()
+            .find(|candidate| candidate.definition.name == *tool)
+            .map(|candidate| candidate.runtime.plugin_id().clone())
     }
 
     /// Returns whether invoking the listed tool from the current thread would

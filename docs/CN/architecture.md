@@ -70,8 +70,11 @@ Host 路径的有界条目、提供确定性 BM25 搜索/列表、受限正文�
 宿主签发 `SkillAccess`；`SearchBackend`/`SearchAdapter` 提供有界内存 `SearchPolicy` Collection
 白名单、隔离 Collection、确定性 BM25 排序与分页、取消与操作后撤销及稳定 `SEARCH_*` 错误，并绑定
 宿主签发 `SearchAccess`）；当前 Feature 契约下不启用网络厂商 Driver。
-`freya` 可执行文件作为首个桌面冒烟切片已经存在：它从显式 Package 根或默认 `bundles/`、`plugins/`、
-`skills/` 根发现并绑定 `manifest/v1` 仓库 Lua Package，组装带私有 Plugin 的可启动 App Bundle，加载
+`freya` 可执行文件作为首个桌面冒烟切片已经存在：它从显式 Package 根或默认候选根（当前目录与可执行
+文件相邻的
+`bundles/`、`plugins/`、`skills/`，优先首个发现可启动 App 的候选，传播默认根损坏发现错误并
+在没有可启动 App 时保留首个有效非空根集合）发现并绑定 `manifest/v1` 仓库 Lua Package，组装带私有
+Plugin 的可启动 App Bundle，加载
 可选的 `profile/v1` Profile 文档，按发现的 Manifest 配置 Schema 校验 App 设置，把配置的
 Provider/Model 选择通过 `freya-capabilities` Provider Catalog 解析到 `Runtime::new`（未配置 Model
 选择时保留文档化的无 Provider 回退，无法解析的选择以结构化启动错误拒绝），并把受信任外壳接入发现的
@@ -860,7 +863,8 @@ Key、错误类型、不支持的版本以及超过 16 层的数组或内联表�
 `manifest/v1` Schema 是封闭的，不包含 Chat、Persona、Agent、对话或 Subagent 字段。Manifest 解析
 与路径约束已在 `freya-runtime::manifest` 实现；仓库发现、布局校验、Manifest 到 `LuaPackage` 绑定
 与 App Bundle 组装已在 `freya-runtime::package` 实现。`discover_packages` 以确定性顺序扫描配置的
-Package 根，忽略 Package 根中的隐藏条目与可选的 `README.md`（存在时必须非空），要求真实 Package
+Package 根，忽略 Package 根中的隐藏条目，允许可选的
+`README.md`（存在时必须非空并受共享单文件字节上限约束），要求真实 Package
 目录含常规 `app.toml` 文件，把入口约束在规范 Package 根内，并使用与安装共用的有界树遍历器校验
 每个 Package 树（拒绝 Package 内隐藏条目、非根 `app.toml` 且非 `.lua` 的文件、符号链接、特殊文件、
 语法非法 Lua 源码，并强制执行 `PackageInstallLimits` 的文件数、目录数、单文件字节、总字节、相对
@@ -1029,7 +1033,8 @@ App 重载 UI、按模块
 文档，从显式 Package 根（或 `FREYA_PACKAGE_ROOTS`）发现仓库 Package，在解析前把每个发现的
 Manifest `ConfigSchema` 传入 `AppConfigSchemas`，解析叠加在宿主默认值上的活动 Profile，从组装的
 App Bundle 组合 Launcher 条目，并通过有界 Shell 桥启动解析出的默认 App Bundle；未知、非 App 或
-损坏的默认 App 以结构化错误拒绝启动，未发现 Packaged App 时保留内嵌 Demo 回退。它把已配置
+损坏的默认 App 以结构化错误拒绝启动，没有有效默认根或未发现 Packaged App 时保留内嵌 Demo 回退
+（默认候选根先评估当前目录，再评估可执行文件相邻根，并传播默认根发现错误）。它把已配置
 Provider/Model 选择经 `freya-capabilities` Provider Catalog 映射到 `Runtime::new`；未配置 Model
 选择时保留显式的无 Provider 回退，非法或无法解析的选择以结构化错误拒绝启动而不是回退。
 
@@ -1144,7 +1149,7 @@ purr-kit。
 并在服务回调代表另一激活执行时可携带 Rust 拥有的原始调用者 `CallPrincipal`；它绝不携带授权集或
 Capability 对象。解析会校验 Context 的激活 Generation Token 与当前已发布 Kernel Generation 一致且
 对应包 Runtime 仍活跃，因此暂存重载的入口 Chunk 或过期的旧 Generation 回调会在存储、网络、进程、
-工具、UI Action 与本地资源等携带 Capability 的宿主操作上于任何 Broker 检查或后端操作之前以
+工具与本地资源等携带 Capability 的宿主操作上于任何 Broker 检查或后端操作之前以
 `CAPABILITY_DENIED` Fail Closed 拒绝；模型生成调用仍遵循已记录的未执行模型 Broker 状态，而
 Interaction/Job 以各自结构化 Code 拒绝。服务调用把原始调用者 Principal 附加到被调用方
 Context，在嵌套服务调用与提交的 Job 工作 Context 中保持它，并在每次 Capability 检查与复查时对存活
@@ -1371,8 +1376,9 @@ Host 不依赖 Rune。
 - 桌面组合根（`desktop` 模块与 `freya` 可执行文件）组合发现的仓库 Package、可选 `profile/v1`
   Profile 文档、Provider Catalog 与 `Runtime`，再连接受信任外壳以及发现的 App Launcher 条目或内嵌
   回退 Lua Demo App。`compose_desktop` 从显式 `DesktopConfig` Package 根（或 `from_env` 读取的
-  `FREYA_PACKAGE_ROOTS` 路径列表）或当前工作目录下已存在的默认 `bundles/`、`plugins/`、`skills/`
-  根发现 Package，把发现的 Manifest `ConfigSchema` 传入 `AppConfigSchemas`，从显式路径
+  `FREYA_PACKAGE_ROOTS` 路径列表）或默认候选根（先当前目录、后可执行文件相邻的 `bundles/`、
+  `plugins/`、`skills/`，优先首个发现可启动 App 的候选，传播默认根发现错误并保留首个有效非空根
+  集合）发现 Package，把发现的 Manifest `ConfigSchema` 传入 `AppConfigSchemas`，从显式路径
   加载 Profile（`run_desktop` 读取 `FREYA_PROFILE_PATH`），把活动 Profile 叠加到
   `ProfileDefaults` 上解析为 `ResolvedProfile`，组装带私有 Plugin 的 App Bundle，从 Manifest 元数据
   标题组合 Launcher 条目，并在 `DesktopComposition` 上暴露所有权 Catalog、Bundle、默认 Bundle 与
@@ -1610,10 +1616,12 @@ Runner 可用 `FREYA_CODESIGN_TOOL`、`FREYA_XCRUN_TOOL`、`FREYA_SIGNTOOL_TOOL`
 `FREYA_CARGO_TOOL` 与 `FREYA_RUSTC_TOOL` 覆盖工具路径。
 
 `projects/freya-rune` 保持打包资源查找的通用性，不加入 App 专属逻辑。显式 `DesktopConfig` 根与
-`FREYA_PACKAGE_ROOTS` 保持最高优先级；否则组合根先扫描当前工作目录下已存在的 `bundles/`、
-`plugins/` 与 `skills/` 根，再回退到可执行文件相邻根：可执行文件所在目录本身，以及可执行文件位于
-macOS App Bundle 的 `Contents/MacOS` 目录时同级的 `Contents/Resources` 目录。所有候选都没有 Package
-根时，保留原有内嵌 Demo 回退。`projects/freya-rune/src/desktop.rs` 中的单元测试在不修改进程环境的
+`FREYA_PACKAGE_ROOTS` 保持最高优先级；否则组合根依次评估当前工作目录下已存在的 `bundles/`、
+`plugins/` 与 `skills/` 根以及可执行文件相邻根（可执行文件所在目录本身，以及可执行文件位于 macOS App
+Bundle 的 `Contents/MacOS` 目录时同级的 `Contents/Resources` 目录）：首个包含可启动 App 的候选胜出，
+默认根中的损坏发现错误向上传播，所有候选都没有可启动 App 时保留首个有效非空根集合。所有候选都没有
+Package 根时，保留原有内嵌 Demo 回退。`projects/freya-rune/src/desktop.rs`
+中的单元测试在不修改进程环境的
 前提下覆盖该纯解析辅助函数。
 
 `.github/workflows/release.yml` 在推送 `v*` Tag 与手动 `workflow_dispatch`（必需 `version` 输入，

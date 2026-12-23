@@ -669,6 +669,27 @@ fn empty_package_root_scans_are_rejected() {
 }
 
 #[test]
+fn oversized_package_root_readme_is_rejected_by_the_oracle() {
+    let directory = TestDirectory::new("oversized-readme");
+    let root = directory.path().join("root");
+    write_package(&root.join("package"), VALID_APP_MANIFEST, "return {}\n");
+    expect_ok(
+        fs::write(root.join(PACKAGE_ROOT_README), vec![b'x'; 1024 * 1024 + 1]),
+        "write oversized README",
+    );
+    let error = expect_error(
+        scan_package_root(&root),
+        ConformanceErrorKind::Layout,
+        "oversized package root README",
+    );
+    assert!(
+        error.message().contains("exceeds"),
+        "oversized README diagnostic: {}",
+        error.message()
+    );
+}
+
+#[test]
 fn stray_root_files_and_missing_readmes_are_rejected() {
     let directory = TestDirectory::new("layout");
     let root = directory.path().join("root");
