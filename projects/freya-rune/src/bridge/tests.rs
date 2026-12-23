@@ -998,16 +998,15 @@ impl BridgeDriver for TestDriver {
     fn steer_run(&self, request: RunSteerRequest) -> Result<RunSteerReceipt, RuntimeError> {
         let run = request.run_id().clone();
         let input = request.input().clone();
-        self.backend.emit(DriverEvent::RunSteer {
-            run: run.clone(),
-            input,
-        });
-        self.backend.steer_run(request)
+        let result = self.backend.steer_run(request);
+        self.backend.emit(DriverEvent::RunSteer { run, input });
+        result
     }
 
     fn cancel_run(&self, run: &RunId) -> bool {
+        let cancelled = self.backend.cancel_run(run);
         self.backend.emit(DriverEvent::RunCancel(run.clone()));
-        self.backend.cancel_run(run)
+        cancelled
     }
 
     fn wait_run_event(
