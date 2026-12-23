@@ -1614,13 +1614,13 @@ The desktop adapter implements the following layers and behaviors:
   successful action re-renders the runtime, advances the revision and wakes the watcher so older
   tokens are stale. An action dispatch runs concurrently with lifecycle commands and snapshot,
   interaction and run-event watches, so a slow action cannot block Stop, Start, Cancel, Steer or
-  approval resolution; an action that returns Ok without advancing the snapshot revision (for
-  example an invalid replacement tree) releases its pending guard through a bounded diagnostic so
-  the control cannot become permanently inert. Each queued request is stamped with the snapshot
-  instance and revision current at submission; a newer snapshot, contribution removal, instance stop
-  or explicit queue clear discards queued requests whose scope is no longer current, and an
-  in-flight stale or revoked token becomes a bounded diagnostic instead of executing Lua or
-  resurrecting removed views.
+  approval resolution; an action that returns Ok without advancing the snapshot revision releases
+  its pending guard on settlement so the control cannot become permanently inert, and only a failed
+  follow-up render additionally records a bounded `ActionFailed` diagnostic. Each queued request is
+  stamped with the snapshot instance and revision current at submission; a newer snapshot,
+  contribution removal, instance stop or explicit queue clear discards queued requests whose scope
+  is no longer current, and an in-flight stale or revoked token becomes a bounded diagnostic instead
+  of executing Lua or resurrecting removed views.
 - Start and stop commands select and watch an app instance; stopping cancels snapshot watching and
   clears the cached snapshot. Shutdown and drop wake the command thread, abandon pending work,
   publish an idle cleared state and join without waiting for blocked runtime work.

@@ -45,10 +45,10 @@
 //! bounded [`BridgeDiagnostic`] in [`BridgePresentation`] and never panics.
 //! When `dispatch_ui_action` returns `Ok(())` the worker reads the committed
 //! snapshot and, if its revision did not advance, checks
-//! [`BridgeDriver::ui_render_failures`]; a failed follow-up render publishes a
-//! bounded `ActionFailed` diagnostic and releases the pending control guard
-//! instead of stranding the control, while the last committed tree stays
-//! valid for retry. A successful action re-renders in the runtime, advances
+//! [`BridgeDriver::ui_render_failures`]; a clean unchanged-revision settlement
+//! releases the pending control guard on settlement, while a failed follow-up
+//! render also publishes a bounded `ActionFailed` diagnostic instead of
+//! stranding the control, and the last committed tree stays valid for retry. A successful action re-renders in the runtime, advances
 //! the snapshot revision and wakes the watcher, so older tokens are stale;
 //! its settled token also reconciles a submitted button/input draft against
 //! the committed snapshot on the UI thread.
@@ -287,9 +287,10 @@ pub trait BridgeDriver: Send + Sync + 'static {
     /// A successful action dispatch returns `Ok(())` even when its follow-up
     /// view render failed and left the committed snapshot revision unchanged.
     /// The bridge checks this after an action when the snapshot revision did
-    /// not advance so it can publish a bounded diagnostic and release pending
-    /// control guards. Test drivers that do not model render scheduling keep
-    /// the default empty result.
+    /// not advance so it can publish a bounded diagnostic for a failed render
+    /// while clean settlements still release pending control guards. Test
+    /// drivers that do not model render scheduling keep the default empty
+    /// result.
     fn ui_render_failures(
         &self,
         _instance: &AppInstanceId,

@@ -1330,8 +1330,9 @@ Host 不依赖 Rune。
   按顺序经 `dispatch_ui_action` 处理；拒绝和失败会成为 UI Diagnostic，成功的 Action 会让 Runtime
   重新渲染并推进 Revision，从而唤醒 Watcher，使旧 Token 过期。Action 分发与生命周期命令以及
   Snapshot、交互与 Run 事件监听并发推进，因此慢 Action 不会阻塞 Stop、Start、Cancel、Steer 或
-  审批解决；若 Action 返回 Ok 但 Snapshot Revision 未推进（例如替换 View 树非法），桥会通过有界
-  Diagnostic 释放待处理守卫，控件不会永久失效。每个入队请求都带有提交时当前的
+  审批解决；若 Action 返回 Ok 但 Snapshot Revision 未推进，桥会在结算时释放待处理守卫，控件不会
+  永久失效；只有后续渲染失败时才会额外记录有界 `ActionFailed`
+  Diagnostic。每个入队请求都带有提交时当前的
   Snapshot 实例与 Revision 标记；更新的 Snapshot、贡献移除、实例停止或显式队列清空会丢弃作用域
   已经过期的待处理请求，而在途的过期或已撤销 Token 只会成为有界 Diagnostic，不会执行 Lua 或复活
   已移除的 View。

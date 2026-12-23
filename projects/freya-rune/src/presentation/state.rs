@@ -52,11 +52,13 @@
 //! interactive node records a pending action token for the current snapshot
 //! revision. A second press for the same node while that token is pending is
 //! ignored instead of double-dispatching; a newer snapshot revision replaces
-//! the active tokens and clears pending guards, and a bridge diagnostic (such
-//! as a rejected or failed action) or a sink that rejects a bounded submission
-//! releases them so the user may retry. The optimistic checkbox value is
-//! discarded as soon as the snapshot or a diagnostic supersedes it, keeping
-//! rendered control state reconciled with the committed snapshot.
+//! the active tokens and clears pending guards, an action settlement (including
+//! a clean unchanged-revision completion) releases its matching guard, and a
+//! bridge diagnostic (such as a rejected or failed action) or a sink that
+//! rejects a bounded submission releases them so the user may retry. The
+//! optimistic checkbox value is discarded as soon as the snapshot or a
+//! diagnostic supersedes it, keeping rendered control state reconciled with
+//! the committed snapshot.
 //!
 //! # Select popups, submitted drafts and image handles
 //!
