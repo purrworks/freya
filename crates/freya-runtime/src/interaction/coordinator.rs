@@ -66,10 +66,44 @@ struct InteractionState {
     /// staged reload rollback tombstones only its own generation and never
     /// affects the still-serving previous generation.
     revoked_generations: BTreeMap<PluginId, BTreeSet<Generation>>,
+    latest_generations: BTreeMap<PluginId, Generation>,
     /// Monotonic revision advanced on every open, resolution, revocation and
     /// close so frontends wake without polling.
     revision: u64,
     closed: bool,
+}
+
+impl InteractionState {
+    fn is_revoked(&self, plugin: &PluginId, generation: Generation) -> bool {
+        self.revoked_generations
+            .get(plugin)
+            .is_some_and(|revoked| revoked.contains(&generation))
+            || self
+                .latest_generations
+                .get(plugin)
+                .is_some_and(|latest| generation < *latest)
+    }
+
+    fn note_live_generation(&mut self, plugin: &PluginId, generation: Generation) {
+        let latest = self
+            .latest_generations
+            .entry(plugin.clone())
+            .or_insert(generation);
+        if generation > *latest {
+            *latest = generation;
+        }
+        let cutoff = *latest;
+        let empty = match self.revoked_generations.get_mut(plugin) {
+            Some(revoked) => {
+                revoked.retain(|revoked_generation| *revoked_generation >= cutoff);
+                revoked.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            let _removed = self.revoked_generations.remove(plugin);
+        }
+    }
 }
 
 /// The requester's one-shot handle for one pending interaction request.
@@ -273,11 +307,7 @@ impl InteractionCoordinator {
                 self.instance_id
             )));
         }
-        if state
-            .revoked_generations
-            .get(subject.plugin_id())
-            .is_some_and(|revoked| revoked.contains(&subject.generation()))
-        {
+        if state.is_revoked(subject.plugin_id(), subject.generation()) {
             return Err(interaction_rejected(format!(
                 "the activation of plugin {} generation {} has been revoked",
                 subject.plugin_id(),
@@ -290,6 +320,7 @@ impl InteractionCoordinator {
                 self.instance_id, self.capacity
             )));
         }
+        state.note_live_generation(subject.plugin_id(), subject.generation());
         let request_id = allocate_request_id();
         let token = allocate_token();
         let request =

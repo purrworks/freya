@@ -373,6 +373,7 @@ struct JobTable {
     /// rollback tombstones only its own generation and never affects the
     /// still-serving previous generation.
     revoked_generations: BTreeMap<PluginId, BTreeSet<Generation>>,
+    latest_generations: BTreeMap<PluginId, Generation>,
     closed: bool,
 }
 
@@ -444,6 +445,7 @@ impl JobCoordinator {
                 ),
             ));
         }
+        state.note_live_generation(&plugin, generation);
         let job_id = allocate_job();
         let record = JobRecord::queued(
             job_id,
@@ -1039,6 +1041,31 @@ impl JobTable {
         self.revoked_generations
             .get(plugin)
             .is_some_and(|revoked| revoked.contains(&generation))
+            || self
+                .latest_generations
+                .get(plugin)
+                .is_some_and(|latest| generation < *latest)
+    }
+
+    fn note_live_generation(&mut self, plugin: &PluginId, generation: Generation) {
+        let latest = self
+            .latest_generations
+            .entry(plugin.clone())
+            .or_insert(generation);
+        if generation > *latest {
+            *latest = generation;
+        }
+        let cutoff = *latest;
+        let empty = match self.revoked_generations.get_mut(plugin) {
+            Some(revoked) => {
+                revoked.retain(|revoked_generation| *revoked_generation >= cutoff);
+                revoked.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            let _removed = self.revoked_generations.remove(plugin);
+        }
     }
 
     fn retain_terminal(&mut self, record: JobRecord, max_retained: usize) {

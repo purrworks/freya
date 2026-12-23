@@ -6,9 +6,9 @@
 //! otherwise holds only package directories. Each package directory must
 //! contain `app.toml` as a regular file at its root, parse and validate as
 //! `manifest/v1`, resolve its declared entry inside the canonical package root
-//! as a `.lua` regular file, contain no symlink, hidden entry, duplicate-name
-//! entry name or unsupported entry anywhere and hold only readable,
-//! syntactically valid Lua 5.4 text files within the shared package tree
+//! as a `.lua` regular file, contain no symlink, hidden or unsupported entry
+//! anywhere and hold only readable, syntactically valid Lua 5.4 text files
+//! within the shared package tree
 //! bounds (`PackageInstallLimits`: file count, directory count, per-file and
 //! total bytes, relative path length and depth). Package ids must be unique
 //! across every configured root.

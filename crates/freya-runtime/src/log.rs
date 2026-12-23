@@ -214,6 +214,8 @@ pub(crate) fn validate_log_fields(
         )));
     }
     let mut stack: Vec<(&HostValue, usize)> = Vec::with_capacity(fields.len());
+    let mut total_values = 1usize;
+    let mut total_string_bytes = 0usize;
     for (key, value) in fields {
         if key.len() > limits.max_string_bytes {
             return Err(limit_exceeded(format!(
@@ -221,9 +223,18 @@ pub(crate) fn validate_log_fields(
                 limits.max_string_bytes
             )));
         }
+        total_values = total_values.saturating_add(1);
+        total_string_bytes = total_string_bytes.saturating_add(key.len());
         stack.push((value, 1));
     }
     while let Some((value, depth)) = stack.pop() {
+        total_values = total_values.saturating_add(1);
+        if total_values > limits.max_total_values {
+            return Err(limit_exceeded(format!(
+                "log fields exceeded the total budget of {} values",
+                limits.max_total_values
+            )));
+        }
         match value {
             HostValue::Null | HostValue::Bool(_) | HostValue::Integer(_) => {}
             HostValue::Float(number) => {
@@ -239,6 +250,13 @@ pub(crate) fn validate_log_fields(
                     return Err(limit_exceeded(format!(
                         "a log field string exceeded {} bytes",
                         limits.max_string_bytes
+                    )));
+                }
+                total_string_bytes = total_string_bytes.saturating_add(text.len());
+                if total_string_bytes > limits.max_total_string_bytes {
+                    return Err(limit_exceeded(format!(
+                        "log field strings exceeded the total budget of {} bytes",
+                        limits.max_total_string_bytes
                     )));
                 }
             }
@@ -281,10 +299,30 @@ pub(crate) fn validate_log_fields(
                             limits.max_string_bytes
                         )));
                     }
+                    total_values = total_values.saturating_add(1);
+                    if total_values > limits.max_total_values {
+                        return Err(limit_exceeded(format!(
+                            "log fields exceeded the total budget of {} values",
+                            limits.max_total_values
+                        )));
+                    }
+                    total_string_bytes = total_string_bytes.saturating_add(key.len());
+                    if total_string_bytes > limits.max_total_string_bytes {
+                        return Err(limit_exceeded(format!(
+                            "log field strings exceeded the total budget of {} bytes",
+                            limits.max_total_string_bytes
+                        )));
+                    }
                     stack.push((child, child_depth));
                 }
             }
         }
+    }
+    if total_string_bytes > limits.max_total_string_bytes {
+        return Err(limit_exceeded(format!(
+            "log field strings exceeded the total budget of {} bytes",
+            limits.max_total_string_bytes
+        )));
     }
     Ok(())
 }

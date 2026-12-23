@@ -40,7 +40,7 @@
 //! lock across `.await`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use freya_kernel::{ActivationHandle, Generation, KernelError, PluginId, ScopeId};
@@ -183,6 +183,11 @@ pub(crate) struct UiCoordinator {
     /// instance close so a liveness check and the asset insertion cannot
     /// interleave with generation revocation.
     asset_lifecycle: Mutex<()>,
+    /// Number of UI action callbacks currently executing on realm threads.
+    active_actions: AtomicUsize,
+    /// Whether a Lua invalidation happened while an action was executing and
+    /// therefore suppressed its render wake until the action settles.
+    suppressed_action_wakes: AtomicBool,
     render_notify: Arc<Notify>,
     render_settled: watch::Sender<u64>,
     render_shutdown: watch::Sender<bool>,
@@ -203,6 +208,8 @@ impl UiCoordinator {
             claims: Mutex::new(ClaimState::default()),
             closed: AtomicBool::new(false),
             asset_lifecycle: Mutex::new(()),
+            active_actions: AtomicUsize::new(0),
+            suppressed_action_wakes: AtomicBool::new(false),
             render_notify: Arc::new(Notify::new()),
             render_settled,
             render_shutdown,
@@ -255,6 +262,20 @@ impl UiCoordinator {
             name,
             pixels,
         )
+    }
+
+    /// Revokes every local asset owned by one plugin while serialising with
+    /// in-flight atomic registrations.
+    pub(crate) fn revoke_plugin_assets(&self, plugin_id: &PluginId) {
+        let _lifecycle = lock(&self.asset_lifecycle);
+        self.assets.revoke_plugin(plugin_id);
+    }
+
+    /// Clears every local asset of this instance while serialising with
+    /// in-flight atomic registrations.
+    pub(crate) fn clear_assets(&self) {
+        let _lifecycle = lock(&self.asset_lifecycle);
+        self.assets.clear();
     }
 
     /// Claims the view contributions of one package activation.
@@ -665,8 +686,32 @@ impl UiCoordinator {
                 ),
             ));
         }
-        self.render_notify.notify_one();
+        if self.active_actions.load(Ordering::Acquire) > 0 {
+            self.suppressed_action_wakes.store(true, Ordering::Release);
+        } else {
+            self.render_notify.notify_one();
+        }
         Ok(())
+    }
+
+    /// Marks the start of one authorized UI action callback.
+    ///
+    /// While an action runs, Lua invalidations still mark the view dirty but
+    /// defer their render wake so the action's own post-callback trigger
+    /// coalesces with them into a single publish instead of racing a render
+    /// between the invalidation and the action completion.
+    pub(crate) fn begin_ui_action(&self) {
+        let _previous = self.active_actions.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Marks the end of one UI action callback and reports whether an
+    /// invalidation wake was suppressed while actions were active.
+    pub(crate) fn finish_ui_action(&self) -> bool {
+        if self.active_actions.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.suppressed_action_wakes.swap(false, Ordering::AcqRel)
+        } else {
+            false
+        }
     }
 
     /// Marks one view dirty for an internal trigger and wakes the render task.
@@ -1220,6 +1265,78 @@ mod tests {
                 .is_none(),
             "a release that races registration must revoke the inserted generation asset"
         );
+    }
+
+    #[test]
+    fn plugin_and_instance_asset_revocations_serialise_with_atomic_registration() {
+        for clear_all in [false, true] {
+            let coordinator = Arc::new(UiCoordinator::new(AppInstanceId::from_name(
+                freya_kernel::KernelName::from_string(
+                    "freya.instance.coordinator.asset-revoke-race".to_owned(),
+                ),
+            )));
+            let plugin = PluginId::new("lua.ui.asset.revoke-race");
+            let generation = Generation::allocate();
+            let scope = scope_id();
+            let pixels = match UiAssetPixels::from_rgba(1, 1, vec![5, 6, 7, 8]) {
+                Ok(pixels) => pixels,
+                Err(error) => panic!("valid pixels: {error}"),
+            };
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+            let registering = {
+                let coordinator = Arc::clone(&coordinator);
+                let plugin = plugin.clone();
+                std::thread::spawn(move || {
+                    coordinator.register_asset("race", pixels, move || {
+                        let _sent = entered_tx.send(());
+                        let _ = proceed_rx.recv_timeout(std::time::Duration::from_secs(5));
+                        Ok((scope, plugin, generation))
+                    })
+                })
+            };
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("registration did not reach validation: {error}"));
+            let (revoked_tx, revoked_rx) = std::sync::mpsc::channel();
+            let revoking = {
+                let coordinator = Arc::clone(&coordinator);
+                let plugin = plugin.clone();
+                std::thread::spawn(move || {
+                    if clear_all {
+                        coordinator.clear_assets();
+                    } else {
+                        coordinator.revoke_plugin_assets(&plugin);
+                    }
+                    let _sent = revoked_tx.send(());
+                })
+            };
+            assert!(
+                revoked_rx
+                    .recv_timeout(std::time::Duration::from_millis(50))
+                    .is_err(),
+                "capability asset revocation must wait for the in-flight registration lock"
+            );
+            let _sent = proceed_tx.send(());
+            match registering.join() {
+                Ok(Ok(_id)) => {}
+                Ok(Err(error)) => panic!("registration failed: {error}"),
+                Err(_) => panic!("registration thread panicked"),
+            }
+            if revoking.join().is_err() {
+                panic!("revocation thread panicked");
+            }
+            revoked_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("revocation did not finish: {error}"));
+            assert!(
+                coordinator
+                    .assets()
+                    .resolve_name(&coordinator.instance_id, scope, &plugin, generation, "race")
+                    .is_none(),
+                "capability revocation that races registration must revoke the inserted asset"
+            );
+        }
     }
 
     #[test]

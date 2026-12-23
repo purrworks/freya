@@ -699,9 +699,12 @@ Kernel Scope）；`effective_capabilities`、`tool_call_id` 与 `deadline` 是�
 
 Runtime 解析会校验激活 Generation Token 与当前已发布 Kernel Generation 一致，且精确包 Runtime
 Generation 仍活跃。暂存重载入口加载携带新 Generation Token 而已发布服务 Generation 仍是旧值；
-发布后在途旧 Generation 回调保留旧 Token；两者都会在任何 Broker 检查或宿主操作之前以
-`CAPABILITY_DENIED` Fail Closed，Interaction/Job 解析则以各自结构化拒绝 Code 拒绝。缺少调用者
-身份或 Generation Token 不匹配以 `CAPABILITY_DENIED` Fail Closed。
+发布后在途旧 Generation 回调保留旧 Token；两者对携带 Capability 的宿主操作（存储、网络、进程、
+工具、UI Action 与本地资源）都会在任何 Broker 检查或后端操作之前以 `CAPABILITY_DENIED` Fail
+Closed，Interaction/Job 解析则以各自结构化拒绝 Code 拒绝。尚未接入模型 Broker 执行的模型生成
+调用与不经过显式 Capability Broker 的 UI 失效操作仍遵循各自已记录的 Broker 执行状态，不会仅因
+Generation Token 被拒绝。携带 Capability 的调用缺少调用者身份或 Generation Token 不匹配以
+`CAPABILITY_DENIED` Fail Closed。
 
 考虑低权限 App 调用高权限 Host 插件：
 
@@ -1102,7 +1105,7 @@ Manifest、入口与模块。
 | `freya.hooks`    | 暂存与宿主调用的后端 Hook                    |
 | `freya.services` | App Instance 内的受保护 Lua 服务调用         |
 | `freya.tools`    | 工具注册和受保护调用                         |
-| `freya.llm`      | 模型调用与流                                 |
+| `freya.llm`      | 模型生成调用（Lua 流式 SDK 尚未实现）        |
 | `freya.app`      | App 命令注册                                 |
 | `freya.approval` | 通过宿主交互的可等待审批请求                 |
 | `freya.jobs`     | 通用后台 Job 提交、查询与可等待等待          |

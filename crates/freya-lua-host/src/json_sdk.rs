@@ -133,6 +133,8 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     position: usize,
     limits: ValueLimits,
+    total_values: usize,
+    total_string_bytes: usize,
 }
 
 fn decode_json(text: &str, limits: ValueLimits) -> Result<HostValue, LuaHostError> {
@@ -142,11 +144,35 @@ fn decode_json(text: &str, limits: ValueLimits) -> Result<HostValue, LuaHostErro
         bytes: text.as_bytes(),
         position: 0,
         limits,
+        total_values: 0,
+        total_string_bytes: 0,
     }
     .parse()
 }
 
 impl<'a> JsonParser<'a> {
+    fn charge_value(&mut self) -> Result<(), LuaHostError> {
+        self.total_values = self.total_values.saturating_add(1);
+        if self.total_values > self.limits.max_total_values {
+            return Err(limit_exceeded(format!(
+                "JSON decoding exceeded {} total values and keys",
+                self.limits.max_total_values
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_string_bytes(&mut self, bytes: usize) -> Result<(), LuaHostError> {
+        self.total_string_bytes = self.total_string_bytes.saturating_add(bytes);
+        if self.total_string_bytes > self.limits.max_total_string_bytes {
+            return Err(limit_exceeded(format!(
+                "JSON decoding exceeded {} total string bytes",
+                self.limits.max_total_string_bytes
+            )));
+        }
+        Ok(())
+    }
+
     fn parse(&mut self) -> Result<HostValue, LuaHostError> {
         let mut stack: Vec<Frame> = Vec::new();
         let mut completed: Option<HostValue> = None;
@@ -222,6 +248,7 @@ impl<'a> JsonParser<'a> {
                     AfterValue::ArrayNext => {}
                     AfterValue::ArrayClose => {
                         if let Some(Frame::Array { items }) = stack.pop() {
+                            self.charge_value()?;
                             completed = Some(HostValue::Array(items));
                         }
                     }
@@ -249,6 +276,7 @@ impl<'a> JsonParser<'a> {
                     }
                     AfterValue::ObjectClose => {
                         if let Some(Frame::Object { map, .. }) = stack.pop() {
+                            self.charge_value()?;
                             completed = Some(HostValue::Map(map));
                         }
                     }
@@ -263,20 +291,31 @@ impl<'a> JsonParser<'a> {
             match byte {
                 b'{' => self.open_object(&mut stack, &mut completed)?,
                 b'[' => self.open_array(&mut stack, &mut completed)?,
-                b'"' => completed = Some(HostValue::String(self.parse_string()?)),
+                b'"' => {
+                    let text = self.parse_string()?;
+                    self.charge_value()?;
+                    completed = Some(HostValue::String(text));
+                }
                 b't' => {
                     self.consume_literal(b"true")?;
+                    self.charge_value()?;
                     completed = Some(HostValue::Bool(true));
                 }
                 b'f' => {
                     self.consume_literal(b"false")?;
+                    self.charge_value()?;
                     completed = Some(HostValue::Bool(false));
                 }
                 b'n' => {
                     self.consume_literal(b"null")?;
+                    self.charge_value()?;
                     completed = Some(HostValue::Null);
                 }
-                b'-' | b'0'..=b'9' => completed = Some(self.parse_number()?),
+                b'-' | b'0'..=b'9' => {
+                    let number = self.parse_number()?;
+                    self.charge_value()?;
+                    completed = Some(number);
+                }
                 _ => return Err(invalid("unexpected token in JSON input")),
             }
         }
@@ -297,6 +336,7 @@ impl<'a> JsonParser<'a> {
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
             self.position += 1;
+            self.charge_value()?;
             *completed = Some(HostValue::Map(BTreeMap::new()));
             return Ok(());
         }
@@ -329,6 +369,7 @@ impl<'a> JsonParser<'a> {
         self.skip_whitespace();
         if self.peek() == Some(b']') {
             self.position += 1;
+            self.charge_value()?;
             *completed = Some(HostValue::Array(Vec::new()));
             return Ok(());
         }
@@ -337,7 +378,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object_key(&mut self) -> Result<String, LuaHostError> {
-        self.parse_string()
+        let key = self.parse_string()?;
+        self.charge_value()?;
+        Ok(key)
     }
 
     fn parse_string(&mut self) -> Result<String, LuaHostError> {
@@ -374,6 +417,7 @@ impl<'a> JsonParser<'a> {
                             self.limits.max_string_bytes
                         )));
                     }
+                    self.charge_string_bytes(decoded.len())?;
                     return Ok(decoded);
                 }
                 b'\\' => {

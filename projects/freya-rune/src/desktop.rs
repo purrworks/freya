@@ -611,13 +611,14 @@ fn resolve_desktop_package_roots(config: &DesktopConfig) -> Result<Vec<PathBuf>,
         ))
     })?;
     let executable = std::env::current_exe().ok();
-    Ok(resolve_default_package_roots(
-        &current,
-        executable.as_deref(),
-    ))
+    resolve_default_package_roots(&current, executable.as_deref())
+        .map_err(DesktopError::PackageDiscovery)
 }
 
-fn resolve_default_package_roots(current: &Path, executable: Option<&Path>) -> Vec<PathBuf> {
+fn resolve_default_package_roots(
+    current: &Path,
+    executable: Option<&Path>,
+) -> Result<Vec<PathBuf>, RuntimeError> {
     let mut bases = vec![current.to_path_buf()];
     if let Some(executable) = executable {
         for base in executable_package_root_bases(executable) {
@@ -626,31 +627,28 @@ fn resolve_default_package_roots(current: &Path, executable: Option<&Path>) -> V
             }
         }
     }
+    let mut fallback = None;
     for base in bases {
         let roots = existing_repository_package_roots(&base);
         if roots.is_empty() {
             continue;
         }
-        if default_package_roots_find_launchable_app(&roots) {
-            return roots;
+        let packages = discover_packages(&roots)?;
+        let has_launchable_app = packages
+            .packages()
+            .iter()
+            .any(|package| package.kind() == PackageKind::App)
+            && packages
+                .app_bundles()
+                .is_ok_and(|bundles| !bundles.is_empty());
+        if has_launchable_app {
+            return Ok(roots);
+        }
+        if fallback.is_none() {
+            fallback = Some(roots);
         }
     }
-    Vec::new()
-}
-
-fn default_package_roots_find_launchable_app(roots: &[PathBuf]) -> bool {
-    match discover_packages(roots) {
-        Ok(packages) => {
-            packages
-                .packages()
-                .iter()
-                .any(|package| package.kind() == PackageKind::App)
-                && packages
-                    .app_bundles()
-                    .is_ok_and(|bundles| !bundles.is_empty())
-        }
-        Err(_) => false,
-    }
+    Ok(fallback.unwrap_or_default())
 }
 
 fn executable_package_root_bases(executable: &Path) -> Vec<PathBuf> {
@@ -1105,7 +1103,7 @@ mod tests {
             panic!("create executable skills root: {error}");
         }
 
-        let from_current = resolve_default_package_roots(&current, Some(&executable));
+        let from_current = expect_roots(resolve_default_package_roots(&current, Some(&executable)));
         assert_eq!(
             from_current,
             vec![
@@ -1115,9 +1113,18 @@ mod tests {
             "a partial current-directory root without a launchable app must fall back to executable-adjacent roots"
         );
 
+        let partial_only = expect_roots(resolve_default_package_roots(&current, None));
+        assert_eq!(
+            partial_only,
+            vec![current.join("plugins")],
+            "valid partial roots are retained when no candidate has a launchable app"
+        );
         let app_current = base.join("app-current");
         write_test_app_package(&app_current.join("bundles"), "packaged-app", "current.app");
-        let from_app_current = resolve_default_package_roots(&app_current, Some(&executable));
+        let from_app_current = expect_roots(resolve_default_package_roots(
+            &app_current,
+            Some(&executable),
+        ));
         assert_eq!(
             from_app_current,
             vec![app_current.join("bundles")],
@@ -1128,7 +1135,10 @@ mod tests {
         if let Err(error) = fs::create_dir_all(&empty_current) {
             panic!("create empty current directory: {error}");
         }
-        let from_executable = resolve_default_package_roots(&empty_current, Some(&executable));
+        let from_executable = expect_roots(resolve_default_package_roots(
+            &empty_current,
+            Some(&executable),
+        ));
         assert_eq!(
             from_executable,
             vec![
@@ -1178,7 +1188,7 @@ mod tests {
             }
         }
         write_test_app_package(&resources.join("bundles"), "packaged-app", "macos.app");
-        let roots = resolve_default_package_roots(&current, Some(&executable));
+        let roots = expect_roots(resolve_default_package_roots(&current, Some(&executable)));
         assert_eq!(
             roots,
             vec![
@@ -1199,9 +1209,37 @@ mod tests {
         if let Err(error) = fs::create_dir_all(&current) {
             panic!("create current directory: {error}");
         }
-        assert!(resolve_default_package_roots(&current, Some(&executable)).is_empty());
-        assert!(resolve_default_package_roots(&current, None).is_empty());
+        assert!(
+            expect_roots(resolve_default_package_roots(&current, Some(&executable))).is_empty()
+        );
+        assert!(expect_roots(resolve_default_package_roots(&current, None)).is_empty());
         let _removed = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_package_roots_propagate_discovery_errors_from_malformed_default_packages() {
+        let base = unique_test_directory("malformed-default");
+        let current = base.join("current");
+        write_test_app_package(&current.join("bundles"), "broken-app", "broken.app");
+        if let Err(error) = fs::write(
+            current.join("bundles").join("broken-app").join("app.toml"),
+            "id = \"broken\"\nunterminated = [",
+        ) {
+            panic!("corrupt test manifest: {error}");
+        }
+        let error = match resolve_default_package_roots(&current, None) {
+            Ok(_) => panic!("malformed default package must fail discovery"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), RuntimeErrorCode::ManifestInvalid);
+        let _removed = fs::remove_dir_all(&base);
+    }
+
+    fn expect_roots(result: Result<Vec<PathBuf>, RuntimeError>) -> Vec<PathBuf> {
+        match result {
+            Ok(roots) => roots,
+            Err(error) => panic!("resolve default package roots failed: {error}"),
+        }
     }
 
     fn unique_test_directory(label: &str) -> PathBuf {

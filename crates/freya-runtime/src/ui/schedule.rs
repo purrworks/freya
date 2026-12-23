@@ -88,6 +88,15 @@ impl UiRenderGeneration {
     pub const fn value(self) -> u64 {
         self.0
     }
+
+    /// Creates a render generation token for downstream adapter tests.
+    ///
+    /// Available only with the off-by-default `test-support` Cargo feature or
+    /// inside `freya-runtime` unit tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn for_test(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 /// One render request handed to a [`UiViewProvider`].
@@ -216,6 +225,23 @@ pub struct UiRenderFailure {
 }
 
 impl UiRenderFailure {
+    /// Creates a render-failure diagnostic for downstream adapter tests.
+    ///
+    /// Available only with the off-by-default `test-support` Cargo feature or
+    /// inside `freya-runtime` unit tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(
+        contribution_id: UiContributionId,
+        generation: UiRenderGeneration,
+        error: RuntimeError,
+    ) -> Self {
+        Self {
+            contribution_id,
+            generation,
+            error,
+        }
+    }
+
     /// Returns the contribution whose render failed.
     pub fn contribution_id(&self) -> &UiContributionId {
         &self.contribution_id

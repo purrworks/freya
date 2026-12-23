@@ -33,6 +33,9 @@ use freya_runtime::{
 pub const PACKAGE_MANIFEST_FILE: &str = "app.toml";
 /// Documentation file allowed at a repository package root.
 pub const PACKAGE_ROOT_README: &str = "README.md";
+
+/// Maximum bytes accepted for a package-root README, matching discovery.
+const MAX_ROOT_README_BYTES: usize = 1024 * 1024;
 /// Repository package roots scanned by the conformance harness.
 pub const REPOSITORY_PACKAGE_ROOTS: [&str; 3] = ["bundles", "plugins", "skills"];
 
@@ -426,12 +429,29 @@ fn discover_package_directories(
         }
         if file_type.is_file() {
             if name == PACKAGE_ROOT_README {
-                let readme = fs::read_to_string(&path).map_err(|error| {
+                let file = fs::File::open(&path).map_err(|error| {
                     ConformanceError::new(
                         ConformanceErrorKind::Layout,
                         format!("`{}` could not be read: {error}", path.display()),
                     )
                 })?;
+                let mut limited = std::io::Read::take(file, MAX_ROOT_README_BYTES as u64 + 1);
+                let mut readme = String::new();
+                std::io::Read::read_to_string(&mut limited, &mut readme).map_err(|error| {
+                    ConformanceError::new(
+                        ConformanceErrorKind::Layout,
+                        format!("`{}` could not be read: {error}", path.display()),
+                    )
+                })?;
+                if readme.len() > MAX_ROOT_README_BYTES {
+                    return Err(ConformanceError::new(
+                        ConformanceErrorKind::Layout,
+                        format!(
+                            "`{}` exceeds the {MAX_ROOT_README_BYTES}-byte discovered text bound",
+                            path.display()
+                        ),
+                    ));
+                }
                 if readme.trim().is_empty() {
                     return Err(ConformanceError::new(
                         ConformanceErrorKind::Layout,

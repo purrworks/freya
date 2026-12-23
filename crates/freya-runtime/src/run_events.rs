@@ -455,6 +455,12 @@ fn validate_event_value(
             }
         }
     }
+    value.validate(limits).map_err(|error| {
+        RuntimeError::new(
+            RuntimeErrorCode::InvalidArgument,
+            format!("{kind} payload exceeded value limits: {}", error.message()),
+        )
+    })?;
     Ok(())
 }
 

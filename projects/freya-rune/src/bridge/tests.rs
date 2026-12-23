@@ -21,7 +21,8 @@ use freya_runtime::{
     PendingInteractionSnapshot, RunEvent, RunEventKind, RunEventSequence, RunEventStreamOutcome,
     RunId, RunInputSequence, RunState, RunSteerReceipt, RunSteerRequest, RunStreamChunk,
     RunToolProgress, RuntimeError, RuntimeErrorCode, UiActionRequest, UiActionToken,
-    UiContributionId, UiKey, UiNode, UiSlot, UiSnapshot, UiStyle, UiTree, UiViewSnapshot,
+    UiContributionId, UiKey, UiNode, UiRenderFailure, UiRenderGeneration, UiSlot, UiSnapshot,
+    UiStyle, UiTree, UiViewSnapshot,
 };
 use rune::{text, App, AppHandle, AppSpec, Cx, El, Env, Runtime as RuneRuntime};
 
@@ -180,6 +181,7 @@ struct BackendState {
     interaction_error: Option<RuntimeError>,
     recorded_actions: Vec<UiActionToken>,
     action_outcomes: VecDeque<Result<(), RuntimeError>>,
+    render_failures: BTreeMap<AppInstanceId, Vec<UiRenderFailure>>,
     start_error: Option<RuntimeError>,
     stop_error: Option<RuntimeError>,
     start_gate: Option<Gate>,
@@ -213,6 +215,7 @@ impl Default for BackendState {
             interaction_error: None,
             recorded_actions: Vec::new(),
             action_outcomes: VecDeque::new(),
+            render_failures: BTreeMap::new(),
             start_error: None,
             stop_error: None,
             start_gate: None,
@@ -242,6 +245,7 @@ struct TestBackend {
     wait_alive: AtomicUsize,
     run_wait_alive: AtomicUsize,
     run_completion_alive: AtomicUsize,
+    completed_actions: AtomicUsize,
 }
 
 impl TestBackend {
@@ -271,6 +275,34 @@ impl TestBackend {
 
     fn push_wait_outcome(&self, outcome: Result<UiSnapshot, RuntimeError>) {
         lock(&self.state).wait_outcomes.push_back(outcome);
+    }
+
+    fn set_render_failures(&self, instance: &AppInstanceId, failures: Vec<UiRenderFailure>) {
+        let _previous = lock(&self.state)
+            .render_failures
+            .insert(instance.clone(), failures);
+    }
+
+    fn render_failures(
+        &self,
+        instance: &AppInstanceId,
+    ) -> Result<Vec<UiRenderFailure>, RuntimeError> {
+        let state = lock(&self.state);
+        match state.instances.get(instance) {
+            None => Err(RuntimeError::new(
+                RuntimeErrorCode::InstanceNotFound,
+                "app instance is not running",
+            )),
+            Some(entry) if entry.stopped => Err(RuntimeError::new(
+                RuntimeErrorCode::InstanceStopped,
+                "app instance has stopped",
+            )),
+            Some(_) => Ok(state
+                .render_failures
+                .get(instance)
+                .cloned()
+                .unwrap_or_default()),
+        }
     }
 
     fn recorded_actions(&self) -> Vec<UiActionToken> {
@@ -550,11 +582,19 @@ impl TestBackend {
     }
 
     fn complete_action(&self) -> Result<(), RuntimeError> {
-        let mut state = lock(&self.state);
-        match state.action_outcomes.pop_front() {
-            Some(outcome) => outcome,
-            None => Ok(()),
-        }
+        let outcome = {
+            let mut state = lock(&self.state);
+            match state.action_outcomes.pop_front() {
+                Some(outcome) => outcome,
+                None => Ok(()),
+            }
+        };
+        let _previous = self.completed_actions.fetch_add(1, Ordering::AcqRel);
+        outcome
+    }
+
+    fn completed_actions(&self) -> usize {
+        self.completed_actions.load(Ordering::Acquire)
     }
 
     fn poll_wait(
@@ -873,6 +913,13 @@ impl BridgeDriver for TestDriver {
         })
     }
 
+    fn ui_render_failures(
+        &self,
+        instance: &AppInstanceId,
+    ) -> Result<Vec<UiRenderFailure>, RuntimeError> {
+        self.backend.render_failures(instance)
+    }
+
     fn pending_interaction_snapshot(
         &self,
         instance: &AppInstanceId,
@@ -974,6 +1021,7 @@ impl TestHarness {
             wait_alive: AtomicUsize::new(0),
             run_wait_alive: AtomicUsize::new(0),
             run_completion_alive: AtomicUsize::new(0),
+            completed_actions: AtomicUsize::new(0),
         });
         Self {
             driver: Arc::new(TestDriver { backend }),
@@ -1660,6 +1708,91 @@ fn action_dispatch_errors_become_bounded_diagnostics_without_panicking() {
     assert_eq!(
         diagnostics.last().map(|diagnostic| diagnostic.message()),
         Some(expected_last.as_str())
+    );
+}
+
+#[test]
+fn action_that_commits_with_an_unchanged_revision_and_no_render_failure_settles_clean() {
+    let mut fixture = setup(BridgeConfig::default());
+    assert!(fixture
+        .bridge
+        .start_app(test_package("unchanged-ok.app"), Vec::new())
+        .is_ok());
+    let (_instance, seen) = fixture.harness.wait_for_wait_armed();
+    assert_eq!(seen, 1);
+    fixture.rune.frame(0.0);
+    assert!(fixture
+        .bridge
+        .action_queue()
+        .try_submit(action_request(UiActionToken::for_test(44)))
+        .is_ok());
+    let driver = Arc::clone(&fixture.harness.driver);
+    wait_for_presentation(&mut fixture, |state| {
+        state.presentation.diagnostics().is_empty() && driver.backend.completed_actions() >= 1
+    });
+    assert!(
+        fixture
+            .rune
+            .state
+            .presentation
+            .presentation_state()
+            .pending_action("test.main:root")
+            .is_none(),
+        "a clean settled action must not leave a pending guard"
+    );
+    assert!(
+        fixture.rune.state.presentation.diagnostics().is_empty(),
+        "an unchanged revision with no render failure must not emit a diagnostic"
+    );
+}
+
+#[test]
+fn action_render_failure_emits_bounded_diagnostic_and_failed_settlement() {
+    let mut fixture = setup(BridgeConfig::default());
+    assert!(fixture
+        .bridge
+        .start_app(test_package("render-fail.app"), Vec::new())
+        .is_ok());
+    let (instance, seen) = fixture.harness.wait_for_wait_armed();
+    assert_eq!(seen, 1);
+    fixture.rune.frame(0.0);
+    let failure = UiRenderFailure::for_test(
+        UiContributionId::from("test.main"),
+        UiRenderGeneration::for_test(1),
+        RuntimeError::new(
+            RuntimeErrorCode::UiTreeInvalid,
+            "the replacement tree is invalid",
+        ),
+    );
+    fixture
+        .harness
+        .backend()
+        .set_render_failures(&instance, vec![failure]);
+    assert!(fixture
+        .bridge
+        .action_queue()
+        .try_submit(action_request(UiActionToken::for_test(45)))
+        .is_ok());
+    wait_for_presentation(&mut fixture, |state| {
+        state
+            .presentation
+            .diagnostics()
+            .first()
+            .is_some_and(|diagnostic| diagnostic.kind() == BridgeDiagnosticKind::ActionFailed)
+    });
+    let diagnostics = fixture.rune.state.presentation.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].kind(), BridgeDiagnosticKind::ActionFailed);
+    assert_eq!(
+        diagnostics[0].runtime_code(),
+        Some(RuntimeErrorCode::UiTreeInvalid)
+    );
+    assert_eq!(diagnostics[0].instance_id(), Some(&instance));
+    assert!(
+        diagnostics[0].message().contains("rendering view")
+            && diagnostics[0].message().contains("invalid"),
+        "the render failure diagnostic must preserve the view error: {}",
+        diagnostics[0].message()
     );
 }
 

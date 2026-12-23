@@ -1494,10 +1494,11 @@ fn automation_cancel_clear_history_bounds_and_instance_isolation_hold() {
     let clear_revision = cleared_snapshot.revision();
     assert_eq!(snapshot_revision(&runtime, &instance), clear_revision);
     cancel_host_job(&runtime, blocker_two.job_id());
-    // Coordinated quiescence barrier: submit a probe job and wait for its
-    // terminal snapshot. Driving a complete host job -> tracked waiter ->
-    // realm -> render cycle after the clear cancellation guarantees the
-    // cleared job's own waiter resumed; it must not revive the dropped entry.
+    // Quiescence probe: submit a probe job and wait for its terminal
+    // snapshot so the automation UI/rendering path remains responsive after
+    // clear. The cleared job's own waiter ordering is covered deterministically
+    // by the realm-visible resumed-marker test below; the cleared job must not
+    // revive the dropped entry.
     let probe_reply = run_command(
         &runtime,
         &instance,

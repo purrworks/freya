@@ -308,7 +308,7 @@ fn process_helper_entry() {
 }
 
 #[test]
-fn ambient_helper_environment_without_the_child_marker_is_inert() {
+fn ambient_helper_environment_without_the_child_argument_is_inert() {
     let output = expect_ok(
         std::process::Command::new(current_exe())
             .args(["--exact", HELPER_TEST_NAME, "--nocapture"])

@@ -1219,11 +1219,13 @@ impl RuntimeState {
         let cancellation = context.cancellation().clone();
         let (sender, receiver) = oneshot::channel();
         let work_task = async move {
-            let future = work(context, input);
             let outcome = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => JobExecutionOutcome::Cancelled,
-                result = future => match result {
+                result = async move {
+                    let future = work(context, input);
+                    future.await
+                } => match result {
                     Ok(value) => JobExecutionOutcome::Succeeded(value),
                     Err(failure) => JobExecutionOutcome::Failed(failure),
                 },
@@ -2232,8 +2234,18 @@ impl AppInstance {
     /// enqueued onto that same blocked realm: that would deadlock both owner
     /// threads. The returned guard clears the mark on drop, including the
     /// error, cancellation and panic paths.
-    pub(crate) fn block_realm(&self, plugin_id: &PluginId) -> BlockedRealmGuard {
-        self.blocked_realms.block(plugin_id)
+    /// Atomically rejects a cross-realm wait whose target is blocked and
+    /// marks `executing` as blocked when no target conflicts.
+    ///
+    /// Checking every target and inserting the caller mark under one registry
+    /// lock prevents two realms from both passing the check and then parking
+    /// on each other's callback.
+    pub(crate) fn try_block_realm(
+        &self,
+        executing: &PluginId,
+        targets: &[PluginId],
+    ) -> Result<BlockedRealmGuard, PluginId> {
+        self.blocked_realms.try_block(executing, targets)
     }
 
     /// Returns whether `plugin_id` is currently blocked in a synchronous
@@ -2315,12 +2327,20 @@ impl RealmBlockRegistry {
         })
     }
 
-    pub(crate) fn block(self: &Arc<Self>, plugin_id: &PluginId) -> BlockedRealmGuard {
-        let _inserted = lock(&self.blocked).insert(plugin_id.clone());
-        BlockedRealmGuard {
-            registry: Arc::clone(self),
-            plugin_id: plugin_id.clone(),
+    pub(crate) fn try_block(
+        self: &Arc<Self>,
+        executing: &PluginId,
+        targets: &[PluginId],
+    ) -> Result<BlockedRealmGuard, PluginId> {
+        let mut blocked = lock(&self.blocked);
+        if let Some(target) = targets.iter().find(|target| blocked.contains(*target)) {
+            return Err(target.clone());
         }
+        let _inserted = blocked.insert(executing.clone());
+        Ok(BlockedRealmGuard {
+            registry: Arc::clone(self),
+            plugin_id: executing.clone(),
+        })
     }
 
     pub(crate) fn is_blocked(&self, plugin_id: &PluginId) -> bool {
@@ -3897,12 +3917,17 @@ impl RuntimeHandle {
                 error.message()
             )));
         }
-        match runtime
+        instance.ui.begin_ui_action();
+        let outcome = runtime
             .invoke_ui_action(view_id, action, values, &context)
-            .await
-        {
+            .await;
+        let suppressed = instance.ui.finish_ui_action();
+        match outcome {
             Ok(_value) => {
                 if instance.is_stopped() {
+                    if suppressed {
+                        instance.ui.request_drain();
+                    }
                     return Err(RuntimeError::new(
                         RuntimeErrorCode::InstanceStopped,
                         format!(
@@ -3927,6 +3952,9 @@ impl RuntimeHandle {
                         })
                         .is_some_and(|runtime| runtime.plugin_id() == binding.plugin_id());
                 if !still_active {
+                    if suppressed {
+                        instance.ui.request_drain();
+                    }
                     return Err(ui_action_rejected(format!(
                         "the plugin {} generation is no longer active",
                         binding.plugin_id()
@@ -3948,6 +3976,9 @@ impl RuntimeHandle {
                 Ok(())
             }
             Err(error) => {
+                if suppressed {
+                    instance.ui.request_drain();
+                }
                 if instance.is_stopped() {
                     return Err(RuntimeError::new(
                         RuntimeErrorCode::InstanceStopped,
@@ -5091,7 +5122,7 @@ impl RuntimeHandle {
             .state
             .capabilities
             .revoke_plugin(&instance.id, &plugin_id);
-        instance.ui.assets().revoke_plugin(&plugin_id);
+        instance.ui.revoke_plugin_assets(&plugin_id);
         Ok(revoked)
     }
 
@@ -5111,7 +5142,7 @@ impl RuntimeHandle {
         instance: &AppInstanceId,
     ) -> Result<usize, RuntimeError> {
         let instance = self.instance(instance)?;
-        instance.ui.assets().clear();
+        instance.ui.clear_assets();
         Ok(self.inner.state.capabilities.revoke_instance(&instance.id))
     }
 
@@ -6098,6 +6129,49 @@ end)
             ),
             Poll::Pending => panic!("{label}: the stopped waiter stayed parked"),
         }
+    }
+
+    #[test]
+    fn atomic_realm_blocking_prevents_mutual_check_then_set_deadlocks() {
+        let registry = RealmBlockRegistry::new();
+        let first = PluginId::new("lua.realm.block.a");
+        let second = PluginId::new("lua.realm.block.b");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [
+            (first.clone(), second.clone()),
+            (second.clone(), first.clone()),
+        ]
+        .into_iter()
+        .map(|(executing, target)| {
+            let registry = Arc::clone(&registry);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                registry.try_block(&executing, std::slice::from_ref(&target))
+            })
+        })
+        .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| panic!("blocking thread panicked"))
+            })
+            .collect();
+        let successes = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        let failures = outcomes.iter().filter(|outcome| outcome.is_err()).count();
+        assert_eq!(
+            successes, 1,
+            "exactly one realm may mark itself blocked first"
+        );
+        assert_eq!(
+            failures, 1,
+            "the conflicting realm must be rejected atomically"
+        );
+        drop(outcomes);
+        assert!(!registry.is_blocked(&first));
+        assert!(!registry.is_blocked(&second));
     }
 
     #[test]

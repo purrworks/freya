@@ -790,10 +790,13 @@ and a `CallContext` never carries a grant set or a privileged capability object.
 Runtime resolution validates that the activation generation token matches the live published kernel
 generation and that the exact package runtime generation is active. A staged reload entry load
 carries the new generation token while the serving published generation is still old, and an
-in-flight old-generation callback keeps its old token after publication; both fail closed with
-`CAPABILITY_DENIED` before any broker check or host operation, and interaction/job resolution
-rejects them with their structured rejection codes. Missing caller identity or a generation token
-mismatch fails closed with `CAPABILITY_DENIED`.
+in-flight old-generation callback keeps its old token after publication; capability-bearing host
+operations (storage, network, process, tools, UI actions and local assets) fail closed with
+`CAPABILITY_DENIED` before any broker check or backend operation, and interaction/job resolution
+rejects them with their structured rejection codes. Model generation calls and UI invalidation
+without an explicit capability broker still follow their documented broker-enforcement status rather
+than being rejected solely by the generation token. Missing caller identity or a generation token
+mismatch on a capability-bearing call fails closed with `CAPABILITY_DENIED`.
 
 Consider a low-privilege app calling a high-privilege host plugin:
 
@@ -1272,7 +1275,7 @@ The initial SDK remains narrow:
 | `freya.hooks`    | Staged backend hooks and host invocation                         |
 | `freya.services` | Guarded Lua service calls inside the app instance                |
 | `freya.tools`    | Tool registration and guarded invocation                         |
-| `freya.llm`      | Model calls and streams                                          |
+| `freya.llm`      | Model generation calls (Lua streaming SDK is planned)            |
 | `freya.app`      | Application command registration                                 |
 | `freya.approval` | Awaitable approval requests through host interactions            |
 | `freya.jobs`     | Generic background job submission, queries and awaitable waits   |

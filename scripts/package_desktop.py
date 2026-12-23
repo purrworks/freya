@@ -74,6 +74,8 @@ LOCAL_GENERATED_SUFFIXES = (".pyc", ".pyo", ".local", ".tsbuildinfo", ".rs.bk")
 ARCHIVE_FORMAT_ERRORS = (
     tarfile.TarError,
     zipfile.BadZipFile,
+    NotImplementedError,
+    RuntimeError,
     gzip.BadGzipFile,
     zlib.error,
     EOFError,
@@ -766,7 +768,7 @@ def stage_package_roots(
             ) from error
         package_names: List[str] = []
         for name in names:
-            if name.startswith("."):
+            if name.startswith(".") or name in LOCAL_GENERATED_DIR_NAMES:
                 continue
             source = source_root / name
             try:
@@ -1442,6 +1444,7 @@ def sign_macos_bundle(
         signed=True,
         verified=True,
         notarized=notarized,
+        timestamped=True,
     )
 
 

@@ -129,6 +129,34 @@ def dependency_feature_errors(
     return errors
 
 
+def rune_declaration_errors(declarations: list[dict]) -> list[str]:
+    errors = []
+    declared_features: set[str] = set()
+    for dependency in declarations:
+        if dependency.get("source") != RUNE_DEPENDENCY_SOURCE:
+            errors.append(
+                f"{RUNE_OWNER} rune dependency must use git source "
+                f"{RUNE_DEPENDENCY_SOURCE}; found {dependency.get('source')!r}"
+            )
+        if dependency["uses_default_features"]:
+            errors.append(
+                f"{RUNE_OWNER} must depend on rune with default-features = false"
+            )
+        features = set(dependency["features"])
+        declared_features |= features
+        unexpected = features - ALLOWED_RUNE_FEATURES
+        if unexpected:
+            errors.append(
+                f"{RUNE_OWNER} enables unexpected rune features: {sorted(unexpected)}; "
+                f"allowed: {sorted(ALLOWED_RUNE_FEATURES)}"
+            )
+    if declarations:
+        missing = ALLOWED_RUNE_FEATURES - declared_features
+        if missing:
+            errors.append(f"missing required rune features: {sorted(missing)}")
+    return errors
+
+
 def workspace_feature_errors(metadata: dict) -> list[str]:
     errors = []
     workspace_members = set(metadata["workspace_members"])
@@ -196,30 +224,7 @@ def metadata_contract_errors(metadata: dict) -> list[str]:
     declarations = declared_by.get(RUNE_OWNER, [])
     if not declarations:
         errors.append(f"{RUNE_OWNER} must declare the pinned rune dependency")
-
-    declared_features: set[str] = set()
-    for dependency in declarations:
-        if dependency.get("source") != RUNE_DEPENDENCY_SOURCE:
-            errors.append(
-                f"{RUNE_OWNER} rune dependency must use git source "
-                f"{RUNE_DEPENDENCY_SOURCE}; found {dependency.get('source')!r}"
-            )
-        if dependency["uses_default_features"]:
-            errors.append(
-                f"{RUNE_OWNER} must depend on rune with default-features = false"
-            )
-        features = set(dependency["features"])
-        declared_features |= features
-        unexpected = features - ALLOWED_RUNE_FEATURES
-        if unexpected:
-            errors.append(
-                f"{RUNE_OWNER} enables unexpected rune features: {sorted(unexpected)}; "
-                f"allowed: {sorted(ALLOWED_RUNE_FEATURES)}"
-            )
-    if declarations:
-        missing = ALLOWED_RUNE_FEATURES - declared_features
-        if missing:
-            errors.append(f"missing required rune features: {sorted(missing)}")
+    errors.extend(rune_declaration_errors(declarations))
 
     runtime_package = next(
         (
@@ -232,14 +237,6 @@ def metadata_contract_errors(metadata: dict) -> list[str]:
     if runtime_package is None:
         errors.append(f"{PURR_KIT_OWNER} is missing from workspace metadata")
     else:
-        purr_declarations = [
-            dependency
-            for dependency in runtime_package["dependencies"]
-            if dependency["name"] == "purr-kit"
-        ]
-        errors.extend(
-            dependency_feature_errors(PURR_KIT_OWNER, "purr-kit", purr_declarations)
-        )
         tokio_declarations = [
             dependency
             for dependency in runtime_package["dependencies"]
@@ -254,6 +251,25 @@ def metadata_contract_errors(metadata: dict) -> list[str]:
                     f"{PURR_KIT_OWNER} tokio dependency features must be "
                     f"{sorted(REQUIRED_TOKIO_FEATURES)}; found {sorted(declared_tokio)}"
                 )
+
+    purr_declarers: dict[str, list[dict]] = {}
+    for package_id in sorted(workspace_members):
+        package = packages.get(package_id)
+        if package is None:
+            continue
+        declarations = [
+            dependency
+            for dependency in package["dependencies"]
+            if dependency["name"] == "purr-kit"
+        ]
+        if declarations:
+            purr_declarers[package["name"]] = declarations
+    if not purr_declarers:
+        errors.append("at least one workspace package must declare purr-kit")
+    for package_name, declarations in sorted(purr_declarers.items()):
+        errors.extend(
+            dependency_feature_errors(package_name, "purr-kit", declarations)
+        )
 
     resolved_dependents: set[str] = set()
     resolved_features: set[str] = set()
@@ -312,6 +328,52 @@ def self_check_errors() -> list[str]:
     )
     if len(purr_errors) != 2:
         errors.append("self-check: purr-kit default feature or dependency features were not rejected")
+    drifted_metadata = {
+        "workspace_members": ["p"],
+        "packages": [
+            {
+                "id": "p",
+                "name": "freya-runtime",
+                "features": {},
+            }
+        ],
+    }
+    if not any(
+        "features must be" in error
+        for error in workspace_feature_errors(drifted_metadata)
+    ):
+        errors.append("self-check: workspace feature drift was not rejected")
+    valid_rune = [
+        {
+            "source": RUNE_DEPENDENCY_SOURCE,
+            "uses_default_features": False,
+            "features": sorted(ALLOWED_RUNE_FEATURES),
+        }
+    ]
+    if rune_declaration_errors(valid_rune):
+        errors.append("self-check: valid rune declaration was rejected")
+    wrong_rune_source = [dict(valid_rune[0], source="https://example.invalid/rune")]
+    if not any(
+        "git source" in error
+        for error in rune_declaration_errors(wrong_rune_source)
+    ):
+        errors.append("self-check: wrong rune git source was not rejected")
+    wrong_rune_features = [
+        dict(valid_rune[0], features=sorted(ALLOWED_RUNE_FEATURES - {"accessibility"}))
+    ]
+    if not any(
+        "missing required rune features" in error
+        for error in rune_declaration_errors(wrong_rune_features)
+    ):
+        errors.append("self-check: missing rune feature was not rejected")
+    extra_rune_features = [
+        dict(valid_rune[0], features=sorted(ALLOWED_RUNE_FEATURES | {"default"}))
+    ]
+    if not any(
+        "unexpected rune features" in error
+        for error in rune_declaration_errors(extra_rune_features)
+    ):
+        errors.append("self-check: unexpected rune feature was not rejected")
     return errors
 
 

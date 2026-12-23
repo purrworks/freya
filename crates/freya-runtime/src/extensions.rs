@@ -628,6 +628,11 @@ pub(crate) fn validate_host_value(
     limits: &ValueLimits,
     depth: usize,
 ) -> Result<usize, String> {
+    if depth == 0 {
+        value
+            .validate(limits)
+            .map_err(|error| format!("value exceeded limits: {}", error.message()))?;
+    }
     if depth > limits.max_depth {
         return Err(format!("nesting exceeded {} levels", limits.max_depth));
     }

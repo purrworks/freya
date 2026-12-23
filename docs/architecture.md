@@ -94,8 +94,8 @@ reconnect UI, worker sandboxes, model-call broker enforcement, the remaining gua
 stages (UI progress and tool approval policy), real OS-specific process and sandbox enforcer
 backends, OS sandbox enforcement and worker sandbox trust mode, a frontend log viewer/UI, external
 or durable log sink backends, a durable log archive, desktop storage/network/process configuration
-UI, a real network transport driver, runtime Host Capability Broker and app-instance stop wiring
-plus the Lua SDKs for the implemented sandbox, skill catalog and search adapters (the closed
+UI, a real network transport driver, Runtime Host Capability Broker and app-instance stop wiring for
+the implemented sandbox, skill catalog and search adapters plus their Lua SDKs (the closed
 `capability/v1` vocabulary has no skill or search request variants yet; app storage, network and
 process runtime wiring and the Lua `freya.storage`, `freya.network` and `freya.process` SDKs are
 implemented), a network-backed configured model provider, manifest capability approval UI/config,
@@ -1167,10 +1167,12 @@ kernel prepares the replacement generation while the current generation keeps se
 or publication leaves the old generation active for commands, views, action tokens, assets, jobs and
 interactions, and rollback releases staged UI claims without touching committed ones. The staged
 activation context carries its own activation generation token while the live published generation
-is still the old one, so authority-bearing host calls made by a reloaded entry chunk fail closed
+is still the old one, so capability-bearing host calls made by a reloaded entry chunk fail closed
 with `CAPABILITY_DENIED` (or their structured interaction/job rejection) before any broker check or
-backend operation: a failed reload's rejected package cannot use the old generation's grants, and
-the old generation keeps its approved authority and serving surfaces.
+backend operation for storage, network, process, tools, UI actions and local assets; model
+generation calls still follow their documented unenforced-broker status. A failed reload's rejected
+package cannot use the old generation's grants, and the old generation keeps its approved authority
+and serving surfaces.
 
 On success the kernel publishes the new generation atomically and drains the old activation: the
 tool registry refresh removes old definitions, events, prompt sections, hooks and services switch to
@@ -1381,7 +1383,9 @@ service callback executes on another activation's behalf; it never carries a gra
 object. Resolution validates that the context activation generation token matches the live published
 kernel generation and that the exact package runtime is active, so a staged reload entry chunk or a
 stale old-generation callback is rejected fail-closed with `CAPABILITY_DENIED` before any broker
-check or host operation. Service calls attach the original caller principal to the callee context,
+check or backend operation on capability-bearing host calls; interaction/job resolution rejects it
+with their structured codes, while unbrokered model generation calls follow the documented planned
+model-call broker status. Service calls attach the original caller principal to the callee context,
 preserve it through nested service calls and submitted job work contexts, revalidate it against live
 state on every capability check and recheck, and never add the callee's own grants. Interaction and
 job resolution bind to the executing activation while still requiring the generation token to match.
@@ -1976,20 +1980,20 @@ matrix entry, and adds `--repo "$GITHUB_REPOSITORY"` to every `gh release` invoc
 non-cancelling concurrency group is keyed to the resolved release tag (`release-v<version>`), so a
 manual dispatch and tag push for the same release serialize rather than racing the draft. The
 prepare job creates the draft release after verifying version/tag/HEAD consistency through the
-script; package jobs verify their expected archive, metadata, checksum and signed-state contract
-before uploading; and the finalize job downloads the draft assets and verifies that all three
-platform archives (one Linux `.tar.gz` and two `.zip`), three `freya-release/v1` metadata documents
-with expected signed flags, three per-platform checksum files and the merged sorted `SHA256SUMS`
-(six expected entries checked with `sha256sum --check --strict`) are present and consistent. Signed
-mode (the default) validates verified signing flags in every platform metadata file, requires and
-verifies the Linux per-platform `.sha256.asc` GPG checksum signature (and verifies any uploaded
-`.sha256.asc`), and creates a merged `SHA256SUMS.asc` GPG signature; explicitly unsigned dispatch
-requires `signed: false` metadata, rejects unexpected signatures and skips GPG entirely. Missing
-signing secrets or tools fail the signed path; the dispatch `allow_unsigned: true` input explicitly
-passes `--unsigned` and records `signed: false` in platform metadata. The workflow never echoes
-secret values and removes temporary signing material after each job. Required signing environment
-variables and local commands are documented in both READMEs; `CI Required` adds the packaging test
-job without weakening existing checks.
+script; package jobs generate the archive, metadata, checksum and signed-state contract and verify
+the output files exist before uploading; and the finalize job downloads the draft assets and
+verifies that all three platform archives (one Linux `.tar.gz` and two `.zip`), three
+`freya-release/v1` metadata documents with expected signed flags, three per-platform checksum files
+and the merged sorted `SHA256SUMS` (six expected entries checked with `sha256sum --check --strict`)
+are present and consistent. Signed mode (the default) validates verified signing flags in every
+platform metadata file, requires and verifies the Linux per-platform `.sha256.asc` GPG checksum
+signature (and verifies any uploaded `.sha256.asc`), and creates a merged `SHA256SUMS.asc` GPG
+signature; explicitly unsigned dispatch requires `signed: false` metadata, rejects unexpected
+signatures and skips GPG entirely. Missing signing secrets or tools fail the signed path; the
+dispatch `allow_unsigned: true` input explicitly passes `--unsigned` and records `signed: false` in
+platform metadata. The workflow never echoes secret values and removes temporary signing material
+after each job. Required signing environment variables and local commands are documented in both
+READMEs; `CI Required` adds the packaging test job without weakening existing checks.
 
 Remaining packaging gaps are platform installers (`.dmg`/`.pkg`, `.deb`/`.rpm`, `.msi`/NSIS),
 auto-update, OS app store distribution, Lua package store signing/verification, a desktop package

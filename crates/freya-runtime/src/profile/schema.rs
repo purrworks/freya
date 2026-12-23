@@ -45,6 +45,15 @@ impl ProfileAppSettings {
         let limits = ValueLimits::default();
         let mut bounded = BTreeMap::new();
         for (key, value) in values {
+            value.validate(&limits).map_err(|error| {
+                RuntimeError::new(
+                    RuntimeErrorCode::InvalidArgument,
+                    format!(
+                        "profile app setting exceeded value limits: {}",
+                        error.message()
+                    ),
+                )
+            })?;
             validate_host_value("profile app setting", &value, &limits, 0)?;
             if bounded.insert(key, value).is_some() {
                 return Err(RuntimeError::new(

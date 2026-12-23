@@ -428,6 +428,7 @@ jobs:
           python=python3
           command -v python3 >/dev/null 2>&1 || python=python
           "$python" - "$VERSION" "$UNSIGNED" <<'PY'
+          import hashlib
           import json
           import pathlib
           import sys
@@ -436,6 +437,7 @@ jobs:
           unsigned = sys.argv[2] == "true"
           root = pathlib.Path("release-assets")
           prefix = "freya-{}-".format(version)
+          expected_files = set()
           archives = sorted(
               path
               for path in root.iterdir()
@@ -506,6 +508,19 @@ jobs:
                   ):
                       print("::error::{} must record verified signing state".format(metadata_path.name), file=sys.stderr)
                       raise SystemExit(1)
+              archive_bytes = archive.stat().st_size
+              archive_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              if metadata.get("archive_bytes") != archive_bytes:
+                  print("::error::{} archive_bytes does not match {}".format(metadata_path.name, archive.name), file=sys.stderr)
+                  raise SystemExit(1)
+              if metadata.get("archive_sha256") != archive_digest:
+                  print("::error::{} archive_sha256 does not match {}".format(metadata_path.name, archive.name), file=sys.stderr)
+                  raise SystemExit(1)
+              expected_target_marker = {"linux": "linux", "macos": "darwin", "windows": "windows"}[platform]
+              if expected_target_marker not in target:
+                  print("::error::{} target {} does not match platform {}".format(metadata_path.name, target, platform), file=sys.stderr)
+                  raise SystemExit(1)
+              expected_files.update({archive.name, metadata_path.name, checksum_path.name})
               expected_checksum_names = {archive.name, metadata_path.name}
               checksum_names = set()
               for line in checksum_path.read_text(encoding="utf-8").splitlines():
@@ -520,15 +535,22 @@ jobs:
                   if signature_path.exists():
                       print("::error::unsigned release must not include {}".format(signature_path.name), file=sys.stderr)
                       raise SystemExit(1)
-              elif platform == "linux" and not signature_path.is_file():
-                  print("::error::signed Linux release is missing {}".format(signature_path.name), file=sys.stderr)
-                  raise SystemExit(1)
+              elif platform == "linux":
+                  if not signature_path.is_file():
+                      print("::error::signed Linux release is missing {}".format(signature_path.name), file=sys.stderr)
+                      raise SystemExit(1)
+                  expected_files.add(signature_path.name)
               if platform in platforms:
                   print("::error::duplicate platform {} in release assets".format(platform), file=sys.stderr)
                   raise SystemExit(1)
               platforms[platform] = archive.name
           if set(platforms) != {"linux", "macos", "windows"}:
               print("::error::expected linux, macos and windows assets, found {}".format(sorted(platforms)), file=sys.stderr)
+              raise SystemExit(1)
+          actual_files = {path.name for path in root.iterdir() if path.is_file()}
+          unexpected_files = sorted(actual_files - expected_files)
+          if unexpected_files:
+              print("::error::unexpected release assets: {}".format(unexpected_files), file=sys.stderr)
               raise SystemExit(1)
           PY
       - name: Merge and verify platform checksums
@@ -590,7 +612,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          linux_checksums=(release-assets/freya-"$VERSION"-*linux*.sha256)
+          linux_checksums=(release-assets/freya-"$VERSION"-*-linux-*.sha256)
           if [ "${#linux_checksums[@]}" -ne 1 ]; then
             echo "::error::signed release requires exactly one Linux checksum file (found ${#linux_checksums[@]})" >&2
             exit 1

@@ -587,6 +587,9 @@ pub(crate) fn validate_job_value(
             }
         }
     }
+    value.validate(limits).map_err(|error| {
+        job_rejected(format!("{what} exceeded value limits: {}", error.message()))
+    })?;
     Ok(())
 }
 

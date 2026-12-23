@@ -366,6 +366,64 @@ fn deep_json_input_is_rejected_without_stack_overflow_or_realm_damage() {
 }
 
 #[test]
+fn json_decode_enforces_whole_value_and_total_string_budgets() {
+    let limits = ValueLimits {
+        max_total_values: 4,
+        ..ValueLimits::default()
+    };
+    let host = host_with_limits(limits);
+    let realm = expect_ok(host.start_realm());
+    for source in [
+        "return freya.json.decode('[1,2,3,4]')",
+        "return freya.json.decode('{\"a\":1,\"b\":2}')",
+    ] {
+        let error = expect_err(eval(&realm, source));
+        assert_eq!(
+            error.code(),
+            LuaHostErrorCode::ValueLimitExceeded,
+            "source: {source}"
+        );
+    }
+    let ok = expect_ok(eval(&realm, "return freya.json.decode('[1,2,3]')"));
+    assert_eq!(
+        ok,
+        HostValue::Array(vec![
+            HostValue::Integer(1),
+            HostValue::Integer(2),
+            HostValue::Integer(3),
+        ])
+    );
+    realm.shutdown();
+
+    let limits = ValueLimits {
+        max_total_string_bytes: 8,
+        ..ValueLimits::default()
+    };
+    let host = host_with_limits(limits);
+    let realm = expect_ok(host.start_realm());
+    for source in [
+        "return freya.json.decode('[\"abcd\",\"efgh\",\"i\"]')",
+        "return freya.json.decode('{\"abcd\":\"efgh\",\"i\":1}')",
+    ] {
+        let error = expect_err(eval(&realm, source));
+        assert_eq!(
+            error.code(),
+            LuaHostErrorCode::ValueLimitExceeded,
+            "source: {source}"
+        );
+    }
+    let ok = expect_ok(eval(
+        &realm,
+        "return freya.json.decode('{\"abcd\":\"efg\"}')",
+    ));
+    assert_eq!(
+        ok,
+        HostValue::map([("abcd".to_owned(), HostValue::String("efg".to_owned()))])
+    );
+    realm.shutdown();
+}
+
+#[test]
 fn json_conversions_enforce_value_limits_in_both_directions() {
     let host = host_with_limits(ValueLimits::new(2, 2, 8));
     let realm = expect_ok(host.start_realm());

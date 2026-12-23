@@ -561,6 +561,7 @@ impl HostDispatcher for RuntimeDispatcher {
                 "the prompt collection was cancelled before dispatch",
             ));
         }
+        let mut targets = Vec::new();
         for (plugin_id, runtime) in instance.active_package_runtimes() {
             if runtime.prompt_section_registrations().is_empty() {
                 continue;
@@ -573,17 +574,19 @@ impl HostDispatcher for RuntimeDispatcher {
                     ),
                 ));
             }
-            if instance.realm_is_blocked(&plugin_id) {
-                return Err(LuaHostError::new(
-                    LuaHostErrorCode::ExtensionRejected,
-                    format!("prompt collection would deadlock against blocked realm {plugin_id}"),
-                ));
-            }
+            targets.push(plugin_id);
         }
         let limits = state.value_limits;
         let request = PromptSectionRequest::new(context_value)
             .with_cancellation(context.cancellation().clone());
-        let _blocked = instance.block_realm(&executing_plugin);
+        let _blocked = instance
+            .try_block_realm(&executing_plugin, &targets)
+            .map_err(|blocked| {
+                LuaHostError::new(
+                    LuaHostErrorCode::ExtensionRejected,
+                    format!("prompt collection would deadlock against blocked realm {blocked}"),
+                )
+            })?;
         let instance_for_task = Arc::clone(&instance);
         let receiver = state.host.spawn(async move {
             extensions::collect_prompt_sections(&instance_for_task, request, &limits).await
@@ -658,6 +661,7 @@ impl HostDispatcher for RuntimeDispatcher {
                 "the backend hook invocation was cancelled before dispatch",
             ));
         }
+        let mut targets = Vec::new();
         for (plugin_id, runtime) in instance.active_package_runtimes() {
             if runtime.backend_hook_registrations(&name, mode).is_empty() {
                 continue;
@@ -670,20 +674,22 @@ impl HostDispatcher for RuntimeDispatcher {
                     ),
                 ));
             }
-            if instance.realm_is_blocked(&plugin_id) {
-                return Err(LuaHostError::new(
-                    LuaHostErrorCode::ExtensionRejected,
-                    format!(
-                        "the backend hook `{name}` would deadlock against blocked realm {plugin_id}"
-                    ),
-                ));
-            }
+            targets.push(plugin_id);
         }
         let limits = state.value_limits;
         let mode = backend_hook_mode(mode);
+        let _blocked = instance
+            .try_block_realm(&executing_plugin, &targets)
+            .map_err(|blocked| {
+                LuaHostError::new(
+                    LuaHostErrorCode::ExtensionRejected,
+                    format!(
+                        "the backend hook `{name}` would deadlock against blocked realm {blocked}"
+                    ),
+                )
+            })?;
         let request = BackendHookRequest::new(name, mode, payload)
             .with_cancellation(context.cancellation().clone());
-        let _blocked = instance.block_realm(&executing_plugin);
         let instance_for_task = Arc::clone(&instance);
         let receiver = state.host.spawn(async move {
             extensions::invoke_backend_hook(&instance_for_task, request, &limits).await
@@ -813,17 +819,18 @@ impl HostDispatcher for RuntimeDispatcher {
                 ),
             ));
         }
-        if instance.realm_is_blocked(&provider) {
-            return Err(LuaHostError::new(
-                LuaHostErrorCode::ServiceRejected,
-                format!(
-                    "service `{name}` belongs to a blocked realm and cannot be called synchronously"
-                ),
-            ));
-        }
+        let _blocked = instance
+            .try_block_realm(&executing_plugin, std::slice::from_ref(&provider))
+            .map_err(|blocked| {
+                LuaHostError::new(
+                    LuaHostErrorCode::ServiceRejected,
+                    format!(
+                        "service `{name}` belongs to blocked realm {blocked} and cannot be called synchronously"
+                    ),
+                )
+            })?;
         let callee_context =
             service_callee_context(&instance, &provider, generation, &subject, context);
-        let _blocked = instance.block_realm(&executing_plugin);
         let result = block_on_cancellable(
             resolved.call(arguments, &callee_context),
             context.cancellation(),

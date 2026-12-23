@@ -804,5 +804,14 @@ pub(crate) fn validate_interaction_payload(
             }
         }
     }
+    payload.validate(limits).map_err(|error| {
+        RuntimeError::new(
+            RuntimeErrorCode::InteractionRejected,
+            format!(
+                "a {kind} payload exceeded value limits: {}",
+                error.message()
+            ),
+        )
+    })?;
     Ok(())
 }

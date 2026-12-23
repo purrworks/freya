@@ -1143,8 +1143,10 @@ purr-kit。
 `CallContext` 标识执行激活（App、Instance、Run、Plugin、不透明激活 Generation Token 与取消），
 并在服务回调代表另一激活执行时可携带 Rust 拥有的原始调用者 `CallPrincipal`；它绝不携带授权集或
 Capability 对象。解析会校验 Context 的激活 Generation Token 与当前已发布 Kernel Generation 一致且
-对应包 Runtime 仍活跃，因此暂存重载的入口 Chunk 或过期的旧 Generation 回调会在任何 Broker 检查或
-宿主操作之前以 `CAPABILITY_DENIED` Fail Closed 拒绝。服务调用把原始调用者 Principal 附加到被调用方
+对应包 Runtime 仍活跃，因此暂存重载的入口 Chunk 或过期的旧 Generation 回调会在存储、网络、进程、
+工具、UI Action 与本地资源等携带 Capability 的宿主操作上于任何 Broker 检查或后端操作之前以
+`CAPABILITY_DENIED` Fail Closed 拒绝；模型生成调用仍遵循已记录的未执行模型 Broker 状态，而
+Interaction/Job 以各自结构化 Code 拒绝。服务调用把原始调用者 Principal 附加到被调用方
 Context，在嵌套服务调用与提交的 Job 工作 Context 中保持它，并在每次 Capability 检查与复查时对存活
 状态重新校验，绝不并入被调用方自己的授权。Interaction 与 Job 解析绑定到执行激活，同时仍要求
 Generation Token 匹配。仅宿主可用的 `RuntimeHandle::call_service` 入口以 App 包激活身份执行，并把
@@ -1623,8 +1625,9 @@ Release 的 Job 上申请 `contents: write`（工作流默认保持 `contents: r
 `persist-credentials: false`，将各平台签名 Secret 收窄到对应 Matrix 项，并在每次 `gh release` 调用中
 传入 `--repo "$GITHUB_REPOSITORY"`。其不可取消 Concurrency Group 以解析出的发布 Tag
 （`release-v<version>`）为键，使同一版本的手动触发与 Tag 推送串行执行而非竞争 Draft。Prepare Job 在
-通过脚本校验版本/Tag/`HEAD` 一致后创建 Draft Release；Package Job 在上传前校验各自预期归档、元数据、
-Checksum 与签名状态契约；Finalize Job 下载 Draft 资产并校验三个平台归档（一个 Linux `.tar.gz` 与两个
+通过脚本校验版本/Tag/`HEAD` 一致后创建 Draft Release；Package Job 生成各自的归档、元数据、Checksum
+与签名状态契约并在上传前确认输出文件存在；Finalize Job 下载 Draft 资产并校验三个平台归档（一个 Linux
+`.tar.gz` 与两个
 `.zip`）、三个带预期签名标记的 `freya-release/v1` 元数据文档、三个平台 Checksum 文件以及合并排序后的
 `SHA256SUMS`（六个预期条目经 `sha256sum --check --strict` 校验）全部存在且一致。默认签名模式校验每个
 平台元数据中已验证的签名标记，要求并校验 Linux 平台的 `.sha256.asc` GPG Checksum 签名（并校验任何已
