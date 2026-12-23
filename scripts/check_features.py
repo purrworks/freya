@@ -30,7 +30,9 @@ PURR_KIT_OWNER = "freya-runtime"
 # `projects/freya-rune` is the only workspace crate allowed to depend on the
 # pinned Rune presentation toolkit. Rune must stay on this exact direct
 # feature set with default features disabled; extra or missing features widen
-# or weaken the desktop boundary. `cargo tree -e features -i rune` also lists
+# or weaken the desktop boundary. `metal-backend` is required so the pinned
+# Rune runtime can create a window on macOS (Rune keeps backends opt-in when
+# default features are disabled). `cargo tree -e features -i rune` also lists
 # internal features that this set enables (`a11y-tree`, `embedded-mono`,
 # `embedded-sans`, `text-selection`), so the check uses cargo metadata to
 # verify the declared dependency flags and compares Rune's resolved feature
@@ -46,6 +48,7 @@ ALLOWED_RUNE_FEATURES = {
     "text-full",
     "embedded-fonts",
     "accessibility",
+    "metal-backend",
 }
 
 # Workspace members keep no implicit convenience features; only the explicit
