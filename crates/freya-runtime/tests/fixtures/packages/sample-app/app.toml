@@ -1,0 +1,31 @@
+schema = "manifest/v1"
+id = "freya.conformance.sample-app"
+kind = "app"
+version = "0.1.0"
+api_version = 1
+engine = "lua5.4"
+entry = "host/init.lua"
+ui = "ui/v1"
+ui_slots = ["main", "status"]
+inject = ["sample.service"]
+optional_inject = ["telemetry"]
+
+[capabilities]
+storage = "app"
+model = false
+
+[execution]
+instances = "single"
+background = false
+
+[metadata]
+title = "Conformance sample app"
+description = "Minimal tracked app fixture for package conformance tests"
+
+[declarations]
+commands = [{ name = "sample.greet", description = "Return a greeting" }]
+
+[config]
+settings = [
+  { key = "greeting.prefix", kind = "string", required = false, description = "Greeting prefix" },
+]

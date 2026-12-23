@@ -4,12 +4,29 @@ mod common;
 
 use std::sync::Arc;
 
-use freya_lua_host::{HostValue, LuaPackage, PackageSource};
-use freya_plugins::ScriptedGenerator;
+use freya_capabilities::ScriptedGenerator;
 use freya_runtime::Runtime;
+use freya_runtime::{HostValue, LuaPackage, PackageSource};
 use purr_kit::inference::Provider;
 
 use common::{block_on, expect_ok};
+
+fn grant_tool_call(
+    runtime: &freya_runtime::RuntimeHandle,
+    instance: &freya_runtime::AppInstanceId,
+    plugin: &str,
+) {
+    let _subject = expect_ok(runtime.declare_plugin_capabilities(
+        instance,
+        plugin,
+        freya_runtime::CapabilityDeclaration::new([freya_runtime::CapabilityRequest::ToolCall]),
+    ));
+    let _grants = expect_ok(runtime.approve_plugin_capabilities(
+        instance,
+        plugin,
+        [freya_runtime::CapabilityGrant::ToolCall],
+    ));
+}
 
 fn app_source(tag: &str) -> String {
     format!(
@@ -52,6 +69,8 @@ fn two_instances_do_not_share_services_events_or_tools() {
     let runtime = Runtime::new(provider);
     let left = expect_ok(block_on(runtime.start_app(package("left"), Vec::new())));
     let right = expect_ok(block_on(runtime.start_app(package("right"), Vec::new())));
+    grant_tool_call(&runtime, &left, "lua.isolated.app");
+    grant_tool_call(&runtime, &right, "lua.isolated.app");
 
     let left_service = expect_ok(block_on(runtime.call_service(
         &left,

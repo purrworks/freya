@@ -6,11 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Test-only constructors for downstream frontend adapter tests. This feature is
+# off by default and never part of the production contract: it exposes hidden
+# identity, opaque-token and unavailable-provider runtime test constructors,
+# never binding or authorization bypasses.
+test-support = []
+
 [dependencies]
-freya-kernel = { path = "../freya-kernel" }
-freya-lua-host = { path = "../freya-lua-host" }
-freya-plugins = { path = "../freya-plugins" }
-purr-kit = { git = "https://github.com/purrworks/purr-kit", rev = "aa379c65062dfbc21ed55ae1e187669080f369a6", default-features = false }
+async-trait = "0.1"
+freya-capabilities = { version = "0.1.0", path = "../freya-capabilities" }
+freya-kernel = { version = "0.1.0", path = "../freya-kernel" }
+freya-lua-host = { version = "0.1.0", path = "../freya-lua-host" }
+purr-kit = { version = "0.1.0", default-features = false }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 

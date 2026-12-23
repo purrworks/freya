@@ -1,0 +1,20 @@
+schema = "manifest/v1"
+id = "freya.automation"
+kind = "app"
+version = "0.1.0"
+api_version = 1
+engine = "lua5.4"
+entry = "host/init.lua"
+ui = "ui/v1"
+ui_slots = ["main"]
+
+[execution]
+instances = "single"
+background = false
+
+[metadata]
+title = "Freya Automation"
+description = "Reference Automation workbench app over bounded background jobs, semantic UI controls and app commands"
+
+[declarations]
+commands = [{ name = "submit", description = "Submit one bounded automation job from the current form or explicit input" }, { name = "cancel", description = "Cancel one tracked automation job by id" }, { name = "refresh", description = "Reconcile tracked automation jobs with the host job primitive" }, { name = "list", description = "Return the bounded tracked automation jobs and form state" }, { name = "clear", description = "Cancel active jobs and reset the Automation form and history" }]

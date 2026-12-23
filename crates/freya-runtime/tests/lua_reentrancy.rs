@@ -4,12 +4,29 @@ mod common;
 
 use std::sync::Arc;
 
-use freya_lua_host::{HostValue, LuaPackage, PackageSource};
-use freya_plugins::ScriptedGenerator;
+use freya_capabilities::ScriptedGenerator;
+use freya_runtime::{HostValue, LuaPackage, PackageSource};
 use freya_runtime::{Runtime, RuntimeErrorCode};
 use purr_kit::inference::Provider;
 
 use common::{block_on, expect_ok};
+
+fn grant_tool_call(
+    runtime: &freya_runtime::RuntimeHandle,
+    instance: &freya_runtime::AppInstanceId,
+    plugin: &str,
+) {
+    let _subject = expect_ok(runtime.declare_plugin_capabilities(
+        instance,
+        plugin,
+        freya_runtime::CapabilityDeclaration::new([freya_runtime::CapabilityRequest::ToolCall]),
+    ));
+    let _grants = expect_ok(runtime.approve_plugin_capabilities(
+        instance,
+        plugin,
+        [freya_runtime::CapabilityGrant::ToolCall],
+    ));
+}
 
 fn expect_err<T, E>(result: Result<T, E>) -> E {
     match result {
@@ -39,6 +56,7 @@ fn a_lua_tool_cannot_reenter_its_own_realm_through_the_host_dispatcher() {
     let app = LuaPackage::new("lua.reentrant", "1.0.0")
         .with_source(PackageSource::inline(SOURCE, "@lua.reentrant/init.lua"));
     let instance = expect_ok(block_on(runtime.start_app(app, Vec::new())));
+    grant_tool_call(&runtime, &instance, "lua.reentrant");
     let error = expect_err(block_on(runtime.run(&instance, "run", HostValue::Null)));
     assert_eq!(error.code(), RuntimeErrorCode::LuaFailed);
     assert!(

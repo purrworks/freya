@@ -6,12 +6,29 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use freya_lua_host::{HostValue, LuaPackage, PackageSource};
-use freya_plugins::{ScriptedGate, ScriptedGenerator};
+use freya_capabilities::{ScriptedGate, ScriptedGenerator};
+use freya_runtime::{HostValue, LuaPackage, PackageSource};
 use freya_runtime::{Runtime, RuntimeErrorCode};
 use purr_kit::inference::Provider;
 
 use common::{block_on, expect_ok};
+
+fn grant_tool_call(
+    runtime: &freya_runtime::RuntimeHandle,
+    instance: &freya_runtime::AppInstanceId,
+    plugin: &str,
+) {
+    let _subject = expect_ok(runtime.declare_plugin_capabilities(
+        instance,
+        plugin,
+        freya_runtime::CapabilityDeclaration::new([freya_runtime::CapabilityRequest::ToolCall]),
+    ));
+    let _grants = expect_ok(runtime.approve_plugin_capabilities(
+        instance,
+        plugin,
+        [freya_runtime::CapabilityGrant::ToolCall],
+    ));
+}
 
 fn expect_err<T, E>(result: Result<T, E>) -> E {
     match result {
@@ -66,6 +83,7 @@ fn cancelling_a_pending_run_discards_the_late_result_and_tool_call() {
         "@lua.cancel.app/init.lua",
     ));
     let instance = expect_ok(block_on(runtime.start_app(app, Vec::new())));
+    grant_tool_call(&runtime, &instance, "lua.cancel.app");
 
     let mut input = std::collections::BTreeMap::new();
     let _previous = input.insert("prompt".to_owned(), HostValue::String("go".to_owned()));
@@ -123,6 +141,7 @@ fn dropping_a_run_handle_cancels_it_before_the_late_result() {
         "@lua.cancel.drop/init.lua",
     ));
     let instance = expect_ok(block_on(runtime.start_app(app, Vec::new())));
+    grant_tool_call(&runtime, &instance, "lua.cancel.drop");
 
     let mut input = std::collections::BTreeMap::new();
     let _previous = input.insert("prompt".to_owned(), HostValue::String("go".to_owned()));

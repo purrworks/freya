@@ -1,0 +1,20 @@
+schema = "manifest/v1"
+id = "freya.default-loop"
+kind = "plugin"
+version = "0.1.0"
+api_version = 1
+engine = "lua5.4"
+entry = "host/init.lua"
+provide = ["freya.default_loop"]
+
+[execution]
+background = true
+
+[metadata]
+title = "Freya default loop"
+description = "Bounded generic agent loop plugin over host model, tools, extensions, steer input and approval"
+
+[declarations]
+services = [
+  { name = "freya.default_loop", description = "Start, run, inspect or cancel a bounded default agent loop" },
+]

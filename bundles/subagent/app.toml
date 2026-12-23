@@ -1,0 +1,21 @@
+schema = "manifest/v1"
+id = "freya.subagent"
+kind = "plugin"
+version = "0.1.0"
+api_version = 1
+engine = "lua5.4"
+entry = "host/init.lua"
+provide = ["freya.subagent"]
+inject = ["freya.default_loop"]
+
+[execution]
+background = true
+
+[metadata]
+title = "Freya subagent"
+description = "Bounded Lua subagent orchestration plugin over the built-in default loop and generic background jobs"
+
+[declarations]
+services = [
+  { name = "freya.subagent", description = "Submit, fan out, inspect, list or cancel bounded subagent jobs" },
+]

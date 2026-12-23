@@ -5,24 +5,37 @@ gate fails.
 
 ## What this repository is
 
-`freya` is a local AI application platform built on `purr-kit`. The selected stack has replaceable
-presentation adapters: Tauri 2 with a trusted TypeScript workspace and sandboxed web UI, plus a
-planned TUI using direct Rust calls. The Rust plugin kernel and runtime are UI-independent, and Lua
-5.4 implements applications and application-level plugins.
+`freya` is a local AI application platform built on `purr-kit`. The selected stack has one
+presentation adapter: a Rune native desktop adapter in `projects/freya-rune`. The Rust plugin kernel
+and runtime are UI-independent, and Lua 5.4 implements applications and application-level plugins.
+Lua packages describe UI as semantic node trees; the runtime validates those trees and the Rune
+adapter renders them.
 
-This is currently an early-implementation repository. `README.md`, `README_CN.md` and
-`docs/architecture.md` describe the target tree; the four crate boundaries and the kernel's core
-APIs exist, while the runtime, Lua host and frontend adapters do not. Check what exists before
-naming a path. Do not create a module merely to make a proposed import resolve, and do not describe
-a planned path as implemented.
+This is a working vertical slice under active development. `README.md`, `README_CN.md`,
+`docs/architecture.md` and `docs/lua-host.md` describe the target contract, the implemented slice
+and the remaining gaps. The four library crates, the Rune desktop adapter in `projects/freya-rune`,
+the versioned semantic UI protocol and coordinator, the `freya` desktop executable with its built-in
+demo fallback, the built-in default-loop, chat, automation and subagent packages, the package
+manifest/discovery/store/LuaRocks/profile layer, durable event logs and projection engine,
+background jobs, prompt/hook/event contributions, Host Trusted and App Managed trust modes, guarded
+tool dispatch, storage/network/process integration, packaging and signing scripts, the automated
+tag/protected-main release workflow and desktop packaging workflow tests exist. Worker Sandboxed
+trust mode, a real OS process sandbox backend, a real OS sandbox enforcer backend, a real network
+transport driver, runtime/Lua wiring for the implemented sandbox, skill and search adapters, a
+package skill runtime, app-specific durable projections and live projection transport, external or
+durable log sinks, desktop configuration/installer UI and a network-backed model provider do not.
+Check what exists before naming a path. Do not create a module merely to make a proposed import
+resolve, and do not describe a planned path as implemented.
 
 The central design rule is a thin plugin kernel with no privileged agent core. Providers, tool
 registries, sandboxes, durable logging and agent loops are replaceable plugins. Apps and plugins are
-Lua packages; chat personas are app data, not the platform's top-level abstraction.
+Lua packages; chat personas are app data, not the platform's top-level abstraction. Subagent
+orchestration is a Lua plugin/package built on generic runtime primitives, not a privileged core
+service.
 
 ## Commands
 
-The minimum supported Rust version is 1.90. Current repository-wide commands:
+The minimum supported Rust version is 1.99.1. Current repository-wide commands:
 
 ```bash
 make setup      # once per clone: pnpm dependencies and pinned cargo-deny
@@ -30,17 +43,18 @@ make fmt        # write formatting: rustfmt, then Prettier
 make fmt-check  # check formatting without modifying files
 make check      # cargo check --workspace --locked
 make test       # cargo test --workspace --locked
+make test-package # stdlib desktop packaging and release workflow tests
 make lint       # clippy for all workspace targets, warnings as errors
 make feature-check # locked metadata, feature contracts and diff checks
 make doc        # workspace rustdoc, warnings as errors
-make supply-chain # cargo-deny advisories, licenses, bans and sources
+make supply-chain # cargo-deny advisories, licenses, bans and sources with diff checks
 make ci         # the complete current gate
 ```
 
-`make ci` runs formatting checks, locked Cargo check, tests, Clippy, feature checks, rustdoc and
-cargo-deny. Run the checks for every package touched by a change once those packages and their
-scripts exist. Do not claim that a build, test or lint ran when its manifest or entry point does not
-exist.
+`make ci` runs formatting checks, locked Cargo check, tests, desktop packaging tests, Clippy,
+feature checks with diff checks, rustdoc and cargo-deny with diff checks. Run the checks for every
+package touched by a change once those packages and their scripts exist. Do not claim that a build,
+test or lint ran when its manifest or entry point does not exist.
 
 `cargo build` succeeding is not sufficient evidence: lints and behaviour tests carry rules that a
 build does not check.
@@ -52,23 +66,24 @@ GitHub Actions mirrors the local gate. `CI Required` is a required check on `mai
 - rustfmt and Prettier.
 - Locked Cargo check and workspace tests.
 - Clippy and rustdoc with warnings denied.
-- Locked metadata, mlua/purr-kit feature contracts, diff checks and cargo-deny.
-- Windows and macOS workspace tests.
-- Rust 1.90 MSRV and stable.
+- Locked metadata, mlua/purr-kit/Tokio/Rune feature contracts, diff checks and cargo-deny.
+- Desktop packaging and release-workflow tests (`scripts/test_package_desktop.py`).
+- Windows and macOS workspace tests and desktop binary builds.
+- Rune desktop binary build and headless UI tests on Linux.
+- Rust 1.99.1 MSRV and pinned toolchain.
 
 Do not treat a pull request as complete while `CI Required` is pending or failing. Local green does
 not override a red remote check.
 
-Add frontend jobs only when their implementations exist: Tauri system dependencies and desktop
-builds, TUI smoke tests, TypeScript lint/typecheck/build, web-plugin sandbox tests, and packaging or
-signing. Do not add empty placeholders for those checks.
+Add frontend jobs only when their implementations exist: packaging or signing. Do not add empty
+placeholders for those checks.
 
 ## Definition of done
 
 1. Formatting and every existing gate relevant to the change pass, with no warnings.
-2. Every new public Rust item has a doc comment. Public UI and runtime contracts have versioned
-   types and a schema where applicable: TypeScript for web, Rust for direct TUI calls. Document
-   which frontends support each contribution instead of assuming TypeScript covers all of them.
+2. Every new public Rust item has a doc comment. Public UI and runtime contracts have versioned Rust
+   types and a documented schema where applicable. Document which semantic UI nodes the Rune adapter
+   supports.
 3. Every new behaviour has a test that asserts the rule it exists to preserve. A test that only
    proves compilation is not enough.
 4. Security invariants have negative tests: a missing capability, spoofed plugin identity, invalid
@@ -86,40 +101,52 @@ security check or relaxing a lint is not done.
 Dependencies point from adapters towards application and kernel services:
 
 ```text
-Tauri desktop adapter -> freya-runtime -> freya-kernel
-TUI adapter (planned) -> freya-runtime -> freya-kernel
+Rune desktop adapter (projects/freya-rune) -> freya-runtime + freya-capabilities -> freya-kernel
 Lua and built-in hosts -> freya-kernel + purr-kit
-TypeScript workspace -> desktop adapter -> versioned runtime DTOs
+Lua packages -> versioned UiNode / UiSnapshot / UiActionToken DTOs -> Rune desktop adapter
 ```
 
 The exact Cargo graph must preserve these rules:
 
 - **`freya-kernel` owns only the plugin mechanism.** Context, service registration, lifecycle, typed
-  events and reversible effects live here. It contains no agent loop, Tauri type, WebView concept,
-  mlua type or purr-kit policy.
+  events and reversible effects live here. It contains no agent loop, frontend toolkit, DOM or
+  windowing concept, mlua type or purr-kit policy.
 - **`freya-runtime` is UI-independent.** It owns app instances, runs, application use cases, DTOs,
-  durable event logs and presentation broker authorization. It must not import Tauri, DOM or
-  terminal-rendering types. Serialization belongs at an adapter boundary, not inside kernel
-  services.
-- **Every frontend is a replaceable composition root.** Tauri owns desktop windows and IPC; the
-  planned TUI owns terminal input and rendering. Both use the same RuntimeHandle, commands, DTOs,
-  event streams and authorization. Neither owns agent or app semantics.
-- **The TypeScript workspace is a desktop projection and interaction layer.** It does not execute
-  the agent loop and is not the source of truth for app state, tools or plugin authorization.
-- **Semantic UI contributions are frontend-neutral.** Optional TypeScript bundles are desktop-only;
-  the TUI never executes them and must report or explicitly fall back for unsupported UI.
-- **`freya-lua-host` owns mlua integration.** Lua 5.4 Realms, `LuaTool` endpoints, the capability
-  bridge and the Lua loader do not leak into the kernel or frontend.
-- **`freya-plugins` contains replaceable Rust capability adapters.** A provider, sandbox or storage
-  backend is not made privileged merely because Freya ships it; agent loops and app policy remain
-  Lua plugins.
+  the versioned UI protocol (semantic `UiNode`, `UiSnapshot`, `UiActionToken` and action routing),
+  contribution authorization, the versioned capability request/grant model and Host Capability
+  Broker, durable event logs and the adapters that turn raw Lua registrations into kernel plugins,
+  services, events and purr-kit tools. It must not import Rune, DOM, GPU or window types.
+  Serialization belongs at an adapter boundary, not inside kernel services.
+- **The Rune desktop adapter is the presentation composition root.** It owns desktop windows and
+  presentation mapping and uses the RuntimeHandle, UI snapshots, actions, DTOs, event streams and
+  authorization. It does not own agent or app semantics.
+- **The Rune desktop adapter is a presentation layer.** It maps validated semantic nodes to Rune
+  elements and keeps only local presentation state such as focus, scroll, selection and IME. It does
+  not execute the agent loop, call Lua, own app state, tools or plugin authorization.
+- **Semantic UI contributions are data.** Lua packages return data trees and the Rune adapter
+  renders them. Unsupported or invalid trees are rejected by runtime validation instead of falling
+  back to host code.
+- **`freya-lua-host` owns mlua integration.** Lua 5.4 Realms, `HostValue`, SDK callback collection,
+  the `HostDispatcher` seam, the Lua loader and Lua UI callback invocation live here. It does not
+  depend on the kernel, purr-kit, runtime or presentation adapter; `freya-runtime` performs the
+  dependency inversion by implementing `HostDispatcher` and mapping raw Lua registrations into
+  kernel and purr-kit objects.
+- **`freya-capabilities` contains replaceable Rust capability adapters.** A provider, sandbox or
+  storage backend is not made privileged merely because Freya ships it; agent loops and app policy
+  remain Lua plugins.
+- **`projects/freya-rune` owns `rune`.** The Rune dependency is pinned to one git revision and stays
+  out of the kernel, runtime, Lua host and capability adapter crates. The desktop composition root
+  may depend on the workspace `freya-runtime` and `freya-capabilities` crates to wire profiles and
+  the host provider catalog into presentation startup.
 - **purr-kit remains the lower-level kit.** Do not patch its semantics into Freya's kernel or use
   Freya to turn it into an application runtime.
 
-Each app instance and run is supervised by Rust and receives commands through bounded channels.
-Every frontend holds a lightweight `RuntimeHandle`, not the plugin `Context` or a globally locked
-app. Do not hold a large mutex across `.await`, create one async runtime per realm or run, or
-execute model, tool or Lua work on a desktop UI or terminal input thread.
+Each app instance and run is supervised by Rust and receives commands through bounded channels. The
+Rune adapter holds a lightweight `RuntimeHandle`, not the plugin `Context` or a globally locked app.
+Do not hold a large mutex across `.await`, create one async runtime per realm or run, or execute
+model, tool or Lua work on the desktop UI thread. A Rune view function reads a cached semantic
+snapshot and never calls or awaits runtime or Lua; snapshots are applied from a background command
+task through Rune's thread-safe app handle.
 
 ## Plugin invariants
 
@@ -131,45 +158,49 @@ do not replace dependency resolution with a hardcoded boot sequence.
 
 **Every registration is reversible.** `Plugin::load` returns an `Effect` whose drop removes every
 registration made by that plugin: tool sources, typed events, prompt sections, commands, UI views,
-broker grants and subscriptions. Do not add a registration path that requires a separate manual
+action bindings and subscriptions. Do not add a registration path that requires a separate manual
 cleanup list.
 
 **Tool unloading is source-based.** Remove the plugin's purr-kit `tool::Source` and refresh the
 listing; do not invent per-name deletion or leave stale tools behind.
 
-**There is one logical plugin registry.** The frontend extension host projects the Rust registry; it
-is not a second plugin manager. UI contribution activation, failure, unload and reload must mirror
-the backend lifecycle.
+**There is one logical plugin registry.** The runtime projects committed UI contributions into
+snapshots; the adapter is not a second plugin manager. UI contribution activation, failure, unload
+and reload must mirror the backend lifecycle.
 
-**UI and Lua host code do not call each other directly.** They communicate through versioned runtime
-APIs. A package may contain a Lua host half, semantic UI contributions and an optional TypeScript
-web half, but the halves have separate realms and share only package identity and lifecycle. UI
-contribution activation, failure, unload and reload must be independent of which frontend renders
-them.
+**Lua UI contributions are data, not host code.** Lua registers views and actions through
+`freya.ui`; the runtime validates returned semantic trees and issues opaque action tokens. The Rune
+adapter renders only validated snapshots and never calls Lua or receives Rune handles from Lua. UI
+contribution activation, failure, unload and reload must mirror the backend lifecycle independently
+of presentation.
 
 **A failed or uninstalled UI contribution may leave a layout placeholder.** Preserve workspace
 layout without preserving stale execution authority.
 
-## Frontend and runtime invariants
+## Adapter and runtime invariants
 
-Tauri and TUI consume the same application-neutral runtime contract. Tauri uses IPC; TUI uses direct
-Rust calls. Do not add app-specific business operations to either adapter or make the TUI emulate
-Tauri transport.
+The Rune desktop adapter consumes the application-neutral runtime contract. Do not add app-specific
+business operations to the adapter.
 
-Use each Tauri mechanism for its intended desktop load:
+Use the versioned UI contract for every presentation contribution:
 
-- **Commands** are request/response operations.
-- **Channels** carry ordered, sustained model and tool streams.
-- **Events** carry low-rate, multi-consumer notifications. They are not the token streaming
-  transport.
-
-IPC contracts are versioned, serializable DTOs. Carry `app_id`, `instance_id`, `run_id` and sequence
-numbers where routing, ordering, cancellation or reconnection matters. Never expose a `Context`,
-plugin pointer, Lua state, Rust capability object or privileged command surface to JavaScript.
+- **UiNode trees are pure data.** Node types, style tokens, depth, item counts and string sizes are
+  validated fail-closed by the runtime before a snapshot is published.
+- **UiSnapshots are owned read-only values.** Carry `instance_id`, monotonic `revision` and the
+  committed view trees; never expose a `Context`, plugin pointer, Lua state, Rust capability object,
+  Rune `El` or window/GPU handle.
+- **UiActionRequests carry opaque action tokens.** Each token binds instance, scope, plugin
+  generation, view, action and revision; runtime validates and revokes tokens on unload, reload and
+  stop.
+- **Presentation stays off the Lua path.** The adapter command task drives async `RuntimeHandle`
+  calls and applies snapshots through Rune's thread-safe `AppHandle`; action queues are bounded and
+  the UI thread never blocks on Lua.
+- **Versioned contracts at adapter boundaries.** Carry `app_id`, `instance_id`, `run_id`, revision
+  and sequence numbers where routing, ordering, cancellation or reconnection matters.
 
 The append-only event log stores semantic facts: complete messages, tool calls, tool results,
 workflow transitions and run status changes. Individual token deltas are transient stream data, not
-log entries. The frontend rebuilds an app projection from the log and then applies ordered live
+log entries. The adapter rebuilds an app projection from the log and then applies ordered live
 deltas. Scroll position, selection, focus and panel layout remain UI state.
 
 Prompt sections and backend hooks are contributed as effects. Do not hardcode dates, environment
@@ -179,32 +210,36 @@ notes or plugin-specific behaviour into the default loop.
 
 The boundaries compose; none can be used as an excuse to skip another:
 
-1. **Web UI plugin isolation**: untrusted web UI code runs in a separate JavaScript realm, in a
-   sandboxed iframe without same-origin access or in a separate restricted WebView. Never fall back
-   to same-realm execution with the trusted workspace. The TUI does not execute these bundles.
-2. **Local UI assets**: plugin scripts, dependencies and documents are bundled locally. Remote
-   scripts and remote UI documents are disabled by default. Use restrictive CSP and Tauri's
-   isolation pattern for the trusted shell.
-3. **No direct UI plugin IPC**: UI plugins receive no Node.js or direct Tauri API. They use a
-   dedicated message port owned by the trusted broker.
-4. **Broker authentication and validation**: bind each port to an unforgeable plugin-instance
-   identity, check the sender window, validate every payload against a versioned schema and pin the
-   expected peer during initialization. A serialized `"null"` origin is not a plugin identity.
-5. **Tauri ACL is window-level, not plugin authorization.** Runtime and broker checks enforce the
-   logical plugin identity, UI host API grant, event scope and tool-call permission on every
-   request.
+1. **Lua UI is data only**: plugins return versioned semantic node trees; the Rune adapter never
+   executes Lua or package code. No Rune `El`, window, GPU, font, file handle, Lua state or Rust
+   capability object crosses the Lua boundary.
+2. **The trusted shell owns native authority**: windows, menus, dialogs, overlays and file pickers
+   belong to the host adapter. Packages render only inside authorized slots and cannot create global
+   native surfaces.
+3. **Action tokens are unforgeable and revocable**: each token binds instance, scope, plugin
+   generation, view, action and revision. Spoofed, cross-instance, stale or unloaded-plugin actions
+   are rejected before any Lua callback runs.
+4. **Tree validation fails closed**: unknown node types, style keys or fields, oversized trees,
+   duplicate keys and undeclared action references reject the whole tree; the last valid tree stays
+   visible and diagnostics are recorded.
+5. **No remote content**: v1 rejects URLs, remote assets and arbitrary file paths in UI nodes. Local
+   image resources use runtime-resolved opaque asset handles bound to one live activation.
 6. **Lua Realm isolation**: each Realm has one owner, a bounded scheduler and explicit trust mode.
    Apps have independent Realms by default; trusted host plugins may share one. Shared Realms and
    Effects are not security boundaries between apps.
-7. **purr-kit capabilities**: Source-listed Lua app tools use Freya's guarded dispatcher and Host
-   Capability Broker. Only explicitly trusted local tools may use purr-kit `Binding`, through a
-   static CapabilitySlot whitelist; the two paths are never mixed.
+7. **purr-kit capabilities**: Source-listed Lua app tools must be authorized by Freya's guarded
+   dispatcher and Host Capability Broker (the `capability/v1` request/grant model, in-memory broker,
+   guarded `ToolCall`/input-schema enforcement and storage/network/process wiring are implemented;
+   model-call broker enforcement, a generic guarded tool approval policy and runtime/Lua wiring for
+   the sandbox, skill and search adapters are still planned). Only explicitly trusted local tools
+   may use purr-kit `Binding`, through a static CapabilitySlot whitelist; the two paths are never
+   mixed.
 
 An undeclared capability is absent. Do not widen a grant because a broader object is already
 available. Capability instances come from host, profile or app configuration, never from a script.
 
-**No silent downgrade.** If a backend cannot enforce the requested WebView, Lua, filesystem, network
-or process boundary, fail when constructing or invoking it. Never run unconfined code and label it
+**No silent downgrade.** If a backend cannot enforce the requested Lua, filesystem, network, process
+or UI boundary, fail when constructing or invoking it. Never run unconfined code and label it
 confined.
 
 ## Rust rules
@@ -225,8 +260,8 @@ confined.
 - A failure a model must read belongs in purr-kit's tool-result representation, with recovery
   information a model can use. Do not confuse this with a host or plugin lifecycle error.
 - A plugin load error becomes `FAILED` and remains isolated where the lifecycle promises isolation.
-- Preserve source errors across adapter boundaries. IPC errors need stable, serializable codes or
-  kinds in addition to human-readable messages.
+- Preserve source errors across adapter boundaries. Adapter errors need stable, serializable codes
+  or kinds in addition to human-readable messages.
 - An external adapter failure crossing into the kernel keeps the adapter name, its own stable code
   and its message in `KernelError::AdapterFailed`, classified as `ADAPTER_FAILED`. A plugin load
   keeps it as the `PLUGIN_LOAD_FAILED` source. Do not fold it into `INTERNAL_STATE_ERROR`, which
@@ -238,17 +273,24 @@ A dependency is a decision, not a convenience. Before adding one, identify why t
 library or existing dependency cannot do the job, which layer should own it, what default features
 are needed and what it adds to the desktop supply chain. Disable unnecessary default features.
 
-Keep provider-, scripting-, OS- and transport-specific dependencies behind the adapter or feature
-that needs them. Do not let a dependency on Tauri, mlua or a vendor SDK leak into the kernel.
-TypeScript runtime dependencies require the same scrutiny as Rust crates, especially in the trusted
-workspace and isolation application.
+Keep provider-, scripting-, OS-, UI- and transport-specific dependencies behind the adapter or
+feature that needs them. Do not let a dependency on `rune`, mlua or a vendor SDK leak into the
+kernel, runtime or Lua host.
 
-Current ownership is fixed: `freya-lua-host` owns `mlua`; the Lua host and `freya-plugins` use
-`async-trait` for purr-kit's real async traits; `serde_json` is confined to the purr-kit tool/value
-seam; and `freya-runtime` owns the only async executor, Tokio with `rt-multi-thread`, `sync`, `time`
-and `macros`. The runtime keeps that Tokio runtime on a dedicated host thread, runs provider futures
-there and never polls one on a Lua realm thread. `freya-kernel` has no third-party dependency. A new
-crate or a wider feature set needs the same sign-off as any other dependency change.
+Current ownership is fixed: `freya-lua-host` owns `mlua` and `serde_json` only and stays a pure Lua
+execution engine; `freya-runtime` owns the Lua-to-kernel and purr-kit adapters, `serde_json` at the
+runtime value seam, and the only async executor, Tokio with `rt-multi-thread`, `sync`, `time` and
+`macros`; `freya-runtime` and `freya-capabilities` use `async-trait` for purr-kit's real async
+traits; and `projects/freya-rune` depends on `freya-runtime` and `freya-capabilities` for desktop
+startup composition and owns `rune` (pinned to one `anomalyco/rune` git revision with a minimal
+feature set) for presentation only. The runtime keeps that Tokio runtime on a dedicated host thread,
+runs provider futures there and never polls one on a Lua realm thread. `freya-kernel` has no
+third-party dependency. A new crate, a Rune revision/feature change or a wider feature set needs the
+same sign-off as any other dependency change. `deny.toml` denies duplicate versions, wildcard
+dependencies, workspace default features, unknown registries and unknown git sources (only the
+pinned `anomalyco/rune` URL); transitive default features remain a documented deliberate exception
+because workspace manifests cannot disable defaults on transitive dependencies, while direct
+workspace dependency defaults are enforced by `deny.toml` and `scripts/check_features.py`.
 
 ### The compiler decides what the toolchain has
 
@@ -302,12 +344,14 @@ Do not raise `rust-version`, the edition or the pinned toolchain merely for conv
 
 ## Ask first
 
-- A new Rust, JavaScript or native dependency, or a substantial new frontend framework.
-- A change to a public plugin contract, DTO, manifest schema, capability name or event vocabulary.
+- A new Rust or native dependency, a Rune revision or feature-set change, or a substantial new
+  presentation framework.
+- A change to a public plugin contract, DTO, manifest schema, capability name, `UiNode` schema, UI
+  protocol version, action-token vocabulary or event vocabulary.
 - A new plugin form, frontend adapter, UI contribution point or direct bridge between script
   runtimes.
-- Allowing remote UI content, direct UI-plugin IPC, Node.js access or same-realm third-party code.
-- Combining TypeScript and Lua entry points without an explicit host/web package contract.
+- Allowing remote UI content, raw Rune/GPU/window handles from Lua, or executing Lua on the Rune UI
+  thread.
 - Raising `rust-version`, changing the edition or changing the pinned toolchain.
 - Editing the gate itself: `Makefile`, formatter configuration, Cargo lint configuration or CI.
 - Adding a new top-level directory or changing the architectural layer that owns a module.
@@ -323,11 +367,14 @@ Do not raise `rust-version`, the edition or the pinned toolchain merely for conv
 - Do not add `unsafe` to Freya-owned code. Stop and discuss an apparent need rather than hiding an
   unsafe adapter in a plugin or desktop boundary.
 - If a lint reports dead code, delete the code; do not annotate it.
-- Do not put agent semantics in the kernel, frontend adapters, the TypeScript workspace or the TUI.
-- Do not expose privileged Rust objects, direct Tauri IPC or Node.js to web UI plugins.
-- Do not make Runtime depend on Tauri, DOM, WebView or terminal-rendering types, and do not pretend
-  to execute desktop TypeScript UI in the TUI.
-- Do not bypass runtime authorization by calling a Lua tool directly from JavaScript.
+- Do not put agent semantics in the kernel or frontend adapter.
+- Do not expose privileged Rust objects, raw Rune `El`/window/GPU/OS handles, or Lua state across
+  the UI contract.
+- Do not make Runtime depend on Rune, DOM, GPU or window types.
+- Do not call or await Lua or the runtime on the Rune UI thread, and do not run Lua view callbacks
+  on the UI thread.
+- Do not bypass runtime authorization by calling a Lua tool directly from the adapter or a UI action
+  without a validated action token.
 - Do not grant a capability that was not declared and approved, and do not silently substitute a
   weaker sandbox.
 - Do not create a second frontend plugin manager or an unregisterable UI contribution.

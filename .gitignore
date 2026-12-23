@@ -13,23 +13,23 @@
 !/README_CN.md
 !/Cargo.toml
 !/Cargo.lock
+!/rust-toolchain.toml
 !/deny.toml
 !/package.json
 !/pnpm-lock.yaml
-!/pnpm-workspace.yaml
-!/tsconfig.base.json
 
 # Project directories.
-!/apps/
 !/crates/
 !/docs/
-!/packages/
+!/projects/
 !/scripts/
-!/personas/
+!/bundles/
 !/plugins/
 !/skills/
 
 # Never track generated, local, or sensitive files.
+**/__pycache__/
+**/*.pyc
 **/target/
 **/node_modules/
 **/dist/

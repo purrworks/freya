@@ -12,12 +12,20 @@
 //! interrupted by shutdown; the host that installs such a provider owns the
 //! deadline that bounds it.
 //!
+//! Dropping the last runtime owner from a task or provider future that the
+//! executor itself runs cannot join the executor thread it is running on: the
+//! drop records the executor identity on its own threads and detaches shutdown
+//! instead, so the executor thread finishes teardown after the current task
+//! yields. Dropping from any other thread keeps the synchronous join.
+//!
 //! [`Runtime`]: crate::Runtime
 
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
@@ -28,10 +36,24 @@ use tokio::sync::{mpsc, oneshot};
 
 type HostTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
+/// Process-wide source of executor identities.
+static NEXT_EXECUTOR_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Identity of the executor whose thread is running the current code.
+    ///
+    /// A zero value means the current thread does not belong to a host
+    /// executor. The dedicated executor thread and every Tokio worker thread
+    /// it starts record the same identity, so a drop from either path detects
+    /// that joining the executor thread would wait on itself.
+    static CURRENT_EXECUTOR: Cell<u64> = const { Cell::new(0) };
+}
+
 /// The process-wide Tokio runtime that serves every Lua realm of one runtime.
 pub(crate) struct HostExecutor {
     tasks: Option<mpsc::UnboundedSender<HostTask>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    executor_id: u64,
     #[cfg(test)]
     finished: Arc<AtomicBool>,
 }
@@ -43,6 +65,7 @@ impl HostExecutor {
     /// every later [`HostExecutor::spawn`] reports a structured host failure
     /// instead of silently running the future on the caller's thread.
     pub(crate) fn start() -> Self {
+        let executor_id = NEXT_EXECUTOR_ID.fetch_add(1, Ordering::Relaxed);
         let (tasks, mut receiver) = mpsc::unbounded_channel::<HostTask>();
         #[cfg(test)]
         let finished = Arc::new(AtomicBool::new(false));
@@ -51,8 +74,13 @@ impl HostExecutor {
         let thread = std::thread::Builder::new()
             .name("freya-host-executor".to_owned())
             .spawn(move || {
+                let _previous = CURRENT_EXECUTOR.with(|current| current.replace(executor_id));
                 if let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
+                    .on_thread_start(move || {
+                        let _previous =
+                            CURRENT_EXECUTOR.with(|current| current.replace(executor_id));
+                    })
                     .build()
                 {
                     runtime.block_on(async {
@@ -68,6 +96,7 @@ impl HostExecutor {
         Self {
             tasks: Some(tasks),
             thread: Mutex::new(thread),
+            executor_id,
             #[cfg(test)]
             finished,
         }
@@ -110,6 +139,13 @@ impl Drop for HostExecutor {
         drop(self.tasks.take());
         let thread = lock(&self.thread).take();
         if let Some(thread) = thread {
+            if CURRENT_EXECUTOR.with(|current| current.get()) == self.executor_id {
+                // Dropping on the executor's own thread or one of its workers:
+                // joining would wait on the current task. The task channel is
+                // closed already, so the executor thread finishes shutdown
+                // after the current task yields or returns.
+                return;
+            }
             // The runtime is dropped on its own thread after the task channel
             // closes, so this join waits for that shutdown rather than for a
             // provider call from the dropping thread.

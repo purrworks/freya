@@ -829,6 +829,34 @@ impl Kernel {
             .await
     }
 
+    /// Reloads one plugin in `target` and observes the committed replacement
+    /// before the previous generation is revoked or drained.
+    ///
+    /// The new generation is prepared while the old one serves, exactly as for
+    /// [`Kernel::reload_in`]. Once publication succeeds, `on_committed` runs
+    /// synchronously with the committed [`PluginHandle`] and the replaced
+    /// generation, before the replaced activation's effects are revoked and
+    /// drained. A host uses this window to stop work that belongs to the
+    /// replaced generation so a blocked old callback cannot hold the drain. A
+    /// failed or cancelled reload never invokes the callback and leaves the
+    /// old generation serving.
+    ///
+    /// The callback runs outside kernel locks. It must be quick and must not
+    /// call back into blocking kernel operations that wait on the old
+    /// activation's leases.
+    pub async fn reload_in_with_commit_hook<F>(
+        &self,
+        target: ScopeId,
+        factory: Arc<dyn PluginFactory>,
+        on_committed: F,
+    ) -> Result<ReloadOutcome, KernelError>
+    where
+        F: FnOnce(PluginHandle, Generation),
+    {
+        self.reload_in_inner(target, factory, None, on_committed)
+            .await
+    }
+
     /// Reloads one plugin in `target` with an optional cancellation signal.
     ///
     /// If `cancellation` is signalled while the replaced generation still
@@ -843,6 +871,20 @@ impl Kernel {
         factory: Arc<dyn PluginFactory>,
         cancellation: Option<&Cancellation>,
     ) -> Result<ReloadOutcome, KernelError> {
+        self.reload_in_inner(target, factory, cancellation, |_, _| {})
+            .await
+    }
+
+    async fn reload_in_inner<F>(
+        &self,
+        target: ScopeId,
+        factory: Arc<dyn PluginFactory>,
+        cancellation: Option<&Cancellation>,
+        on_committed: F,
+    ) -> Result<ReloadOutcome, KernelError>
+    where
+        F: FnOnce(PluginHandle, Generation),
+    {
         let provider = self.provider_scope(target)?;
         self.ensure_scope_hook(&provider)?;
         let plugin_id = factory.descriptor().id();
@@ -863,6 +905,7 @@ impl Kernel {
             }
         };
         let previous_generation = previous_activation.generation;
+        on_committed(handle.clone(), previous_generation);
         let previous_drain = self
             .drain_activation(key, previous_activation, cancellation, Vec::new())
             .await?;
@@ -1549,11 +1592,11 @@ impl Kernel {
                 if let Some(pending) = record.operation.as_ref() {
                     return Err(KernelError::reload_already_pending(plugin_id, pending.id));
                 }
-                record.factory = Arc::clone(&factory);
                 record.operation = Some(OperationSlot::new(
                     operation,
                     kind,
                     generation,
+                    factory,
                     descriptor,
                     record.current.as_ref().map(|current| current.owner),
                 ));
@@ -1571,12 +1614,12 @@ impl Kernel {
                     key,
                     PluginRecord {
                         provider: provider.clone(),
-                        factory,
+                        factory: Arc::clone(&factory),
                         descriptor: descriptor.clone(),
                         generation,
                         current: None,
                         operation: Some(OperationSlot::new(
-                            operation, kind, generation, descriptor, None,
+                            operation, kind, generation, factory, descriptor, None,
                         )),
                         state: PluginState::Pending,
                     },
@@ -1622,7 +1665,7 @@ impl Kernel {
                     slot.descriptor.clone(),
                     slot.excluded_owner,
                     strict_scope,
-                    Arc::clone(&record.factory),
+                    Arc::clone(&slot.factory),
                     record.provider.clone(),
                 )
             };
@@ -1776,7 +1819,7 @@ impl Kernel {
             ));
         }
 
-        let (descriptor, excluded, version) = {
+        let (descriptor, excluded, version, factory) = {
             let record = match plugins.get_mut(&key) {
                 Some(record) => record,
                 None => {
@@ -1803,7 +1846,12 @@ impl Kernel {
             }
             slot.driving = false;
             let version = slot.descriptor.version();
-            (slot.descriptor.clone(), slot.excluded_owner, version)
+            (
+                slot.descriptor.clone(),
+                slot.excluded_owner,
+                version,
+                Arc::clone(&slot.factory),
+            )
         };
 
         let missing =
@@ -1889,6 +1937,7 @@ impl Kernel {
                 events,
                 providers,
             });
+            record.factory = factory;
             record.descriptor = descriptor;
             record.generation = published_generation;
             record.state = PluginState::Active;
@@ -2175,10 +2224,12 @@ impl Kernel {
                     CascadeAction::Restart { key } => {
                         if record.operation.is_none() {
                             let descriptor = record.descriptor.clone();
+                            let factory = Arc::clone(&record.factory);
                             record.operation = Some(OperationSlot::new(
                                 OperationId::allocate(),
                                 OperationKind::Restart,
                                 Generation::allocate(),
+                                factory,
                                 descriptor,
                                 record.current.as_ref().map(|current| current.owner),
                             ));
@@ -2196,10 +2247,12 @@ impl Kernel {
                             record.operation = None;
                             record.state = PluginState::Failed;
                         } else {
+                            let factory = Arc::clone(&record.factory);
                             record.operation = Some(OperationSlot::new(
                                 OperationId::allocate(),
                                 OperationKind::Restart,
                                 Generation::allocate(),
+                                factory,
                                 descriptor,
                                 None,
                             ));
@@ -3479,6 +3532,7 @@ pub(crate) struct OperationSlot {
     kind: OperationKind,
     generation: Generation,
     state: PluginState,
+    factory: Arc<dyn PluginFactory>,
     descriptor: PluginDescriptor,
     excluded_owner: Option<OwnerId>,
     driving: bool,
@@ -3518,6 +3572,7 @@ impl OperationSlot {
         id: OperationId,
         kind: OperationKind,
         generation: Generation,
+        factory: Arc<dyn PluginFactory>,
         descriptor: PluginDescriptor,
         excluded_owner: Option<OwnerId>,
     ) -> Self {
@@ -3526,6 +3581,7 @@ impl OperationSlot {
             kind,
             generation,
             state: PluginState::Pending,
+            factory,
             descriptor,
             excluded_owner,
             driving: false,
