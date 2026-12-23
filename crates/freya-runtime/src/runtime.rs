@@ -9903,4 +9903,64 @@ end)
             "a stopped instance must have no durable Running fact for the rejected run"
         );
     }
+    #[test]
+    fn a_job_cancelled_before_its_work_is_polled_never_invokes_the_closure() {
+        let runtime = Runtime::without_provider();
+        let session = current_thread_session();
+        let app = simple_app("lua.jobs.pre-cancel");
+        let (instance_id, instance) = start_ui_app(&runtime, &session, app, Vec::new());
+        let state = Arc::clone(&runtime.handle.inner.state);
+        let app_id = instance.app_factory().package().id().clone();
+        let (_instance, plugin, generation) = match state.resolve_job_binding(&instance_id, app_id)
+        {
+            Ok(binding) => binding,
+            Err(error) => panic!("resolve job binding: {error}"),
+        };
+        let spec = match JobSpec::new("cancel-before-work", HostValue::Null) {
+            Ok(spec) => spec,
+            Err(error) => panic!("job spec: {error}"),
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let work_calls = Arc::clone(&calls);
+        let work: JobWork = Box::new(move |_context, _input| {
+            let _previous = work_calls.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async { Ok(HostValue::Null) })
+        });
+        let (receipt, _handle) = match instance.jobs.submit(plugin.clone(), generation, spec, work)
+        {
+            Ok(submitted) => submitted,
+            Err(error) => panic!("submit job: {error}"),
+        };
+        let mut ready = instance.jobs.start_ready();
+        let started = match ready.pop() {
+            Some(started) => started,
+            None => panic!("the submitted job must be ready"),
+        };
+        assert!(ready.is_empty());
+        started.context.cancellation().cancel();
+        state.spawn_job_task(instance_id.clone(), Arc::clone(&instance.jobs), started);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match instance
+                .jobs
+                .record_for_binding(&plugin, generation, receipt.job_id())
+            {
+                Ok(record) if record.state() == crate::jobs::JobState::Cancelled => break,
+                Ok(_) | Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                other => panic!("the pre-cancelled job did not settle as cancelled: {other:?}"),
+            }
+        }
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "a job cancelled before its first poll must not invoke the work closure"
+        );
+        session
+            .block_on(runtime.stop_app(&instance_id))
+            .unwrap_or_else(|error| {
+                panic!("stop app: {error}");
+            });
+    }
 }
